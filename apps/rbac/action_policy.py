@@ -301,8 +301,9 @@ def operation_action(request, view):
                              'technical_proposal_workspace_evidence_remove': 'update',
                              'technical_proposal_workspace_section_content': 'update',
                              'technical_proposal_workspace_layout': 'update'}
-        if operation == 'technical_proposal_workspace_evidence':
-            # Listing evidence reads the proposal; uploading changes it.
+        if operation in ('technical_proposal_workspace_evidence', 'technical_proposal_workspace_folder_update'):
+            # Listing evidence / previewing the folder update reads the proposal; uploading or
+            # storing updated template files changes it (and the opportunity documents).
             return 'read' if method in ('GET', 'HEAD') else 'update'
         if operation in workspace_actions:
             return workspace_actions[operation]
@@ -326,7 +327,7 @@ def operation_action(request, view):
         storage_actions = {'workspace': 'read', 'workspace_files': 'read', 'workspace_zip_imports': 'read',
                            'workspace_file': 'read', 'workspace_versions': 'read', 'workspace_download': 'export',
                            'workspace_setup': 'update', 'workspace_upload': 'create', 'workspace_upload_version': 'create',
-                           'workspace_folder_tag': 'update',
+                           'workspace_folder_tag': 'update', 'workspace_subfolders': 'create',
                            'workspace_file_classification': 'read' if method in ('GET', 'HEAD') else 'update',
                            'workspace_file_classification_retry': 'update',
                            'bid_preparation': 'read' if method == 'GET' else 'update',
