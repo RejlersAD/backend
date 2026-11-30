@@ -45,6 +45,7 @@ PACKAGE_SCHEMA = {
 MAX_PACKAGES = 15
 # Primary tender documents (what the proposal answers); standards/specifications are background only.
 TENDER_SOURCE = re.compile(r'request for tender|\brft\b|scope of work|\bsow\b|terms of reference|\btor\b|bulletin|'
+                           r'\bTBs?(?:[\s_\-]*\d{1,3})?\b|addend|corrigendum|'
                            r'clarification|technical quer|\btq', re.I)
 PRIMARY_TYPES = {'RFT', 'SOW', 'Addendum', 'Bulletin'}
 MAX_COMPLIANCE_ROWS = 300
@@ -56,7 +57,9 @@ RFT_SOURCE = re.compile(r'request for tender|\brft\b', re.I)
 def is_primary_requirement(requirement):
     # Decided by document name: the content-based source type labels any text that mentions
     # "scope of work" or "specification" as SOW, which sweeps in reference standards.
-    return bool(TENDER_SOURCE.search(str(requirement.get('source_file') or '')))
+    # The archive path counts too: ADNOC bulletins keep their own file names inside "03_TBs/TB-02/".
+    return bool(TENDER_SOURCE.search(str(requirement.get('source_path') or ''))
+                or TENDER_SOURCE.search(str(requirement.get('source_file') or '')))
 
 
 GENERIC_HEADINGS = {'scopeofservices', 'listofdeliverables', 'deliverables'}
@@ -91,7 +94,8 @@ def finding(severity, code, message):
 def gather_tender(quote, actor, source_keys):
     """Requirements and readable text of the selected tender documents.
 
-    Uses the text that document analysis has extracted. It does not wait for the separate
+    Returns (active requirements, sources, precedence), where precedence is the result of
+    tender_precedence.apply_precedence. Uses the text that document analysis has extracted. It does not wait for the separate
     Go/No-Go evidence-claim stage, which proposal writing does not need (and which can take an
     hour on large tenders). Access and freshness are checked as for every analysis read.
     """
@@ -114,8 +118,12 @@ def gather_tender(quote, actor, source_keys):
             'folder': metadata.get('folder'), 'source_path': metadata.get('source_path') or metadata.get('name'),
             'parse_status': 'ready', 'parse_reason': source.diagnostic, 'chunks': chunks,
         })
-    requirements, _, _ = extract_tender_requirements(sources)
-    return requirements, sources
+    from proposal_engine.precedence import apply_precedence
+
+    requirements, amendments, _ = extract_tender_requirements(sources)
+    # The latest Tender Bulletin prevails: replaced requirements leave the active set (kept for audit).
+    precedence = apply_precedence(requirements, amendments, sources)
+    return precedence['active'], sources, precedence
 
 
 def _location(requirement):
@@ -129,13 +137,19 @@ def _location(requirement):
 
 def excerpt_pool(requirements, sources, max_chars):
     pool = []
+    from proposal_engine.precedence import source_rank
+
     for requirement in requirements:
+        path = requirement.get('source_path') or requirement.get('source_file') or ''
         pool.append({'id': requirement['id'], 'kind': 'tender', 'source': requirement.get('source_file', ''),
                      'location': _location(requirement), 'text': requirement['requirement_text'][:max_chars],
                      'categories': requirement.get('requirement_categories') or [], 'requirement': True,
-                     'primary': is_primary_requirement(requirement)})
+                     'primary': is_primary_requirement(requirement), 'source_path': path,
+                     'rank': source_rank(path)})
     for s_index, source in enumerate(sources, 1):
         name = source.get('source_name') or source.get('source_path') or ''
+        path = source.get('source_path') or name
+        rank = source_rank(path)
         for c_index, chunk in enumerate(source.get('chunks') or [], 1):
             text = chunk.get('text') or ''
             for w_index, start in enumerate(range(0, len(text), max_chars), 1):
@@ -144,7 +158,8 @@ def excerpt_pool(requirements, sources, max_chars):
                     pool.append({'id': f'T{s_index}.{c_index}.{w_index}', 'kind': 'tender', 'source': name,
                                  'location': str(chunk.get('location') or ''), 'text': window,
                                  'categories': [], 'requirement': False,
-                                 'primary': bool(TENDER_SOURCE.search(name))})
+                                 'primary': bool(TENDER_SOURCE.search(path) or TENDER_SOURCE.search(name)),
+                                 'source_path': path, 'rank': rank})
     return pool
 
 
@@ -168,6 +183,8 @@ def select_excerpts(part, pool, standard, budget, extra_keywords=()):
             continue
         # Primary tender documents first; long reference standards cannot win on keyword volume.
         score = hits + 2 * len(categories & set(item['categories'])) + (8 if item.get('primary') else 0)
+        # A Tender Bulletin changes the RFT/SOW, so its text must reach the writer first.
+        score += 4 if (item.get('rank') or {}).get('tier') == 4 else 0
         if score > 0:
             scored.append((-score, order, item))
     scored.sort()
@@ -196,7 +213,8 @@ def _payload(facts, part, excerpts, reviewer_note, package=None):
     return {
         'project': {key: facts.get(key) for key in ('client', 'tender_title', 'quote_ref', 'rft_number', 'company')},
         'part': {'heading': part['heading'], 'package': package, 'reviewer_instructions': reviewer_note or ''},
-        'excerpts': [{key: item[key] for key in ('id', 'kind', 'source', 'location', 'text')} for item in excerpts],
+        'excerpts': [{key: item[key] for key in ('id', 'kind', 'source', 'location', 'text')}
+                     | ({'authority': item['rank']['label']} if item.get('rank') else {}) for item in excerpts],
     }
 
 
@@ -564,9 +582,13 @@ def proposal_facts(quote, pool, config, version):
     }
     provenance = {key: {'value': value, 'source': 'Opportunity record'} for key, value in
                   (('quote_ref', facts['quote_ref']), ('client', facts['client']), ('tender_title', facts['tender_title']))}
-    # Facts come from the Request for Tender itself first, then other primary tender documents.
-    ordered = sorted(pool, key=lambda item: (not RFT_SOURCE.search(item['source'] or ''), not item.get('primary'),
-                                             not item.get('requirement')))
+    from proposal_engine.precedence import fact_order
+
+    # The latest Tender Bulletin first (it changes the RFT), then the Request for Tender itself,
+    # then the other primary tender documents.
+    ordered = fact_order(pool)
+    rft_first = sorted(pool, key=lambda item: (not RFT_SOURCE.search(item['source'] or ''), not item.get('primary'),
+                                               not item.get('requirement')))
     for name, rule in (config.get('facts') or {}).items():
         if rule.get('mode') == 'most_frequent':
             counts, first = {}, {}
@@ -586,6 +608,14 @@ def proposal_facts(quote, pool, config, version):
             if match:
                 facts[name] = match.group(1).strip().rstrip('.')
                 provenance[name] = {'value': facts[name], 'source': item['source'], 'location': item['location']}
+                if (item.get('rank') or {}).get('tier') == 4:
+                    # Record what the bulletin replaced so the reviewer can see the change.
+                    original = next((m.group(1).strip().rstrip('.') for m in (
+                        re.search(rule['pattern'], other['text'], re.I) for other in rft_first
+                        if (other.get('rank') or {}).get('tier') != 4) if m), None)
+                    provenance[name]['authority'] = item['rank']['label']
+                    if original and original != facts[name]:
+                        provenance[name]['supersedes'] = original
                 break
     if facts.get('company_name'):
         # The proposal addresses the client as the tender names it; the CRM record is kept for review.
@@ -711,13 +741,20 @@ def validate_section_blocks(original, edited, generated=False):
         raise ValidationError({'blocks': f'Provide between 1 and {MAX_EDIT_BLOCKS} blocks.'})
     blocks = []
     for position, block in enumerate(edited, 1):
-        if not isinstance(block, dict) or block.get('type') not in ('part', 'heading', 'paragraph', 'bullets', 'table'):
+        if not isinstance(block, dict) or block.get('type') not in ('part', 'heading', 'paragraph', 'bullets', 'table',
+                                                                    'figure'):
             raise ValidationError({'blocks': f'Block {position} has an unsupported type.'})
         ref = block.get('ref')
         source = original[ref] if isinstance(ref, int) and 0 <= ref < len(original) else None
         if source is not None and source.get('type') != block['type']:
             source = None
         kind = block['type']
+        if kind == 'figure':
+            # Tender figures come only from the tender (DEC-TP-001): keep or remove one, or edit its caption.
+            if source is None:
+                raise ValidationError({'blocks': 'Tender figures cannot be added; keep or remove the ones placed.'})
+            blocks.append(dict(source, text=_edit_text(block.get('text'), f'Block {position} caption', 300)))
+            continue
         if kind == 'part':
             if source is None:
                 raise ValidationError({'blocks': 'Chapter headings cannot be added or changed.'})
@@ -835,6 +872,8 @@ def paragraph_records(section_key, blocks, requirement_ids):
                 text = f"{block['text']}\n{text}"
         elif block['type'] == 'table':
             text = '\n'.join(' | '.join(row) for row in [block.get('columns') or []] + (block.get('rows') or []))
+        elif block['type'] == 'figure':
+            text = f"{block.get('text') or ''} (source: {block.get('source') or 'tender'}, page {block.get('page') or '?'})"
         else:
             text = block.get('text') or ''
         citations = block.get('citations') or []

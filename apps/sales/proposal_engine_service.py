@@ -113,11 +113,12 @@ def _tender(quote, actor, selection):
     from .technical_proposal_authoring import excerpt_pool, gather_tender, standard_pool
 
     cfg = config()
-    requirements, sources = gather_tender(quote, actor, list(selection.source_keys))
+    # Superseded requirements are already removed: drafting never sees a replaced clause as a requirement.
+    requirements, sources, precedence = gather_tender(quote, actor, list(selection.source_keys))
     pool = excerpt_pool(requirements, sources, cfg['author']['max_excerpt_chars'])
     if not pool:
         raise ValidationError({'sources': 'The selected documents contain no readable tender text.'})
-    return requirements, sources, pool, standard_pool(cfg['templates']['standard_content'])
+    return requirements, sources, pool, standard_pool(cfg['templates']['standard_content']), precedence
 
 
 # --- API operations -----------------------------------------------------------------------
@@ -136,10 +137,10 @@ def preview_plan(actor, quote_id):
     _require_enabled()
     quote = _quote(actor, quote_id)
     selection, report, _ = _selection(quote, actor)
-    requirements, sources, pool, standard = _tender(quote, actor, selection)
+    requirements, sources, pool, standard, precedence = _tender(quote, actor, selection)
     cfg = config()
     facts, provenance = proposal_facts(quote, pool, cfg, quote.technical_proposal_versions.count() + 1)
-    plan, findings = [], []
+    plan, findings = [], [dict(item) for item in precedence['findings']]
     for section in cfg['sections']:
         if section['kind'] in ('toc', 'divider'):
             continue
@@ -163,7 +164,9 @@ def preview_plan(actor, quote_id):
         'quote_id': str(quote.pk), 'quote_ref': quote.deal.deal_code, 'snapshot': report.snapshot,
         'template_version': TEMPLATE_VERSION, 'plan': plan, 'facts': provenance, 'findings': findings,
         'tender': {'documents': len(sources),
-                   'requirements': sum(1 for item in requirements if is_primary_requirement(item))},
+                   'requirements': sum(1 for item in requirements if is_primary_requirement(item)),
+                   'bulletins': precedence['bulletins'],
+                   'requirements_superseded': len(precedence['superseded'])},
     }
 
 
@@ -557,7 +560,10 @@ def _render_edit(quote, job):
     evidence = evidence_uploads(quote.deal, evidence_section_keys(cfg))
     issued_letter = covering_letter(quote.deal)
     with tempfile.TemporaryDirectory(prefix='proposal_edit_') as workdir:
+        from .proposal_figures import figure_images, with_images
+
         converter = Converter(Path(workdir) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
+        drafted = with_images(drafted, figure_images(quote.deal, [v.get('blocks') for v in drafted.values()], workdir))
         attachments = {k: materialize(u, Path(workdir) / 'evidence' / k) for k, u in evidence.items() if u}
         letter = materialize_letter(issued_letter, Path(workdir) / 'letter') if issued_letter else None
         try:
@@ -620,14 +626,14 @@ def _generate(quote, actor, job, report, selection):
     cfg = config()
     from .technical_proposal_authoring import MAX_COMPLIANCE_ROWS, compliance_requirements, is_primary_requirement
 
-    requirements, sources, pool, standard = _tender(quote, actor, selection)
+    requirements, sources, pool, standard, precedence = _tender(quote, actor, selection)
     # Compliance and traceability cover the primary tender documents (RFT, SOW, TOR, bulletins,
     # clarifications); referenced standards and specifications remain background excerpts only.
-    scope_first = re.compile(r'terms of reference|\btor\b|scope of work|\bsow\b', re.I)
-    rft_doc = re.compile(r'request for tender|\brft\b', re.I)
-    requirements = sorted(compliance_requirements(item for item in requirements if is_primary_requirement(item)),
-                          key=lambda item: (not scope_first.search(item.get('source_file') or ''),
-                                            bool(rft_doc.search(item.get('source_file') or ''))))[:MAX_COMPLIANCE_ROWS]
+    # Requirements arrive in authority order (latest Tender Bulletin first, RFT last) with the
+    # requirements a bulletin replaced already removed, so the row cap never drops a bulletin.
+    requirements = compliance_requirements(item for item in requirements if is_primary_requirement(item))
+    truncated = len(requirements) > MAX_COMPLIANCE_ROWS
+    requirements = requirements[:MAX_COMPLIANCE_ROWS]
     requirement_ids = {item['id'] for item in requirements}
     next_number = (QuoteTechnicalProposalVersion.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
     facts, provenance = proposal_facts(quote, pool, cfg, next_number)
@@ -644,7 +650,13 @@ def _generate(quote, actor, job, report, selection):
 
     evidence = evidence_uploads(quote.deal, evidence_section_keys(cfg))
     issued_letter = covering_letter(quote.deal)
-    drafted, findings, excerpts_used = {}, [], set()
+    drafted, excerpts_used = {}, set()
+    findings = [finding(item['severity'], item['code'], item['message']) for item in precedence['findings']]
+    for name, entry in provenance.items():
+        if entry.get('supersedes'):
+            findings.append(finding('INFO', 'TB_FACT_OVERRIDE',
+                                    f"{name}: {entry['authority']} gives {entry['value']} ({entry['source']}); "
+                                    f"it replaces {entry['supersedes']} from the earlier tender documents."))
     ai_parts = ai_failed = 0
     planning, planning_issue = planning_excerpt(quote, actor)
     if planning:
@@ -696,6 +708,22 @@ def _generate(quote, actor, job, report, selection):
         # Every AI call failed: storing a version would replace the proposal with empty sections.
         raise AIProviderUnavailable()
 
+    # Tender figures (DEC-TP-001): placed when the method statement is drafted afresh; a kept
+    # method statement keeps its figures (and the reviewer's removals).
+    from proposal_engine.figures import place_figures
+    from .proposal_figures import tender_figures
+
+    method_key = next((s['key'] for s in cfg['sections'] if s['kind'] == 'authored' and any(
+        part.get('key') == 'engineering_execution' for part in s.get('parts') or [])), None)
+    figures = []
+    if (method_key in drafted and job.section_key in ('', None, method_key)
+            and not any(block.get('type') == 'figure' for block in drafted[method_key]['blocks'])):
+        packages = (facts.get('_scope_packages') or (None, []))[1]
+        figures, figure_findings = tender_figures(quote, actor, sources, packages)
+        findings.extend(item | {'section': method_key} for item in figure_findings)
+        if figures:
+            drafted[method_key]['blocks'], figures = place_figures(drafted[method_key]['blocks'], figures, packages)
+
     # A requirement is addressed where a section cites it directly, or cites a tender excerpt
     # that contains the requirement's text.
     pool_text = {item['id']: ' '.join(item['text'].split()).casefold() for item in pool}
@@ -729,9 +757,13 @@ def _generate(quote, actor, job, report, selection):
     for name, entry in inputs.items():
         render_input.setdefault(name, {'blocks': []}).update(entry)
     with tempfile.TemporaryDirectory(prefix='proposal_build_') as workdir:
+        from .proposal_figures import figure_images, with_images
+
         converter = Converter(Path(workdir) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
         attachments = {key: materialize(uploads, Path(workdir) / 'evidence' / key)
                         for key, uploads in evidence.items() if uploads}
+        render_input = with_images(render_input, figure_images(
+            quote.deal, [value.get('blocks') for value in render_input.values()], workdir))
         letter = materialize_letter(issued_letter, Path(workdir) / 'letter') if issued_letter else None
         try:
             rendered = render(cfg, facts, render_input, requirements, traceability, converter, workdir,
@@ -770,12 +802,23 @@ def _generate(quote, actor, job, report, selection):
     registry = {cid: {'kind': pool_by_id[cid]['kind'], 'source': pool_by_id[cid]['source'],
                       'location': pool_by_id[cid]['location'], 'excerpt': pool_by_id[cid]['text'][:600]}
                 for cid in excerpts_used if cid in pool_by_id}
+    # Each tender figure is its own evidence: the tender file and page it was taken from.
+    for section in sections:
+        for block in section['blocks'] or []:
+            if block.get('type') == 'figure':
+                registry[block['figure_id']] = {'kind': 'tender_figure', 'source': block.get('source') or '',
+                                                'location': f"page {block.get('page')}",
+                                                'excerpt': str(block.get('caption') or '')[:600]}
     matrix = []
     for requirement in requirements:
         where = sorted(traceability.get(requirement['id']) or [])
         matrix.append({'requirement_id': requirement['id'], 'proposal_section': where[0] if where else '',
                        'sections': where, 'compliance_status': 'Addressed' if where else 'To be confirmed',
-                       'evidence_reference': [requirement['id']] if where else [], 'review_note': ''})
+                       'evidence_reference': [requirement['id']] if where else [],
+                       'authority': requirement.get('authority') or '',
+                       'amended_by': requirement.get('amended_by_authority') or [],
+                       'review_note': ('Amended by ' + ', '.join(requirement['amended_by_authority'])
+                                       if requirement.get('amended_by_authority') else '')})
     content = {
         'title': f"{quote.deal.deal_code} Technical Proposal", 'template_version': TEMPLATE_VERSION,
         'client_name': quote.client.company_name, 'opportunity_title': quote.deal.deal_name,
@@ -790,8 +833,14 @@ def _generate(quote, actor, job, report, selection):
         'traceability_matrix': [{'requirement_id': rid, 'sections': sorted(keys), 'result': 'mapped'}
                                 for rid, keys in traceability.items()],
         'evidence_registry': registry, 'publication_validation': {'ready': False, 'blockers': []},
-        'sections': sections, 'document_registry': [], 'amendments': [],
-        'requirements_included': len(requirements), 'requirements_truncated': False,
+        'sections': sections, 'document_registry': [], 'amendments': precedence['amendments'],
+        'tender_bulletins': precedence['bulletins'],
+        'superseded_requirements': [{'requirement_id': item['id'], 'source_file': item.get('source_file') or '',
+                                     'clause_location': item.get('clause_location') or '',
+                                     'requirement_text': item['requirement_text'][:600],
+                                     'superseded_by': item.get('superseded_by_authority') or []}
+                                    for item in precedence['superseded']],
+        'requirements_included': len(requirements), 'requirements_truncated': truncated,
         'build_meta': {'engine': 'proposal_engine', 'standard': TEMPLATE_VERSION, 'job_id': str(job.pk),
                        'facts': provenance, 'labels': labels},
         'build_findings': [{k: v for k, v in f.items() if k != 'section'} | ({'section': f['section']} if f.get('section') else {})

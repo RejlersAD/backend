@@ -392,9 +392,14 @@ def regenerate_section(actor, quote_id, section_key, payload):
 def artifact(actor, quote_id, artifact_name, requested_version):
     if artifact_name not in {
         'proposal', 'registry', 'requirements', 'coverage', 'compliance',
-        'traceability', 'preview', 'history', 'build-report', 'inventory',
+        'traceability', 'preview', 'history', 'build-report', 'inventory', 'review-summary',
     }:
         raise ValidationError({'artifact': 'Choose a supported proposal artifact.'})
+    if artifact_name == 'review-summary':
+        # Always the current state: the latest version and a live check of the proposal folder.
+        from .proposal_review_summary import review_summary
+
+        return review_summary(actor, quote_id)
     quote = _quote(actor, quote_id)
     rows = quote.technical_proposal_versions.order_by('-version')
     if requested_version is not None:
@@ -439,5 +444,13 @@ def publication_status(actor, quote_id):
     latest = quote.technical_proposal_versions.order_by('-version').first()
     if latest is None:
         return {'exists': False, 'ready': True, 'blockers': []}
-    validation = _validate_content(latest.content).get('publication_validation') or {}
+    validation = dict(_validate_content(latest.content).get('publication_validation') or {})
+    # The Technical Proposal folder is checked live (DEC-TP-001): no price in the unpriced
+    # Schedule of Fees and no other bid's identification anywhere in the package.
+    from .proposal_folder_update import folder_blockers
+
+    live = folder_blockers(actor, quote)
+    if live:
+        validation['blockers'] = list(validation.get('blockers') or []) + live
+        validation['ready'] = False
     return {'exists': True, **validation, 'version': latest.version}

@@ -43,12 +43,38 @@ class OpportunityFolderTag(models.Model):
         ]
 
 
+STANDARD_FOLDER_KEYS = ['correspondence', 'tender', 'proposal', 'internal', 'submitted', 'award']
+
+
+class OpportunityFolder(models.Model):
+    """A user-created RADAI subfolder inside one of the six standard opportunity folders."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    workspace = models.ForeignKey(OpportunityWorkspace, on_delete=models.CASCADE, related_name='subfolders')
+    folder_key = models.CharField(max_length=30)
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='children')
+    name = models.CharField(max_length=255)
+    normalized_name = models.CharField(max_length=64)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(check=models.Q(folder_key__in=STANDARD_FOLDER_KEYS),
+                                   name='sales_opportunity_subfolder_key'),
+            models.UniqueConstraint(fields=('workspace', 'folder_key', 'normalized_name'),
+                                    condition=models.Q(parent__isnull=True), name='sales_opportunity_subfolder_root_name'),
+            models.UniqueConstraint(fields=('parent', 'normalized_name'),
+                                    condition=models.Q(parent__isnull=False), name='sales_opportunity_subfolder_name'),
+        ]
+
+
 class OpportunityWorkspaceUpload(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     workspace = models.ForeignKey(OpportunityWorkspace, on_delete=models.CASCADE, related_name='uploads')
     request_id = models.UUIDField()
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
     folder_key = models.CharField(max_length=30)
+    subfolder = models.ForeignKey(OpportunityFolder, null=True, blank=True, on_delete=models.PROTECT, related_name='uploads')
     name = models.CharField(max_length=255)
     size = models.PositiveBigIntegerField()
     sha256 = models.CharField(max_length=64)
@@ -80,7 +106,11 @@ class OpportunityWorkspaceUpload(models.Model):
                                    name='sales_upload_storage_encoding'),
             models.UniqueConstraint(fields=('workspace', 'request_id'), name='sales_workspace_upload_request'),
             models.UniqueConstraint(fields=('workspace', 'folder_key', 'normalized_name'),
-                                    condition=models.Q(provider='radai', version_number=1), name='sales_private_attachment_name'),
+                                    condition=models.Q(provider='radai', version_number=1, subfolder__isnull=True),
+                                    name='sales_private_attachment_name'),
+            models.UniqueConstraint(fields=('subfolder', 'normalized_name'),
+                                    condition=models.Q(provider='radai', version_number=1, subfolder__isnull=False),
+                                    name='sales_private_attachment_subfolder_name'),
             models.UniqueConstraint(fields=('document', 'version_number'), name='sales_document_revision_uq'),
             models.CheckConstraint(check=models.Q(version_number__gte=1), name='sales_document_revision_positive'),
         ]
@@ -91,6 +121,7 @@ class OpportunityDocument(models.Model):
     id = models.UUIDField(primary_key=True, editable=False)
     workspace = models.ForeignKey(OpportunityWorkspace, on_delete=models.PROTECT, related_name='documents')
     folder_key = models.CharField(max_length=30)
+    subfolder = models.ForeignKey(OpportunityFolder, null=True, blank=True, on_delete=models.PROTECT, related_name='documents')
     name = models.CharField(max_length=255)
     normalized_name = models.CharField(max_length=400, null=True)
     root_upload = models.OneToOneField(OpportunityWorkspaceUpload, on_delete=models.PROTECT, related_name='root_document')
@@ -100,7 +131,10 @@ class OpportunityDocument(models.Model):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=('workspace', 'folder_key', 'normalized_name'), name='sales_document_name_uq'),
+            models.UniqueConstraint(fields=('workspace', 'folder_key', 'normalized_name'),
+                                    condition=models.Q(subfolder__isnull=True), name='sales_document_name_uq'),
+            models.UniqueConstraint(fields=('subfolder', 'normalized_name'),
+                                    condition=models.Q(subfolder__isnull=False), name='sales_document_subfolder_name_uq'),
         ]
 
 

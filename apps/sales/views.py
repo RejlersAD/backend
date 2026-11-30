@@ -799,10 +799,32 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         provider = request.query_params.get('storage', 'sharepoint')
         if provider not in ('radai', 'sharepoint'):
             raise ValidationError({'storage': 'Choose RADAI or SharePoint storage.'})
+        subfolder = request.query_params.get('subfolder') or None
         if provider == 'radai':
             from .private_attachments import list_private_files
-            return Response(list_private_files(self.get_object(), request.user, folder_key, request.query_params.get('cursor')))
-        return Response(list_workspace_files(self.get_object(), request.user, folder_key, request.query_params.get('cursor')))
+            return Response(list_private_files(self.get_object(), request.user, folder_key,
+                                               request.query_params.get('cursor'), subfolder))
+        return Response(list_workspace_files(self.get_object(), request.user, folder_key,
+                                             request.query_params.get('cursor'), subfolder))
+
+    @action(detail=True, methods=['post'], url_path=r'workspace/folders/(?P<folder_key>[a-z]+)/subfolders')
+    def workspace_subfolders(self, request, pk=None, folder_key=None):
+        from .opportunity_workspace import create_workspace_subfolder
+        provider = request.data.get('storage', 'sharepoint')
+        if provider not in ('radai', 'sharepoint'):
+            raise ValidationError({'storage': 'Choose RADAI or SharePoint storage.'})
+        if set(request.data) - {'name', 'parent', 'storage'}:
+            raise ValidationError({'detail': 'Provide a folder name and an optional parent subfolder.'})
+        name, parent = request.data.get('name'), request.data.get('parent') or None
+        if not isinstance(name, str) or (parent is not None and not isinstance(parent, str)):
+            raise ValidationError({'name': 'Provide a folder name.'})
+        opportunity = self.get_object()
+        if provider == 'radai':
+            from .private_attachments import create_private_subfolder
+            result = create_private_subfolder(opportunity, request.user, folder_key, name.strip(), parent)
+        else:
+            result = create_workspace_subfolder(opportunity, request.user, folder_key, name.strip(), parent)
+        return Response(result, status=201, headers={'Cache-Control': 'no-store, private'})
 
     @action(detail=True, methods=['get', 'delete'], url_path=r'workspace/folders/(?P<folder_key>[a-z]+)/files/(?P<file_id>[^/]+)')
     def workspace_file(self, request, pk=None, folder_key=None, file_id=None):
@@ -855,13 +877,14 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         provider = request.data.get('storage', 'sharepoint')
         if provider not in ('radai', 'sharepoint'):
             raise ValidationError({'storage': 'Choose RADAI or SharePoint storage.'})
-        if set(request.data) - {'file', 'upload_request_id', 'storage'} or len(request.FILES.getlist('file')) != 1:
+        if set(request.data) - {'file', 'upload_request_id', 'storage', 'subfolder'} or len(request.FILES.getlist('file')) != 1:
             raise ValidationError({'file': 'Upload one file and its upload_request_id.'})
         uploaded = request.FILES.get('file')
+        subfolder = request.data.get('subfolder') or None
         if provider == 'radai':
             from .private_attachments import upload_private_file
             result, created = upload_private_file(opportunity, request.user, folder_key,
-                                                  uploaded, request_id)
+                                                  uploaded, request_id, subfolder)
             if str(getattr(uploaded, 'name', '') or '').lower().endswith('.zip'):
                 attempt = OpportunityWorkspaceUpload.objects.get(pk=result['id'][6:])
                 job = OpportunityZipImport.objects.filter(source_upload=attempt).first()
@@ -877,7 +900,7 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                 result = {**result, 'zip_import': {'id': str(job.pk), 'status': job.status}}
             return Response(result, status=201 if created else 200)
         result, created = upload_workspace_file(opportunity, request.user, folder_key,
-                                                uploaded, request_id)
+                                                uploaded, request_id, subfolder)
         return Response(result, status=201 if created else 200)
 
     @action(detail=True, methods=['post'], url_path=r'workspace/folders/(?P<folder_key>[a-z]+)/files/(?P<file_id>[^/]+)/versions/upload')
@@ -1645,6 +1668,21 @@ class QuoteViewSet(viewsets.ModelViewSet):
         from .proposal_evidence import remove_evidence
         return Response(remove_evidence(request.user, pk, section_key, file_id),
                         headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['get', 'post'], url_path='workspace/folder-update')
+    def technical_proposal_workspace_folder_update(self, request, pk=None):
+        """Technical Proposal folder updated in place (DEC-TP-001): GET previews, POST stores new versions."""
+        from .proposal_folder_update import update_technical_proposal_folder
+        headers = {'Cache-Control': 'no-store, private'}
+        if request.method == 'GET':
+            if request.query_params:
+                raise ValidationError({'detail': 'The preview takes no parameters.'})
+            return Response(update_technical_proposal_folder(request.user, pk), headers=headers)
+        if set(request.data) - {'request_id'}:
+            raise ValidationError({'detail': 'Only request_id is accepted.'})
+        request_id = serializers.UUIDField().run_validation(request.data.get('request_id'))
+        return Response(update_technical_proposal_folder(request.user, pk, apply=True, request_id=request_id),
+                        headers=headers)
 
     @action(detail=True, methods=['get'], url_path='workspace/plan')
     def technical_proposal_workspace_plan(self, request, pk=None):

@@ -9,7 +9,7 @@ from django.utils import timezone
 from apps.core.models import TimeStampedModel, SoftDeleteModel
 import uuid
 from decimal import Decimal
-from .workspace_models import (OpportunityDocument, OpportunityFolderTag, OpportunityWorkspace,
+from .workspace_models import (OpportunityDocument, OpportunityFolder, OpportunityFolderTag, OpportunityWorkspace,
                                OpportunityWorkspaceUpload, OpportunityZipImport)  # noqa: F401
 from .classification_models import OpportunityDocumentClassification, OpportunityDocumentClassificationRun, OpportunityDocumentClassificationCommand  # noqa: F401
 from .proposal_review_models import ProposalReviewDocument, ProposalReviewComment, ProposalReviewCommand  # noqa: F401

@@ -84,6 +84,7 @@ components:
 # Files that are recognised but deliberately not assembled (reported as INFO).
 reference_only:
   - {match: 'Technical Proposal Rev \d+\.pdf$', reason: previously compiled proposal output}
+  - {match: '(?:^|/)Technical Proposal \(Q-?\d{4,6}\)\.pdf$', reason: previously compiled proposal output}
   - {match: 'Technical[ -]Proposal.* - (Client\.pdf|Master\.docx|build_report\.md)$', reason: output of an earlier engine build}
   - {match: '0_Cover/TOC_Rejlers', reason: superseded by generated TOC and dividers}
   - {match: 'Organization and Resources/TOC_Rejlers', reason: superseded by generated sub-dividers}
@@ -101,6 +102,12 @@ expected_inputs:
   - {match: '04_Internal/3\. Sub-Contractor Quotes', label: Subcontractor quotes, severity: WARN}
   - {match: '04_Internal/1\. Discipline Inputs', label: Discipline inputs, severity: WARN}
   - {match: '03_Proposal/4\. Bid Review', label: Bid review record, severity: WARN}
+
+# Company registers updated in their original Word/Excel format by the folder update
+# (DEC-TP-001 gap 3). `match` is a regex on the path inside the Technical Proposal folder.
+registers:
+  deliverables: {match: '(?:List of Deliverables|Deliverables? (?:List|Register))[^/]*\.docx$', label: Deliverables Register}
+  schedule_of_fees: {match: '(?:Unpriced[^/]*/[^/]+|(?:Unpriced |Pricing |)Schedule of (?:Fees|Prices|Payment)[^/]*|Pricing Schedule[^/]*)\.(?:docx|xlsx)$', label: Unpriced Schedule of Fees}
 
 # Formats the engine can render into the binder.
 supported_formats: [pdf, docx, doc, pptx, ppt, xlsx, xls]
