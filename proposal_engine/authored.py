@@ -314,10 +314,49 @@ def write_blocks(document, blocks, *, numbered):
             if block.get('text'):
                 _body(document, block['text'], intro)
             _table(document, list(block.get('columns') or []), block['rows'], block)
+        elif kind == 'figure':
+            _figure(document, block)
         elif kind == 'placeholder':
             paragraph = _spacing(document.add_paragraph())
             run = paragraph.add_run(block['text'])
             run.italic = True
+
+
+def _figure(document, block):
+    """A tender figure as issued (DEC-TP-001): picture, caption and its tender source.
+
+    `image_path` is attached at render time from the tender file; without it the caption and
+    source are kept with a note, so the reviewer sees what is missing.
+    """
+    section = document.sections[-1]
+    width = section.page_width - section.left_margin - section.right_margin
+    image = block.get('image_path')
+    if image and Path(image).exists():
+        from PIL import Image
+
+        with Image.open(image) as picture:
+            ratio = picture.height / max(1, picture.width)
+        height_limit = (section.page_height - section.top_margin - section.bottom_margin) * 0.7
+        shown = min(width, int(height_limit / ratio)) if ratio else width
+        paragraph = _spacing(document.add_paragraph(), Pt(6), Pt(2))
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        paragraph.paragraph_format.keep_with_next = True
+        paragraph.add_run().add_picture(str(image), width=Emu(int(shown)))
+    else:
+        paragraph = _spacing(document.add_paragraph(), Pt(6), Pt(2))
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        note = paragraph.add_run('[Tender figure not available: re-select the tender document to include it]')
+        note.italic = True
+    caption = _spacing(document.add_paragraph(), Pt(2), Pt(0))
+    caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    caption.paragraph_format.keep_with_next = True
+    caption.add_run(str(block.get('text') or '')).bold = True
+    source = _spacing(document.add_paragraph(), Pt(0), Pt(8))
+    source.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    page = f", page {block['page']}" if block.get('page') else ''
+    note = source.add_run(f"Source: {Path(str(block.get('source') or 'tender document')).name}{page} (as issued in the tender)")
+    note.italic = True
+    note.font.size = Pt(8)
 
 
 def contents_entries(blocks):
@@ -461,6 +500,11 @@ def compliance_content(requirements, traceability, labels):
         source = Path(requirement.get('source_file') or '').name
         if requirement.get('page'):
             source += f", p. {requirement['page']}"
+        # Bulletin and clarification files are often named "Attachment-1": name the authority.
+        if (requirement.get('authority_tier') or 0) >= 3 and requirement.get('authority'):
+            source = f"{requirement['authority']}: {source}"
+        if requirement.get('amended_by_authority'):
+            source += f" (amended by {', '.join(requirement['amended_by_authority'])})"
         rows.append([str(index), requirement['requirement_text'][:400], source,
                      where, 'Addressed' if links else 'To be confirmed'])
     return {'blocks': [

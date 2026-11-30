@@ -13,7 +13,7 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from apps.rbac.action_policy import module_action_allowed
 from apps.rbac.data_visibility_mixin import build_visibility_filter
 
-from .models import (Client, Deal, OpportunityDocument, OpportunityWorkspace,
+from .models import (Client, Deal, OpportunityDocument, OpportunityFolder, OpportunityWorkspace,
                      OpportunityWorkspaceUpload, ProjectHandover)
 from .attachment_storage import attachment_storage
 from .attachment_streams import configured_limit, prepare_upload
@@ -24,7 +24,7 @@ from .proposal_review_models import (ProposalReviewComment, ProposalReviewComman
                                      ProposalReviewDocument)
 from .workflow import _audit
 from .workspace_graph import (
-    WorkspaceError, WorkspaceGraph, file_projection, version_projection, workspace_config,
+    WorkspaceError, WorkspaceGraph, file_projection, valid_name, version_projection, workspace_config,
 )
 
 
@@ -36,7 +36,11 @@ FOLDERS = (
     ('submitted', 'Submitted', 'Issued proposals and submission receipts'),
     ('award', 'Award', 'Award notices and contract documents'),
 )
+# Bounds ancestry checks; deep enough for any practical folder tree.
+MAX_SUBFOLDER_DEPTH = 20
 MESSAGES = {
+    'subfolder_missing': 'This subfolder is unavailable in the selected opportunity folder. Refresh and retry.',
+    'subfolder_too_deep': f'Subfolders can be nested at most {MAX_SUBFOLDER_DEPTH} levels deep.',
     'not_configured': 'SharePoint workspace setup is not configured.',
     'not_created': 'Create the document workspace for this opportunity.',
     'pending': 'Workspace setup is queued.',
@@ -200,6 +204,8 @@ def _purge_workspace_storage(workspace):
     uploads.update(document=None, previous_upload=None)
     OpportunityDocument.objects.filter(workspace=workspace).delete()
     uploads.delete()
+    # Subfolders are protected only by the uploads and documents removed above.
+    OpportunityFolder.objects.filter(workspace=workspace, parent__isnull=True).delete()
 
 
 @transaction.atomic
@@ -452,30 +458,92 @@ def _ready_folder(opportunity, actor, key, *actions):
     return workspace, graph, folder
 
 
-def list_workspace_files(opportunity, actor, key, cursor=None):
+def _sharepoint_ancestry(graph, item, root_id):
+    """Folders between root_id and item (exclusive), proving item sits inside root_id."""
+    path, parent_id = [], item['parentReference'].get('id')
+    for _ in range(MAX_SUBFOLDER_DEPTH + 1):
+        if parent_id == root_id:
+            return list(reversed(path))
+        if not isinstance(parent_id, str) or not parent_id or parent_id == graph.config.root_item_id:
+            break
+        parent = graph.validate_item(graph.item(parent_id), folder=True)
+        path.append({'id': parent['id'], 'name': parent['name']})
+        parent_id = parent['parentReference'].get('id')
+    raise WorkspaceError('remote_scope_changed')
+
+
+def _sharepoint_subfolder(graph, folder, subfolder_id):
+    """Resolve an optional nested SharePoint folder inside the opportunity folder."""
+    if subfolder_id in (None, '') or subfolder_id == folder['id']:
+        return folder, []
+    if (not isinstance(subfolder_id, str) or not re.fullmatch(r'[A-Za-z0-9!_.-]{1,255}', subfolder_id)
+            or subfolder_id in ('.', '..')):
+        raise ValidationError({'subfolder': 'Choose a subfolder in this opportunity folder.'})
+    try:
+        item = graph.validate_item(graph.item(subfolder_id), folder=True)
+    except WorkspaceError as exc:
+        raise WorkspaceAPIError('subfolder_missing' if exc.code == 'remote_missing' else exc.code,
+                                404 if exc.code == 'remote_missing' else 424) from None
+    path = _sharepoint_ancestry(graph, item, folder['id'])
+    return item, path + [{'id': item['id'], 'name': item['name']}]
+
+
+def _sharepoint_folder_projection(graph, item):
+    return {**file_projection(graph, item), 'is_folder': True,
+            'item_count': item.get('folder', {}).get('childCount')}
+
+
+def list_workspace_files(opportunity, actor, key, cursor=None, subfolder_id=None):
     workspace, graph, folder = _ready_folder(opportunity, actor, key)
+    try:
+        target, path = _sharepoint_subfolder(graph, folder, subfolder_id)
+    except WorkspaceError as exc:
+        raise WorkspaceAPIError(exc.code) from None
     next_link = None
     if cursor:
         try:
             payload = signing.loads(cursor, salt='sales-workspace-files', max_age=900)
-            if payload['workspace'] != str(workspace.pk) or payload['folder'] != folder['id']:
+            if payload['workspace'] != str(workspace.pk) or payload['folder'] != target['id']:
                 raise ValueError()
             next_link = payload['link']
         except (signing.BadSignature, ValueError, KeyError, TypeError):
             raise WorkspaceAPIError('invalid_cursor', 400) from None
     try:
-        page = graph.children(folder['id'], next_link)
+        page = graph.children(target['id'], next_link)
         files = []
         for item in page['value']:
-            # A nested folder is displayed as a SharePoint link; recursion stays there.
-            graph.validate_item(item, parent_id=folder['id'], folder='folder' in item)
-            files.append({**file_projection(graph, item), 'is_folder': 'folder' in item})
-        next_cursor = signing.dumps({'workspace': str(workspace.pk), 'folder': folder['id'],
+            graph.validate_item(item, parent_id=target['id'], folder='folder' in item)
+            files.append(_sharepoint_folder_projection(graph, item) if 'folder' in item
+                         else {**file_projection(graph, item), 'is_folder': False})
+        next_cursor = signing.dumps({'workspace': str(workspace.pk), 'folder': target['id'],
                                      'link': page['@odata.nextLink']}, salt='sales-workspace-files') if page.get('@odata.nextLink') else None
+        current = None if target is folder else _sharepoint_folder_projection(graph, target)
     except WorkspaceError as exc:
         raise WorkspaceAPIError(exc.code) from None
-    return {'folder_key': key, 'files': files, 'item_count': folder.get('folder', {}).get('childCount'),
-            'next_cursor': next_cursor}
+    return {'folder_key': key, 'files': files, 'item_count': target.get('folder', {}).get('childCount'),
+            'next_cursor': next_cursor, 'subfolder': current, 'path': path}
+
+
+def create_workspace_subfolder(opportunity, actor, key, name, parent_id=None):
+    if not valid_name(name):
+        raise ValidationError({'name': 'Use a folder name of 1-200 characters without \\ / : * ? " < > | or a trailing period.'})
+    _, graph, folder = _ready_folder(opportunity, actor, key, 'create', 'update')
+    try:
+        parent, path = _sharepoint_subfolder(graph, folder, parent_id)
+    except WorkspaceError as exc:
+        raise WorkspaceAPIError(exc.code) from None
+    if len(path) >= MAX_SUBFOLDER_DEPTH:
+        raise WorkspaceAPIError('subfolder_too_deep', 400)
+    try:
+        require_access(_actor(actor.pk), opportunity, 'create', 'update')
+        item = graph.create_folder(parent['id'], name)
+    except WorkspaceError as exc:
+        raise WorkspaceAPIError(exc.code, 409 if exc.code == 'name_conflict' else 424) from None
+    _audit(opportunity, actor, 'workspace_subfolder_created', data={
+        'item_id': item['id'], 'folder_key': key, 'storage_provider': 'sharepoint',
+        'parent_id': parent['id']})
+    return {**_sharepoint_folder_projection(graph, item), 'item_count': 0,
+            'path': path + [{'id': item['id'], 'name': item['name']}]}
 
 
 def download_limit():
@@ -488,9 +556,12 @@ def _ready_file(opportunity, actor, key, file_id, *actions):
         raise ValidationError({'file_id': 'Choose a file in this opportunity folder.'})
     workspace, graph, folder = _ready_folder(opportunity, actor, key, *actions)
     try:
-        item = graph.validate_item(graph.item(file_id), parent_id=folder['id'], folder=False)
+        item = graph.validate_item(graph.item(file_id), folder=False)
         if item['id'] != file_id or item.get('folder') is not None or item.get('remoteItem') is not None:
             raise WorkspaceError('remote_scope_changed')
+        if item['parentReference'].get('id') != folder['id']:
+            # Files in user-created subfolders must still sit inside this opportunity folder.
+            _sharepoint_ancestry(graph, item, folder['id'])
     except WorkspaceError as exc:
         raise WorkspaceAPIError(exc.code) from None
     return workspace, graph, folder, item
@@ -569,19 +640,23 @@ def upload_limit():
     return configured_limit('SALES_WORKSPACE_MAX_UPLOAD_BYTES')
 
 
-def upload_workspace_file(opportunity, actor, key, uploaded, request_id):
+def upload_workspace_file(opportunity, actor, key, uploaded, request_id, subfolder_id=None):
     # Validate before reading the payload or making any remote request.
     require_access(actor, opportunity, 'create', 'update')
     try:
         with prepare_upload(uploaded) as prepared:
-            return _upload_workspace_prepared(opportunity, actor, key, uploaded, request_id, prepared)
+            return _upload_workspace_prepared(opportunity, actor, key, uploaded, request_id, prepared, subfolder_id)
     except OSError:
         raise WorkspaceAPIError('private_storage_unavailable') from None
 
 
-def _upload_workspace_prepared(opportunity, actor, key, uploaded, request_id, prepared):
+def _upload_workspace_prepared(opportunity, actor, key, uploaded, request_id, prepared, subfolder_id=None):
     digest = prepared['sha256']
-    workspace, graph, folder = _ready_folder(opportunity, actor, key, 'create', 'update')
+    workspace, graph, standard_folder = _ready_folder(opportunity, actor, key, 'create', 'update')
+    try:
+        folder, _ = _sharepoint_subfolder(graph, standard_folder, subfolder_id)
+    except WorkspaceError as exc:
+        raise WorkspaceAPIError(exc.code) from None
     with transaction.atomic():
         OpportunityWorkspace.objects.select_for_update().get(pk=workspace.pk)
         attempt = OpportunityWorkspaceUpload.objects.filter(workspace=workspace, request_id=request_id).first()
@@ -612,8 +687,12 @@ def _upload_workspace_prepared(opportunity, actor, key, uploaded, request_id, pr
                 raise WorkspaceError('configuration_changed')
             current_workspace, current_graph, current_folder = _ready_folder(opportunity, current_actor, key, 'create', 'update')
             if (current_workspace.pk != workspace.pk or current_graph.config.fingerprint != graph.config.fingerprint
-                    or current_folder['id'] != folder['id']):
+                    or current_folder['id'] != standard_folder['id']):
                 raise WorkspaceError('remote_scope_changed')
+            if folder['id'] != standard_folder['id']:
+                # The destination subfolder must not have moved out of this folder.
+                _sharepoint_ancestry(current_graph, current_graph.validate_item(current_graph.item(folder['id'])),
+                                     standard_folder['id'])
         item = graph.upload(folder['id'], uploaded.name, prepared['original'],
                             size=prepared['size'], before_chunk=current_scope)
         transfer_finished = True

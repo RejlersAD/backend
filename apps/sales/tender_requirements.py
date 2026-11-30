@@ -29,7 +29,7 @@ def _source_text(source):
 def _source_type(text, name=''):
     combined = f'{name}\n{text}'.casefold()
     patterns = (
-        ('Bulletin', r'\btender\s+bulletin\b'),
+        ('Bulletin', r'\btender\s+bulletin\b|(?:^|[/\\])tbs?(?:[\s_\-]*\d{1,3})?(?=[/\\])'),
         ('Addendum', r'\baddendum\b'),
         ('RFT', r'\b(?:request for tender|rft)\b'),
         ('SOW', r'\b(?:statement of work|scope of work|sow)\b'),
@@ -76,7 +76,8 @@ def _statements(text):
     for clause, body, offset in _clauses(text):
         if not body:
             continue
-        for match in re.finditer(r'[^.!?\n]+(?:[.!?](?=\s|$)|\n|$)', body):
+        # A dot between digits ("Clause 4.2 is replaced", "1.5 m") does not end a sentence.
+        for match in re.finditer(r'(?:[^.!?\n]|(?<=\d)\.(?=\d))+(?:[.!?](?=\s|$)|\n|$)', body):
             value = match.group(0).strip(' \t\r\n')
             if value:
                 yield clause, value, offset + match.start()
@@ -132,7 +133,8 @@ def extract_tender_requirements(sources):
         if status == 'partial':
             partial += 1
         text = _source_text(source)
-        source_type = _source_type(text, str(source.get('source_name') or ''))
+        # The archive path counts: ADNOC bulletins sit in folders such as "03_TBs/TB-02/".
+        source_type = _source_type(text, f"{source.get('source_name') or ''}\n{source.get('source_path') or ''}")
         if source_type == 'Specification':
             specification_sources += 1
         linked = bool(source.get('source_id') and source.get('source_identity'))

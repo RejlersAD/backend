@@ -23,15 +23,87 @@ from .classification_models import (OpportunityDocumentClassification,
                                     OpportunityDocumentClassificationRun)
 from .document_versions import (current_uploads, head_token, materialize_document, publish_version,
                                reserve_version, resolve_document, validate_version_input, version_projection)
-from .models import Deal, OpportunityWorkspace, OpportunityWorkspaceUpload
-from .opportunity_workspace import (FOLDERS, WorkspaceAPIError, _actor, _delete_stored_radai_objects,
+from .models import Deal, OpportunityFolder, OpportunityWorkspace, OpportunityWorkspaceUpload
+from .opportunity_workspace import (FOLDERS, MAX_SUBFOLDER_DEPTH, WorkspaceAPIError, _actor, _delete_stored_radai_objects,
                                     require_access, upload_limit, workspace_allowed)
 from .workflow import _audit
+from .workspace_graph import valid_name
+
+SUBFOLDER_PREFIX = 'radai-folder-'
 
 
 def _folder(key):
     if key not in dict((key, name) for key, name, _ in FOLDERS):
         raise ValidationError({'folder_key': 'Choose one of the six opportunity folders.'})
+
+
+def _subfolder(opportunity, key, subfolder_id, *, lock=False):
+    """Resolve an optional RADAI subfolder id within this opportunity folder."""
+    if subfolder_id in (None, ''):
+        return None
+    try:
+        if not isinstance(subfolder_id, str) or not subfolder_id.startswith(SUBFOLDER_PREFIX):
+            raise ValueError()
+        identity = UUID(subfolder_id[len(SUBFOLDER_PREFIX):])
+    except (ValueError, TypeError):
+        raise ValidationError({'subfolder': 'Choose a subfolder in this opportunity folder.'}) from None
+    query = OpportunityFolder.objects.filter(pk=identity, workspace__opportunity=opportunity, folder_key=key)
+    folder = (query.select_for_update() if lock else query).first()
+    if not folder:
+        raise WorkspaceAPIError('subfolder_missing', 404)
+    return folder
+
+
+def _subfolder_path(folder):
+    path = []
+    while folder is not None and len(path) <= MAX_SUBFOLDER_DEPTH:
+        path.append({'id': SUBFOLDER_PREFIX + str(folder.pk), 'name': folder.name})
+        folder = folder.parent
+    return list(reversed(path))
+
+
+def _subfolder_projection(folder, item_count=None):
+    actor = folder.created_by
+    actor_name = (actor.get_full_name() or actor.username) if actor else None
+    return {'id': SUBFOLDER_PREFIX + str(folder.pk), 'name': folder.name, 'is_folder': True,
+            'size': None, 'mime_type': None, 'version': None, 'publication_level': None, 'web_url': None,
+            'created_at': folder.created_at.isoformat(), 'modified_at': folder.created_at.isoformat(),
+            'created_by': actor_name, 'modified_by': actor_name, 'storage_provider': 'radai',
+            'folder_key': folder.folder_key, 'parent_id': SUBFOLDER_PREFIX + str(folder.parent_id) if folder.parent_id else None,
+            'item_count': item_count, 'classification': None}
+
+
+def _normalized_folder_name(name):
+    return hashlib.sha256(unicodedata.normalize('NFC', name).casefold().encode('utf-8')).hexdigest()
+
+
+def create_private_subfolder(opportunity, actor, key, name, parent_id=None):
+    require_access(actor, opportunity, 'create', 'update')
+    _folder(key)
+    if not valid_name(name):
+        raise ValidationError({'name': 'Use a folder name of 1-200 characters without \\ / : * ? " < > | or a trailing period.'})
+    with transaction.atomic():
+        Deal.objects.select_for_update(no_key=True).get(pk=opportunity.pk)
+        require_access(_actor(actor.pk), opportunity, 'create', 'update')
+        workspace, _ = OpportunityWorkspace.objects.get_or_create(opportunity=opportunity)
+        OpportunityWorkspace.objects.select_for_update().get(pk=workspace.pk)
+        parent = _subfolder(opportunity, key, parent_id, lock=True)
+        if parent is not None and len(_subfolder_path(parent)) >= MAX_SUBFOLDER_DEPTH:
+            raise WorkspaceAPIError('subfolder_too_deep', 400)
+        normalized = _normalized_folder_name(name)
+        siblings = OpportunityFolder.objects.filter(workspace=workspace, folder_key=key, parent=parent)
+        if siblings.filter(normalized_name=normalized).exists():
+            raise WorkspaceAPIError('name_conflict', 409)
+        try:
+            with transaction.atomic():
+                folder = OpportunityFolder.objects.create(workspace=workspace, folder_key=key, parent=parent,
+                                                          name=name, normalized_name=normalized, created_by=actor)
+        except IntegrityError:
+            raise WorkspaceAPIError('name_conflict', 409) from None
+        _audit(opportunity, actor, 'workspace_subfolder_created', data={
+            'subfolder_id': str(folder.pk), 'folder_key': key, 'storage_provider': 'radai',
+            'parent_id': str(parent.pk) if parent else None})
+    return {**_subfolder_projection(folder, 0), 'path': _subfolder_path(folder)}
 
 
 def _storage():
@@ -81,6 +153,7 @@ def _project(attempt, viewer=None, classification_state=_UNSET, classification_r
             'modified_at': attempt.updated_at.isoformat(), 'created_by': actor_name, 'modified_by': actor_name,
             **version_projection(attempt, viewer), 'publication_level': None, 'is_folder': False, 'web_url': None,
             'storage_provider': 'radai', 'folder_key': attempt.folder_key,
+            'subfolder_id': SUBFOLDER_PREFIX + str(attempt.subfolder_id) if attempt.subfolder_id else None,
             'classification': (classification_projection(attempt, viewer)
                                if classification_state is _UNSET or classification_run is _UNSET
                                else classification_projection(
@@ -147,16 +220,18 @@ def _read(attempt, storage):
                                 404 if isinstance(exc, FileNotFoundError) else 424) from None
 
 
-def list_private_files(opportunity, actor, key, cursor=None):
+def list_private_files(opportunity, actor, key, cursor=None, subfolder_id=None):
     require_access(actor, opportunity)
     _folder(key)
+    subfolder = _subfolder(opportunity, key, subfolder_id)
     _, fingerprint = _storage()
     after_id, after_updated = None, None
     if cursor:
         try:
             payload = signing.loads(cursor, salt='sales-private-attachments', max_age=900)
-            if (payload['opportunity'], payload['folder'], payload['provider'], payload['storage']) != (
-                    str(opportunity.pk), key, 'radai', fingerprint):
+            if (payload['opportunity'], payload['folder'], payload['provider'], payload['storage'],
+                    payload.get('subfolder')) != (
+                    str(opportunity.pk), key, 'radai', fingerprint, str(subfolder.pk) if subfolder else None):
                 raise ValueError()
             after_id = UUID(payload['after'])
             after_updated = timezone.datetime.fromisoformat(payload['after_updated'])
@@ -164,10 +239,19 @@ def list_private_files(opportunity, actor, key, cursor=None):
                 after_updated = timezone.make_aware(after_updated, timezone.get_default_timezone())
         except (signing.BadSignature, ValueError, TypeError, KeyError):
             raise WorkspaceAPIError('invalid_cursor', 400) from None
-    query = OpportunityWorkspaceUpload.objects.filter(
+    in_folder = OpportunityWorkspaceUpload.objects.filter(
         workspace__opportunity=opportunity, provider='radai', folder_key=key, status='ready',
     )
-    count = query.count()
+    query = in_folder.filter(subfolder=subfolder)
+    children = list(OpportunityFolder.objects.filter(
+        workspace__opportunity=opportunity, folder_key=key, parent=subfolder,
+    ).select_related('created_by').annotate(
+        file_total=Count('uploads', filter=Q(uploads__status='ready', uploads__provider='radai'), distinct=True),
+        folder_total=Count('children', distinct=True),
+    ).order_by('name', 'pk'))
+    # The standard folder keeps its recursive total (matching the sidebar);
+    # a subfolder reports its direct children.
+    count = in_folder.count() if subfolder is None else query.count() + len(children)
     if after_id and after_updated:
         query = query.filter(Q(updated_at__lt=after_updated) | Q(updated_at=after_updated, pk__lt=after_id))
     rows = list(query.select_related(
@@ -180,11 +264,16 @@ def list_private_files(opportunity, actor, key, cursor=None):
         upload_id__in=[row.pk for row in visible_rows])}
     next_cursor = signing.dumps({'opportunity': str(opportunity.pk), 'folder': key, 'provider': 'radai',
                                  'storage': fingerprint, 'after': str(rows[99].pk),
-                                 'after_updated': rows[99].updated_at.isoformat()},
+                                 'after_updated': rows[99].updated_at.isoformat(),
+                                 'subfolder': str(subfolder.pk) if subfolder else None},
                                 salt='sales-private-attachments') if len(rows) > 100 else None
-    return {'folder_key': key, 'storage_provider': 'radai', 'files': [
+    # Subfolders are listed once, ahead of the first page of files.
+    folders = [] if cursor else [_subfolder_projection(child, child.file_total + child.folder_total) for child in children]
+    return {'folder_key': key, 'storage_provider': 'radai', 'files': folders + [
         _project(row, actor, states.get(row.document_id), runs.get(row.pk)) for row in visible_rows],
-            'item_count': count, 'next_cursor': next_cursor}
+            'item_count': count, 'next_cursor': next_cursor,
+            'subfolder': _subfolder_projection(subfolder) if subfolder else None,
+            'path': _subfolder_path(subfolder)}
 
 
 def _file(opportunity, actor, key, file_id, *actions):
@@ -327,12 +416,13 @@ def _compressible(uploaded):
     return not str(getattr(uploaded, 'name', '') or '').lower().endswith(('.zip', '.7z', '.rar', '.gz'))
 
 
-def upload_private_file(opportunity, actor, key, uploaded, request_id):
+def upload_private_file(opportunity, actor, key, uploaded, request_id, subfolder_id=None):
     require_access(actor, opportunity, 'create', 'update')
     _folder(key)
+    subfolder = _subfolder(opportunity, key, subfolder_id)
     try:
         with prepare_upload(uploaded, compress=_compressible(uploaded)) as prepared:
-            return _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared)
+            return _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, subfolder=subfolder)
     except OSError:
         raise WorkspaceAPIError('private_storage_unavailable') from None
 
@@ -352,12 +442,12 @@ def upload_private_version(opportunity, actor, key, file_id, uploaded, request_i
 STALE_UPLOAD_AFTER = timedelta(hours=2)
 
 
-def _release_name(workspace, key, normalized_name):
+def _release_name(workspace, key, normalized_name, subfolder=None):
     """A deleted or failed first version keeps its row for audit but must not block the same
     file name forever (the per-folder name constraint covers every status). An upload that
     is still in progress keeps its reservation."""
     blocking = OpportunityWorkspaceUpload.objects.select_for_update().filter(
-        workspace=workspace, provider='radai', folder_key=key, normalized_name=normalized_name,
+        workspace=workspace, provider='radai', folder_key=key, subfolder=subfolder, normalized_name=normalized_name,
         version_number=1).exclude(status='ready').first()
     if blocking is None:
         return
@@ -367,7 +457,8 @@ def _release_name(workspace, key, normalized_name):
     blocking.save(update_fields=['normalized_name', 'updated_at'])
 
 
-def _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, *, target=None, expected_token='', note=''):
+def _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, *, target=None, expected_token='', note='',
+                     subfolder=None):
     digest = prepared['sha256']
     _, fingerprint = _storage()
     # Casefold can expand valid Unicode names beyond their input length. Keep a
@@ -378,9 +469,14 @@ def _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, *,
         require_access(_actor(actor.pk), opportunity, 'create', 'update')
         workspace, _ = OpportunityWorkspace.objects.get_or_create(opportunity=opportunity)
         OpportunityWorkspace.objects.select_for_update().get(pk=workspace.pk)
+        if subfolder is not None:
+            # Re-resolve under the opportunity lock so the destination is current.
+            subfolder = _subfolder(opportunity, key, SUBFOLDER_PREFIX + str(subfolder.pk), lock=True)
         attempt = OpportunityWorkspaceUpload.objects.select_related('workspace', 'actor').filter(workspace=workspace, request_id=request_id).first()
         if attempt and (attempt.provider, attempt.actor_id, attempt.folder_key, attempt.name, attempt.size, attempt.sha256) != (
                 'radai', actor.pk, key, uploaded.name, prepared['size'], digest):
+            raise WorkspaceAPIError('upload_conflict', 409)
+        if attempt and not target and attempt.subfolder_id != (subfolder.pk if subfolder else None):
             raise WorkspaceAPIError('upload_conflict', 409)
         document = None
         if target:
@@ -398,7 +494,8 @@ def _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, *,
                 note = 'Reupload from folder upload'
         else:
             existing = current_uploads(OpportunityWorkspaceUpload.objects.select_for_update(of=('self',)).filter(
-                workspace=workspace, provider='radai', folder_key=key, normalized_name=normalized_name, status='ready',
+                workspace=workspace, provider='radai', folder_key=key, subfolder=subfolder,
+                normalized_name=normalized_name, status='ready',
             )).select_related('document__head_upload').order_by('-version_number', '-pk').first()
             if existing:
                 _identity(existing)
@@ -427,15 +524,16 @@ def _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, *,
             attempt.save(update_fields=['status', 'error_code', 'updated_at'])
         else:
             if not target and OpportunityWorkspaceUpload.objects.filter(workspace=workspace, provider='radai', folder_key=key,
+                                                                         subfolder=subfolder,
                                                                          normalized_name=normalized_name, version_number=1,
                                                                          status='ready').exists():
                 raise WorkspaceAPIError('name_conflict', 409)
             if not target:
-                _release_name(workspace, key, normalized_name)
+                _release_name(workspace, key, normalized_name, subfolder)
             mime = str(getattr(uploaded, 'content_type', '') or '')
             attempt = reserve_version(document, target, actor, uploaded, request_id, prepared, fingerprint,
                                       normalized_name, expected_token, note) if target else OpportunityWorkspaceUpload(workspace=workspace, request_id=request_id, actor=actor,
-                folder_key=key, name=uploaded.name, size=prepared['size'], sha256=digest, provider='radai',
+                folder_key=key, subfolder=subfolder, name=uploaded.name, size=prepared['size'], sha256=digest, provider='radai',
                 storage_encoding=prepared['storage_encoding'], stored_size=prepared['stored_size'],
                 stored_sha256=prepared['stored_sha256'],
                 storage_fingerprint=fingerprint, normalized_name=normalized_name,
@@ -480,7 +578,7 @@ def _upload_prepared(opportunity, actor, key, uploaded, request_id, prepared, *,
             require_access(_actor(actor.pk), opportunity, 'create', 'update')
             _identity(locked)
             if locked.status != 'uploading' or any(getattr(locked, field) != getattr(attempt, field) for field in (
-                    'request_id', 'provider', 'workspace_id', 'actor_id', 'folder_key', 'name', 'size', 'sha256',
+                    'request_id', 'provider', 'workspace_id', 'actor_id', 'folder_key', 'subfolder_id', 'name', 'size', 'sha256',
                     'storage_name', 'storage_fingerprint', 'normalized_name',
                     'document_id', 'version_number', 'previous_upload_id', 'revision_note', 'expected_head_token',
                     'storage_encoding', 'stored_size', 'stored_sha256')):

@@ -35,7 +35,7 @@ def materialize_document(upload):
     if upload.provider != 'radai' or upload.status != 'ready' or upload.version_number != 1:
         raise WorkspaceAPIError('attachment_integrity_failed')
     document = OpportunityDocument.objects.create(
-        id=upload.pk, workspace_id=upload.workspace_id, folder_key=upload.folder_key,
+        id=upload.pk, workspace_id=upload.workspace_id, folder_key=upload.folder_key, subfolder_id=upload.subfolder_id,
         name=upload.name, normalized_name=upload.normalized_name, root_upload=upload, head_upload=upload,
     )
     upload.document = document
@@ -85,7 +85,7 @@ def reserve_version(document, target, actor, uploaded, request_id, prepared, fin
         raise WorkspaceAPIError('attachment_integrity_failed')
     attempt = OpportunityWorkspaceUpload(
         workspace_id=document.workspace_id, request_id=request_id, actor=actor,
-        folder_key=document.folder_key, name=uploaded.name, size=prepared['size'], sha256=prepared['sha256'],
+        folder_key=document.folder_key, subfolder_id=document.subfolder_id, name=uploaded.name, size=prepared['size'], sha256=prepared['sha256'],
         provider='radai', storage_encoding=prepared['storage_encoding'], stored_size=prepared['stored_size'],
         stored_sha256=prepared['stored_sha256'], storage_fingerprint=fingerprint, normalized_name=normalized_name,
         document=document, version_number=latest_version + 1, previous_upload=head,

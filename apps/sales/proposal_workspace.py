@@ -15,6 +15,8 @@ _TOP_LEVEL_FIELDS = {
     'evidence_registry', 'publication_validation', 'sections', 'document_registry',
     'amendments', 'requirements_included', 'requirements_truncated',
     'build_meta', 'build_findings', 'build_inventory',
+    # Tender Bulletin precedence (DEC-TP-001): bulletins applied and requirements they replaced.
+    'tender_bulletins', 'superseded_requirements',
     # Reviewer header/footer lines (effective, and the reviewer's override) for the rendered pages.
     'layout', 'layout_override',
 }
@@ -84,6 +86,9 @@ def _validate_content(content, *, prior=None):
         'compliance_matrix', 'traceability_matrix', 'document_registry',
     ):
         if not isinstance(result.get(field), list):
+            raise ValidationError({field: 'Use a list.'})
+    for field in ('tender_bulletins', 'superseded_requirements'):   # optional: versions before DEC-TP-001 TBs
+        if field in result and not isinstance(result[field], list):
             raise ValidationError({field: 'Use a list.'})
     if not isinstance(result.get('evidence_registry'), dict):
         raise ValidationError({'evidence_registry': 'Use an object keyed by evidence ID.'})

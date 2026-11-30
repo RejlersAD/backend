@@ -70,8 +70,10 @@ def validate_publication(
             paragraph_id = paragraph.get('id')
             if paragraph_id:
                 paragraph_ids[(paragraph_id, key)] = paragraph
-            if not requirement_ids or paragraph.get('kind') == 'reviewer':
-                continue  # reviewer-written text is attributed to its reviewer, not to the tender
+            if not requirement_ids or paragraph.get('kind') in ('reviewer', 'figure'):
+                # Reviewer-written text is attributed to its reviewer; a tender figure (DEC-TP-001)
+                # to the tender file and page it was taken from (its evidence id), not to a requirement.
+                continue
             reqs = set(paragraph.get('requirement_ids') or [])
             evidence = set(paragraph.get('evidence_ids') or [])
             if not reqs or not evidence or not reqs <= requirement_ids or not evidence <= evidence_ids:
