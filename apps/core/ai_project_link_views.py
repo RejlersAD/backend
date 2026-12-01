@@ -141,6 +141,27 @@ class AIWorkspaceRegisterImportView(APIView):
         return Response(result)
 
 
+class AIWorkspaceRegisterScheduleView(APIView):
+    """Primavera P6 schedule (.xer) into the register, in two steps so a person decides what changes:
+    POST multipart file -> proposed matches and date / status changes (nothing saved);
+    POST {action: 'apply', file, rows: [{doc_id, planned_start, planned_finish, actual_issue, status}]} -> saved."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, workspace_id):
+        from apps.project_control import register_xer
+        workspace, project, _can_edit = _register_access(request, workspace_id, write=True)
+        if request.data.get('action') == 'apply':
+            result = register_xer.apply(project, request.data.get('rows'), request.user)
+            _register_audit(request, workspace, project, 'update', {
+                'schedule_file': str(request.data.get('file') or '')[:120], 'schedule_rows_updated': result['updated'],
+                'changes': {doc: changes for doc, changes in list(result['changes'].items())[:50]}})
+            return Response({'updated': result['updated'], 'unchanged': result['unchanged']})
+        upload = request.FILES.get('file')
+        if not upload:
+            raise ValidationError({'file': 'Choose the Primavera P6 schedule (.xer).'})
+        return Response(register_xer.preview(project, upload))
+
+
 class AIWorkspaceRegisterRowView(APIView):
     """PATCH one deliverable (status, rev, dates, responsible, remarks), or 'info' for the KOM date and PM."""
     permission_classes = [IsAuthenticated]

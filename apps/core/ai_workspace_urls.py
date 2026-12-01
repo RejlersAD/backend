@@ -12,7 +12,8 @@ from .ai_workspace_views import (AIWorkspaceArchivedListView, AIWorkspaceRestore
     AISkillListView, AISkillDetailView, AIRecentConversationsView)
 from .ai_project_link_views import (AIEngineeringStandardView, AIWorkspaceProjectDocumentImportView,
                                     AIWorkspaceProjectPulseView, AIWorkspaceRegisterImportView,
-                                    AIWorkspaceRegisterRowView, AIWorkspaceRegisterView)
+                                    AIWorkspaceRegisterRowView, AIWorkspaceRegisterScheduleView,
+                                    AIWorkspaceRegisterView)
 
 urlpatterns = [
     path('models/', AIWorkspaceModelsView.as_view()),
@@ -49,6 +50,7 @@ urlpatterns = [
     path('<int:workspace_id>/project-pulse/documents/', AIWorkspaceProjectDocumentImportView.as_view()),
     path('<int:workspace_id>/register/', AIWorkspaceRegisterView.as_view()),
     path('<int:workspace_id>/register/import/', AIWorkspaceRegisterImportView.as_view()),
+    path('<int:workspace_id>/register/schedule/', AIWorkspaceRegisterScheduleView.as_view()),
     path('<int:workspace_id>/register/<str:doc_id>/', AIWorkspaceRegisterRowView.as_view()),
     path('<int:workspace_id>/activity/', AIWorkspaceActivityView.as_view()),
     path('<int:workspace_id>/knowledge/', AIWorkspaceKnowledgeView.as_view()),
