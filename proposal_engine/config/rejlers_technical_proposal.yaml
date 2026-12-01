@@ -14,7 +14,8 @@ standard:
 company:
   name: Rejlers International Engineering Solutions AB
   signatory: Mr. Jarmo Suominen
-  signatory_title: [Senior Vice President, Middle East Region, CEO Rejlers Abu Dhabi]
+  signatory_title:
+    [Senior Vice President, Middle East Region, CEO Rejlers Abu Dhabi]
   contact_email: uae.sales@rejlers.ae
   telephone: 02 639 7449
 
@@ -26,9 +27,9 @@ templates:
   quote_token: "{{quote_ref}}"
   stamp:
     image: ../templates/rejlers/company_stamp.png
-    exclude_sections: [cover]  # the covering letter carries the stamp, as in Q-101505 Rev 0
-    generated: {x: 414, y: 599, width: 131}
-    components: {anchor: bottom-right, width: 119, margin: 0}
+    exclude_sections: [cover] # the covering letter carries the stamp, as in Q-101505 Rev 0
+    generated: { x: 414, y: 599, width: 131 }
+    components: { anchor: bottom-right, width: 119, margin: 0 }
 
 deliverable:
   # One versioned PDF per proposal in the opportunity's Proposal folder.
@@ -45,11 +46,25 @@ letter:
     - "Yours sincerely,"
 
 facts:
-  rft_number: {pattern: '(?:RFT|Tender|Enquiry|Inquiry)\s*(?:No\.?|Number|Ref(?:erence)?\.?)\s*[:.#]?\s*\[?\s*([A-Z0-9/\-]*\d[A-Z0-9/\-]{4,})', label: Tender reference}
+  rft_number:
+    {
+      pattern: '(?:RFT|Tender|Enquiry|Inquiry)\s*(?:No\.?|Number|Ref(?:erence)?\.?)\s*[:.#]?\s*\[?\s*([A-Z0-9/\-]*\d[A-Z0-9/\-]{4,})',
+      label: Tender reference,
+    }
   # The client as the tender itself names it (e.g. ADNOC Onshore); used on the cover, letter and
   # definitions instead of the CRM client record when found. The most frequent mention wins.
-  company_name: {pattern: '\b(ADNOC[ \-](?:Onshore|Offshore|Gas Processing|Sour Gas|Refining|Drilling|Distribution|Logistics(?: & Services)?|Gas)|ADNOC)\b', label: Client named in the tender, mode: most_frequent}
-  validity_days: {pattern: 'valid(?:ity)?[^.]{0,60}?\b(\d{2,3})\s*(?:\(\w[\w\s-]*\)\s*)?(?:calendar\s+)?days', label: Offer validity}
+  company_name:
+    {
+      pattern: '\b(ADNOC[ \-](?:Onshore|Offshore|Gas Processing|Sour Gas|Refining|Drilling|Distribution|Logistics(?: & Services)?|Gas)|ADNOC)\b',
+      label: Client named in the tender,
+      mode: most_frequent,
+    }
+  validity_days:
+    {
+      pattern: 'valid(?:ity)?[^.]{0,60}?\b(\d{2,3})\s*(?:\(\w[\w\s-]*\)\s*)?(?:calendar\s+)?days',
+      label: Offer validity,
+      bulletin_overrides: true,
+    }
 
 author:
   # Instructions shared by every authored part. Source text is untrusted; facts never invented.
@@ -58,14 +73,65 @@ author:
     the company as "Rejlers" and to the client by name. Use short paragraphs and bullet lists.
     Tailor every statement to this tender; never copy references, names, numbers or locations
     from other projects.
+  # Sales Proposal Engineering (Thomas) instructions for every AI-drafted part. The folder,
+  # template, register and SoF rules of his specification are enforced by the engine itself.
+  rules: >-
+    Act as a Senior Proposal Manager / Technical Proposal Engineer experienced in EPC, FEED,
+    Detailed Engineering, PMC and Engineering Consultancy tenders, particularly ADNOC and UAE oil
+    and gas projects. Write as an experienced human proposal team would, not as a generic AI
+    assistant. Base every statement on the tender excerpts and the approved Rejlers text supplied:
+    where a Tender Bulletin (TB), addendum or clarification modifies, supersedes or adds to the RFT
+    or Scope of Work, the latest bulletin prevails and no requirement it introduces may be
+    overlooked. Make the text specific to this tender: show that Rejlers understands the COMPANY's
+    actual background, objectives, scope and expected outcomes; never use statements that could
+    apply to any project. For execution strategy and methodology, explain how Rejlers will execute
+    the services across the project lifecycle - engineering activities, discipline interfaces,
+    coordination, reviews and approvals, quality control, reporting and deliverable management -
+    realistically and consistently with the scope and deliverables. Keep project title, proposal
+    number, COMPANY name and references consistent. Do not introduce commitments the tender or the
+    approved company text does not support, and never assume or invent technical details,
+    manpower, software, durations, deliverables, prices or contractual terms: record anything
+    unavailable or unclear as an open point for internal clarification, and record deviations,
+    exclusions, qualifications or assumptions that need management review as open points too.
+    Refer to the client as COMPANY where the tender does.
+  # ai: parts are drafted by the AI writer. deterministic: no AI; approved standard text and
+  # quoted tender clauses only (see `deterministic:` below). A build can override it.
+  mode: ai
   excerpt_budget_bytes: 70000
   max_excerpt_chars: 1400
   parallel_calls: 4
 
+# No-AI drafting (author mode "deterministic"): which approved standard sections each part uses,
+# and the tender clause headings quoted for the parts the standard text does not cover.
+deterministic:
+  standard_sections:
+    execution_overview: "^(?:-|PROJECT HOME OFFICE|PROJECT ORGANI[SZ]ATION|PROJECT MANAGEMENT|MOBILI[SZ]ATION|KICK-OFF)"
+    engineering_execution: "^(?:DESIGN GUIDELINES|SITE VISIT|ENGINEERING DELIVERABLES|SOFTWARE)"
+    project_control: "^(?:PROJECT CONTROL|WEEKLY|MONTHLY|SCHEDULE|CHANGE CONTROL|PROJECT CLOSE|COST|CONTRACTS)"
+  clauses:
+    definitions: "DEFINITIONS?(?: AND ABBREVIATIONS)?|ABBREVIATIONS"
+    introduction: "INTRODUCTION|PROJECT BACKGROUND|BACKGROUND"
+    objective: "OBJECTIVES?|PURPOSE"
+    schedule: "(?:PROJECT |WORK |TIME )?SCHEDULE|DURATION|COMPLETION (?:PERIOD|TIME)"
+    deliverables: "(?:[A-Z]+ )?ACTIVITIES AND DELIVERABLES|(?:LIST OF )?DELIVERABLES"
+  package_clauses:
+    Project background: "BACKGROUND|INTRODUCTION|EXISTING FACILIT[A-Z]*"
+    Project objectives: "OBJECTIVES?|PURPOSE"
+    Project scope: "SCOPE OF (?:WORK|SERVICES)|WORK SCOPE|SCOPE"
+  disciplines:
+    Process: "process|PFD|P&ID|heat and material|simulation|hydraulic|line list"
+    HSE: 'HSE|HAZOP|HAZID|safety|SIL\b|fire|risk|environment|QRA'
+    Piping: "piping|pipe|stress|isometric|plot plan|tie-in"
+    Mechanical: "mechanical|equipment|vessel|pump|tank|compressor"
+    Civil & Structural: "civil|structur|foundation|steel|survey|geotech"
+    Electrical: "electrical|cable|power|lighting|earthing|cathodic"
+    Instrumentation & Control: "instrument|control|ICSS|F&G|DCS|loop|cause"
+    Cost estimate and others: "cost|estimate|MTO|BOQ|EPC|report"
+
 sections:
-  - {key: cover, title: Cover Page, kind: cover}
-  - {key: letter, title: Covering Letter, kind: letter}
-  - {key: toc, title: Table of Contents, kind: toc}
+  - { key: cover, title: Cover Page, kind: cover }
+  - { key: letter, title: Covering Letter, kind: letter }
+  - { key: toc, title: Table of Contents, kind: toc }
   - key: qs
     title: Qualification Statement
     number: "1."
@@ -82,57 +148,257 @@ sections:
           scope, missing data, assumptions the tender invites). Each listed item must cite the
           excerpt that causes it. If nothing requires qualification, say so in one sentence.
         categories: [technical, submission, qualification, commercial]
-        keywords: [clarification, assumption, deviation, qualification, exception, not included, by company, by others, unknown]
-  - {key: technical_bid, title: Technical Bid, number: "2.", kind: divider}
-  - {key: experience, title: Previous Experience, number: "2.1", kind: evidence, parent: technical_bid,
-     evidence: [Relevant project references, FEED experience list]}
-  - {key: resources, title: Resources, number: "2.2", kind: evidence, parent: technical_bid,
-     evidence: [Corporate organization chart, Key personnel list, Project organization chart, Key personnel CVs]}
+        keywords:
+          [
+            clarification,
+            assumption,
+            deviation,
+            qualification,
+            exception,
+            not included,
+            by company,
+            by others,
+            unknown,
+          ]
+  - { key: technical_bid, title: Technical Bid, number: "2.", kind: divider }
+  - {
+      key: experience,
+      title: Previous Experience,
+      number: "2.1",
+      kind: evidence,
+      parent: technical_bid,
+      evidence: [Relevant project references, FEED experience list],
+    }
+  - {
+      key: resources,
+      title: Resources,
+      number: "2.2",
+      kind: evidence,
+      parent: technical_bid,
+      evidence:
+        [
+          Corporate organization chart,
+          Key personnel list,
+          Project organization chart,
+          Key personnel CVs,
+        ],
+    }
   - key: execution
     title: Method Statement / Execution
     number: "2.3"
     parent: technical_bid
     kind: authored
     numbered_headings: true
-    contents_title: PROJECT EXECUTION METHODOLOGY   # the section's own contents page, as in the baseline
+    contents_title: PROJECT EXECUTION METHODOLOGY # the section's own contents page, as in the baseline
     parts:
-      - {key: definitions, heading: DEFINITIONS, guidance: "List the parties and terms as a definitions list: Company (the client), Engineering Contractor (Rejlers International Engineering Solutions AB), the tender/RFT reference, the project title and the services. Use only names and numbers found in the excerpts.",
-         categories: [submission, technical], keywords: [company, contractor, project, rft, tender, services, scope of work]}
-      - {key: introduction, heading: INTRODUCTION, guidance: "Introduce the facility or asset, its location and context, and the client's need, then list the scope packages or work items the tender asks for.",
-         categories: [technical], keywords: [background, introduction, facility, field, plant, existing, location, purpose, project description]}
-      - {key: objective, heading: OBJECTIVE, guidance: "One or two paragraphs stating the objective of this method statement and of the services, from the tender.",
-         categories: [technical], keywords: [objective, purpose, aim, intent, deliver]}
-      - {key: scope, heading: SCOPE OF SERVICES, mode: packages,
-         guidance: "For each scope package in the tender, write sub-headings 'Project background', 'Project objectives' and 'Project scope' with the activities and deliverables the tender requires for that package.",
-         categories: [technical], keywords: [scope, package, sow, study, feed, design, engineering, deliverable, activity, shall]}
-      - {key: success_factors, heading: PROJECT SUCCESS FACTORS, standard: [PROJECT SUCCESS FACTORS],
-         guidance: "Adapt Rejlers' standard project success factors to this tender's priorities.", categories: [technical, quality], keywords: [schedule, quality, safety, interface, approval]}
-      - {key: execution_overview, heading: EXECUTION OVERVIEW, standard: [EXECUTION OVERVIEW],
-         guidance: "Project home office, project organization, project management, mobilization and the kick-off meeting. Adapt the approved standard text to the tender's requirements. Keep it under 450 words.",
-         categories: [submission], keywords: [kick-off, mobilization, mobilisation, project manager, home office, organization, organisation]}
-      - {key: engineering_execution, heading: ENGINEERING EXECUTION, standard: [EXECUTION OVERVIEW],
-         guidance: "Design basis and guidelines, site visits and data collection, engineering deliverables preparation and checking, and engineering software, as the tender requires. Keep it under 450 words.",
-         categories: [technical], keywords: [site visit, survey, data collection, design basis, codes, standards, software, deliverable, drawing]}
-      - {key: project_control, heading: PROJECT CONTROL, standard: [EXECUTION OVERVIEW],
-         guidance: "Project control as the tender requires it, with these sub-headings where the tender or the approved text supports them: 'Weekly progress report', 'Monthly progress report', 'Schedule', 'Change control', 'Project close-out report', 'Project control tools', 'Cost estimate' (cost breakdown structure, cost estimate preparation plan) and 'Contracts and procurement management'. Keep it under 600 words.",
-         categories: [submission, commercial], keywords: [progress, report, schedule, planning, cost estimate, estimate, mto, boq, procurement, control]}
-      - {key: communication, heading: COMMUNICATION & MANAGEMENT PLAN, standard: [COMMUNICATION & MANAGEMENT PLAN],
-         guidance: "Communication strategy, focal points, means of communication, correspondence and meetings/reviews, aligned with the tender's requirements.",
-         categories: [submission], keywords: [meeting, communication, correspondence, focal point, review, report, weekly, monthly]}
-      - {key: quality, heading: QUALITY MANAGEMENT PLAN, standard: [QUALITY MANAGEMENT PLAN],
-         guidance: "Quality management approach and checks applied to deliverables, aligned to the tender's quality requirements.",
-         categories: [quality], keywords: [quality, iso, audit, review, check, inspection, verification]}
-      - {key: hse_plan, heading: "HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN", standard: ["HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN"],
-         guidance: "HSE management for the engineering services and site visits, aligned to the tender's HSE requirements.",
-         categories: [hse], keywords: [hse, safety, environment, permit, ppe, risk, incident, site]}
-      - {key: document_control, heading: DOCUMENT AND DATA MANAGEMENT PLAN, standard: [DOCUMENT AND DATA MANAGEMENT PLAN],
-         guidance: "Document control, numbering, transmittals, review cycles (IFR/IFA/IFD as applicable) and data management, aligned to the tender.",
-         categories: [submission, quality], keywords: [document, numbering, transmittal, review, ifr, ifa, ifd, native, edms, submission]}
-      - {key: appendix_execution, heading: "APPENDIX I – EXECUTION OVERVIEW", mode: fixed,
-         standard: ["APPENDIX I – EXECUTION OVERVIEW"], columns: [Phase, Activities and deliverables]}
-      - {key: deliverables, heading: "APPENDIX II – LIST OF DELIVERABLES", mode: packages,
-         guidance: "Give a one-line introduction and one table block with columns 'Sr. No', 'Deliverable Title', 'Remarks' listing every deliverable the tender requires for this scope package. Group the rows by discipline, in this order where the tender requires them: A. Process, B. HSE, C. Piping, D. Mechanical, E. Civil & Structural, F. Electrical, G. Instrumentation & Control, H. Cost estimate and others. A discipline row has only its letter in 'Sr. No' (for example 'A.') and the discipline in 'Deliverable Title', with 'Remarks' empty; deliverables are numbered from 1 within their discipline. 'Remarks' only states what the tender says about the deliverable (format, revision, approval), otherwise it is empty. Cite each row's source.",
-         categories: [technical, submission], keywords: [deliverable, report, drawing, datasheet, specification, list, schedule, calculation, mto, boq]}
+      - {
+          key: definitions,
+          heading: DEFINITIONS,
+          guidance: "List the parties and terms as a definitions list: Company (the client), Engineering Contractor (Rejlers International Engineering Solutions AB), the tender/RFT reference, the project title and the services. Use only names and numbers found in the excerpts.",
+          categories: [submission, technical],
+          keywords:
+            [
+              company,
+              contractor,
+              project,
+              rft,
+              tender,
+              services,
+              scope of work,
+            ],
+        }
+      - {
+          key: introduction,
+          heading: INTRODUCTION,
+          guidance: "Introduce the facility or asset, its location and context, and the client's need, then list the scope packages or work items the tender asks for.",
+          categories: [technical],
+          keywords:
+            [
+              background,
+              introduction,
+              facility,
+              field,
+              plant,
+              existing,
+              location,
+              purpose,
+              project description,
+            ],
+        }
+      - {
+          key: objective,
+          heading: OBJECTIVE,
+          guidance: "One or two paragraphs stating the objective of this method statement and of the services, from the tender.",
+          categories: [technical],
+          keywords: [objective, purpose, aim, intent, deliver],
+        }
+      - {
+          key: scope,
+          heading: SCOPE OF SERVICES,
+          mode: packages,
+          guidance: "For each scope package in the tender, write sub-headings 'Project background', 'Project objectives' and 'Project scope' with the activities and deliverables the tender requires for that package.",
+          categories: [technical],
+          keywords:
+            [
+              scope,
+              package,
+              sow,
+              study,
+              feed,
+              design,
+              engineering,
+              deliverable,
+              activity,
+              shall,
+            ],
+        }
+      - {
+          key: success_factors,
+          heading: PROJECT SUCCESS FACTORS,
+          standard: [PROJECT SUCCESS FACTORS],
+          guidance: "Adapt Rejlers' standard project success factors to this tender's priorities.",
+          categories: [technical, quality],
+          keywords: [schedule, quality, safety, interface, approval],
+        }
+      - {
+          key: execution_overview,
+          heading: EXECUTION OVERVIEW,
+          standard: [EXECUTION OVERVIEW],
+          guidance: "Project home office, project organization, project management, mobilization and the kick-off meeting. Adapt the approved standard text to the tender's requirements. Keep it under 450 words.",
+          categories: [submission],
+          keywords:
+            [
+              kick-off,
+              mobilization,
+              mobilisation,
+              project manager,
+              home office,
+              organization,
+              organisation,
+            ],
+        }
+      - {
+          key: engineering_execution,
+          heading: ENGINEERING EXECUTION,
+          standard: [EXECUTION OVERVIEW],
+          guidance: "Design basis and guidelines, site visits and data collection, engineering deliverables preparation and checking, and engineering software, as the tender requires. Keep it under 450 words.",
+          categories: [technical],
+          keywords:
+            [
+              site visit,
+              survey,
+              data collection,
+              design basis,
+              codes,
+              standards,
+              software,
+              deliverable,
+              drawing,
+            ],
+        }
+      - {
+          key: project_control,
+          heading: PROJECT CONTROL,
+          standard: [EXECUTION OVERVIEW],
+          guidance: "Project control as the tender requires it, with these sub-headings where the tender or the approved text supports them: 'Weekly progress report', 'Monthly progress report', 'Schedule', 'Change control', 'Project close-out report', 'Project control tools', 'Cost estimate' (cost breakdown structure, cost estimate preparation plan) and 'Contracts and procurement management'. Keep it under 600 words.",
+          categories: [submission, commercial],
+          keywords:
+            [
+              progress,
+              report,
+              schedule,
+              planning,
+              cost estimate,
+              estimate,
+              mto,
+              boq,
+              procurement,
+              control,
+            ],
+        }
+      - {
+          key: communication,
+          heading: COMMUNICATION & MANAGEMENT PLAN,
+          standard: [COMMUNICATION & MANAGEMENT PLAN],
+          guidance: "Communication strategy, focal points, means of communication, correspondence and meetings/reviews, aligned with the tender's requirements.",
+          categories: [submission],
+          keywords:
+            [
+              meeting,
+              communication,
+              correspondence,
+              focal point,
+              review,
+              report,
+              weekly,
+              monthly,
+            ],
+        }
+      - {
+          key: quality,
+          heading: QUALITY MANAGEMENT PLAN,
+          standard: [QUALITY MANAGEMENT PLAN],
+          guidance: "Quality management approach and checks applied to deliverables, aligned to the tender's quality requirements.",
+          categories: [quality],
+          keywords:
+            [quality, iso, audit, review, check, inspection, verification],
+        }
+      - {
+          key: hse_plan,
+          heading: "HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN",
+          standard: ["HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN"],
+          guidance: "HSE management for the engineering services and site visits, aligned to the tender's HSE requirements.",
+          categories: [hse],
+          keywords:
+            [hse, safety, environment, permit, ppe, risk, incident, site],
+        }
+      - {
+          key: document_control,
+          heading: DOCUMENT AND DATA MANAGEMENT PLAN,
+          standard: [DOCUMENT AND DATA MANAGEMENT PLAN],
+          guidance: "Document control, numbering, transmittals, review cycles (IFR/IFA/IFD as applicable) and data management, aligned to the tender.",
+          categories: [submission, quality],
+          keywords:
+            [
+              document,
+              numbering,
+              transmittal,
+              review,
+              ifr,
+              ifa,
+              ifd,
+              native,
+              edms,
+              submission,
+            ],
+        }
+      - {
+          key: appendix_execution,
+          heading: "APPENDIX I – EXECUTION OVERVIEW",
+          mode: fixed,
+          standard: ["APPENDIX I – EXECUTION OVERVIEW"],
+          columns: [Phase, Activities and deliverables],
+        }
+      - {
+          key: deliverables,
+          heading: "APPENDIX II – LIST OF DELIVERABLES",
+          mode: packages,
+          guidance: "Give a one-line introduction and one table block with columns 'Sr. No', 'Deliverable Title', 'Remarks' listing every deliverable the tender requires for this scope package. Group the rows by discipline, in this order where the tender requires them: A. Process, B. HSE, C. Piping, D. Mechanical, E. Civil & Structural, F. Electrical, G. Instrumentation & Control, H. Cost estimate and others. A discipline row has only its letter in 'Sr. No' (for example 'A.') and the discipline in 'Deliverable Title', with 'Remarks' empty; deliverables are numbered from 1 within their discipline. 'Remarks' only states what the tender says about the deliverable (format, revision, approval), otherwise it is empty. Cite each row's source.",
+          categories: [technical, submission],
+          keywords:
+            [
+              deliverable,
+              report,
+              drawing,
+              datasheet,
+              specification,
+              list,
+              schedule,
+              calculation,
+              mto,
+              boq,
+            ],
+        }
   - key: schedule
     title: Work Schedule
     number: "2.4"
@@ -142,11 +408,34 @@ sections:
     evidence: [Detailed work schedule (Primavera / Gantt export)]
     evidence_mode: append
     parts:
-      - {key: schedule, heading: WORK SCHEDULE, mode: table,
-         guidance: "Explain the proposed schedule approach and give a table with columns 'Activity / milestone', 'Duration or date' using only durations, dates and milestones stated in the tender. Where the tender gives none, state that the detailed schedule will be issued at kick-off and list the milestones without dates. A 'planning' excerpt is Rejlers' own planning project for this bid: use its duration and dates for the overall schedule and cite it.",
-         categories: [submission, technical], keywords: [schedule, duration, weeks, months, days, milestone, completion, kick-off, start, deadline]}
-  - {key: subcontractors, title: Proposed Subcontractors, number: "2.5", kind: evidence, parent: technical_bid,
-     evidence: [Proposed subcontractors and specialist services]}
+      - {
+          key: schedule,
+          heading: WORK SCHEDULE,
+          mode: table,
+          guidance: "Explain the proposed schedule approach and give a table with columns 'Activity / milestone', 'Duration or date' using only durations, dates and milestones stated in the tender. Where the tender gives none, state that the detailed schedule will be issued at kick-off and list the milestones without dates. A 'planning' excerpt is Rejlers' own planning project for this bid: use its duration and dates for the overall schedule and cite it.",
+          categories: [submission, technical],
+          keywords:
+            [
+              schedule,
+              duration,
+              weeks,
+              months,
+              days,
+              milestone,
+              completion,
+              kick-off,
+              start,
+              deadline,
+            ],
+        }
+  - {
+      key: subcontractors,
+      title: Proposed Subcontractors,
+      number: "2.5",
+      kind: evidence,
+      parent: technical_bid,
+      evidence: [Proposed subcontractors and specialist services],
+    }
   - key: hse
     title: Specific HSE Requirements
     number: "2.6"
@@ -154,14 +443,56 @@ sections:
     kind: authored
     # Reviewers may also enclose HSE documents (questionnaire response, policy, certificates,
     # statistics); they follow the drafted text in this section.
-    evidence: [HSE documents (questionnaire response, policy, certificates, statistics)]
+    evidence:
+      [HSE documents (questionnaire response, policy, certificates, statistics)]
     evidence_mode: append
     parts:
-      - {key: hse_response, heading: SPECIFIC HSE REQUIREMENTS, standard: ["HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN"],
-         guidance: "Respond to each specific HSE requirement in the tender (questionnaires, plans, certifications, statistics requested) stating how Rejlers complies. Note which HSE documents will be attached.",
-         categories: [hse], keywords: [hse, safety, questionnaire, environment, health, certificate, statistics, plan, policy]}
-  - {key: business_venture, title: Business Venture, number: "3.", kind: not_applicable}
-  - {key: investment_plan, title: Investment Plan, number: "4.", kind: not_applicable}
-  - {key: taziz, title: "Ta’ziz Industrial Park Investments", number: "5.", kind: not_applicable}
-  - {key: new_entity, title: Investment Plan as New Manufacturing Entity, number: "6.", kind: not_applicable}
-  - {key: compliance, title: Compliance Matrix, number: "7.", kind: compliance}
+      - {
+          key: hse_response,
+          heading: SPECIFIC HSE REQUIREMENTS,
+          standard: ["HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN"],
+          guidance: "Respond to each specific HSE requirement in the tender (questionnaires, plans, certifications, statistics requested) stating how Rejlers complies. Note which HSE documents will be attached.",
+          categories: [hse],
+          keywords:
+            [
+              hse,
+              safety,
+              questionnaire,
+              environment,
+              health,
+              certificate,
+              statistics,
+              plan,
+              policy,
+            ],
+        }
+  - {
+      key: business_venture,
+      title: Business Venture,
+      number: "3.",
+      kind: not_applicable,
+    }
+  - {
+      key: investment_plan,
+      title: Investment Plan,
+      number: "4.",
+      kind: not_applicable,
+    }
+  - {
+      key: taziz,
+      title: "Ta’ziz Industrial Park Investments",
+      number: "5.",
+      kind: not_applicable,
+    }
+  - {
+      key: new_entity,
+      title: Investment Plan as New Manufacturing Entity,
+      number: "6.",
+      kind: not_applicable,
+    }
+  - {
+      key: compliance,
+      title: Compliance Matrix,
+      number: "7.",
+      kind: compliance,
+    }

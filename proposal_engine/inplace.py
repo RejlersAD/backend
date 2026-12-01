@@ -80,6 +80,16 @@ def _short_quote(quote):
     return digits
 
 
+def _same_name(before, after):
+    """The same name written fully or shortly ('ADNOC ONSHORE' / 'ADNOC', a title with a prefix).
+
+    Replacing one by the other would degrade approved wording or duplicate a prefix
+    ('C & F C & F ...'), so such values are left as they are.
+    """
+    a, b = ' '.join(before.casefold().split()), ' '.join(after.casefold().split())
+    return a == b or a in b or b in a
+
+
 def identification_rules(old, new):
     """Replacement rules for the bid identification.
 
@@ -100,7 +110,7 @@ def identification_rules(old, new):
         if name == 'rft_title' and same_tender:
             continue   # same tender: keep the approved title wording rather than a CRM paraphrase
         before, after = (old.get(name) or '').strip(), (new.get(name) or '').strip()
-        if before and after and before.casefold() != after.casefold():
+        if before and after and not _same_name(before, after):
             words = r'\s+'.join(re.escape(word) for word in before.split())
             boundary_start = r'\b' if before[:1].isalnum() else ''
             boundary_end = r'\b' if before[-1:].isalnum() else ''
@@ -120,7 +130,7 @@ def legacy_patterns(old, new):
         before = (old.get(name) or '').strip()
         if name == 'rft_title' and same_tender:
             continue
-        if before and new.get(name) and before.casefold() != (new.get(name) or '').strip().casefold():
+        if before and new.get(name) and not _same_name(before, str(new.get(name))):
             patterns.append((name, re.compile(r'\s+'.join(re.escape(w) for w in before.split()), re.I)))
     return patterns
 

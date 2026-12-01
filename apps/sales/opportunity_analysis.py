@@ -104,6 +104,7 @@ def authority(deal, actor):
 
 def inventory(deal, actor):
     from .proposal_engine_service import is_generated_output
+    from .proposal_evidence import is_company_evidence
     """No listing/page limit: every current tracked revision participates."""
     sources = []
     # Outgoing letters are stored in the same Correspondence folder as client
@@ -121,14 +122,16 @@ def inventory(deal, actor):
                 if file_id:
                     letter_files.add((entry.get('provider'), str(file_id)))
     rows = OpportunityWorkspaceUpload.objects.filter(workspace__opportunity=deal, status='ready').filter(
-        Q(document__isnull=True) | Q(document__head_upload_id=F('pk'))).order_by('created_at', 'pk')
+        Q(document__isnull=True) | Q(document__head_upload_id=F('pk'))).select_related(
+        'subfolder__parent__parent').order_by('created_at', 'pk')
     for row in rows:
         remote_id = str((row.result or {}).get('id') or '')
         file_id = 'radai-' + str(row.pk) if row.provider == 'radai' else remote_id
         if row.folder_key == 'correspondence' and (row.provider, file_id) in letter_files:
             continue
-        # Generated technical-proposal outputs (DEC-TP-001) are not source evidence.
-        if is_generated_output(row.folder_key, row.name):
+        # Generated technical-proposal outputs and the Technical Proposal folder's templates
+        # (DEC-TP-001) are not sources; company evidence enclosed in a proposal section is.
+        if not is_company_evidence(row.folder_key, row.source_path) and is_generated_output(row.folder_key, row.name, row):
             continue
         metadata = {'name': row.name, 'folder': row.folder_key, 'size': row.size,
                     'provider': row.provider, 'upload_id': str(row.pk),

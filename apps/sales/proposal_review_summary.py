@@ -13,7 +13,8 @@ from __future__ import annotations
 
 MISSING_CODES = {'OPEN_POINT', 'META_MISSING', 'EVIDENCE_REQUIRED', 'SECTION_NOT_DRAFTED', 'SECTION_NO_SOURCE',
                  'TEMPLATE_FACT_NOT_FOUND', 'REGISTER_NOT_FOUND', 'REGISTER_NOT_DRAFTED', 'REGISTER_EMPTY',
-                 'PLANNING_NOT_CONNECTED', 'TEMPLATE_FILE_TOO_LARGE'}
+                 'PLANNING_NOT_CONNECTED', 'TEMPLATE_FILE_TOO_LARGE', 'EDITORIAL_REVIEW_REQUIRED',
+                 'TENDER_CLAUSE_NOT_FOUND', 'SECTIONS_NOT_DRAFTED'}
 CLARIFICATION_CODES = {'TB_AMENDMENT_UNRESOLVED', 'REQUIREMENT_NOT_ADDRESSED', 'CLIENT_NAME_MISMATCH',
                        'SCOPE_PACKAGE_UNCONFIRMED', 'SOF_PHASE_ROW_CHECK', 'SOF_AMOUNT_IN_TEXT'}
 
@@ -94,6 +95,8 @@ def review_summary(actor, quote_id):
             'proposal_number': quote.quote_number, 'version': latest.version if latest else None,
             'submission_due': quote.deal.submission_due_date.isoformat() if quote.deal.submission_due_date else None,
             'technical_proposal_folder': (folder or {}).get('folder') or '',
+            'drafted_with': 'AI writer' if (content.get('build_meta') or {}).get('author_mode', 'ai') == 'ai'
+            else 'no AI (approved company text and quoted tender clauses)',
         },
         'documents': documents, 'folder_note': folder_note,
         'tender_bulletins': content.get('tender_bulletins') or [],
@@ -132,7 +135,8 @@ def render_markdown(summary):
     lines = [f"# Technical Proposal Review and Compliance Summary – {p['quote_ref']}", '',
              f"**{p['title']}** · Client: {p['client']} · Proposal {p['proposal_number']}"
              f"{' · version ' + str(p['version']) if p['version'] else ''}"
-             f"{' · submission due ' + p['submission_due'] if p['submission_due'] else ''}", '']
+             f"{' · submission due ' + p['submission_due'] if p['submission_due'] else ''}", '',
+             f"Drafted with: {p['drafted_with']}", '']
     if summary['folder_note']:
         lines += [f"> Technical Proposal folder: {summary['folder_note']}", '']
     lines += ['## 1. Documents reviewed and updated', ''] + _table(docs['updated'], [('Document', 'path'), ('Note', 'note')])

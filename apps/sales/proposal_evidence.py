@@ -1,22 +1,32 @@
 """Company evidence enclosed in a Technical Proposal's evidence sections (DEC-TP-001).
 
 Reviewers upload the evidence a section needs (project references, organisation charts, CVs,
-subcontractor lists) from the proposal's Evidence review. Files are private RADAI documents in the
-opportunity's Internal folder under ``Proposal evidence/<section>/``, so the Proposal folder keeps
-only the proposal deliverable, and existing storage, versioning and access rules apply. The next
-build encloses them as that section of the PDF.
+subcontractor lists) from the proposal's Evidence review. Files are private RADAI documents filed in
+the section's topic folder of Proposal / 2. Technical Proposal (Sales Proposal Engineering
+structure, `thomas_layout.evidence_folders`), and existing storage, versioning and access rules
+apply. Each keeps ``Proposal evidence/<section>/<name>`` as its source path, which ties it to its
+section; the folder update never edits it. The next build encloses them as that section of the PDF.
+Evidence uploaded before this layout stays in the Internal folder and is still enclosed.
 """
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
 
+from django.db import transaction
 from rest_framework.exceptions import ValidationError
 
-EVIDENCE_FOLDER = 'internal'
+EVIDENCE_FOLDER = 'proposal'
+LEGACY_EVIDENCE_FOLDER = 'internal'
 EVIDENCE_PREFIX = 'Proposal evidence/'
 EVIDENCE_TYPES = ('.pdf', '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls')
 MAX_EVIDENCE_FILES = 20
+
+
+def is_company_evidence(folder_key, source_path):
+    """Company evidence enclosed in a proposal section (analysed and selectable like the tender
+    documents, although it sits in the Technical Proposal folder)."""
+    return folder_key in (EVIDENCE_FOLDER, LEGACY_EVIDENCE_FOLDER) and str(source_path or '').startswith(EVIDENCE_PREFIX)
 
 
 def accepts_evidence(section):
@@ -48,8 +58,8 @@ def _uploads(deal, section_key):
     from .models import OpportunityWorkspaceUpload
 
     return current_uploads(OpportunityWorkspaceUpload.objects.filter(
-        workspace__opportunity=deal, provider='radai', folder_key=EVIDENCE_FOLDER, status='ready',
-        source_path__startswith=f'{EVIDENCE_PREFIX}{section_key}/',
+        workspace__opportunity=deal, provider='radai', folder_key__in=(EVIDENCE_FOLDER, LEGACY_EVIDENCE_FOLDER),
+        status='ready', source_path__startswith=f'{EVIDENCE_PREFIX}{section_key}/',
     )).order_by('created_at', 'pk')
 
 
@@ -66,7 +76,9 @@ def list_evidence(actor, quote_id, section_key):
     quote = _quote(actor, quote_id)
     return {'section_key': section_key, 'required': list(section.get('evidence') or []),
             'accepted_types': list(EVIDENCE_TYPES),
-            'files': [_item(upload) for upload in _uploads(quote.deal, section_key).select_related('actor')]}
+            'files': [_item(upload) for upload in _uploads(quote.deal, section_key).select_related('actor')]
+            + [dict(_item(upload), folder=upload.subfolder.name)
+               for upload in folder_evidence(quote.deal, section_key)]}
 
 
 def add_evidence(actor, quote_id, section_key, uploaded, request_id):
@@ -81,9 +93,12 @@ def add_evidence(actor, quote_id, section_key, uploaded, request_id):
         raise ValidationError({'file': 'Upload a PDF, Word, PowerPoint or Excel file.'})
     if _uploads(quote.deal, section_key).count() >= MAX_EVIDENCE_FILES:
         raise ValidationError({'file': f'A section can enclose at most {MAX_EVIDENCE_FILES} evidence files.'})
-    result, created = upload_private_file(quote.deal, actor, EVIDENCE_FOLDER, uploaded, request_id)
-    OpportunityWorkspaceUpload.objects.filter(pk=result['id'][len('radai-'):]).update(
-        source_path=f'{EVIDENCE_PREFIX}{section_key}/{name}')
+    # One transaction: the analysis refresh (run on commit) sees the evidence path and skips it.
+    with transaction.atomic():
+        result, created = upload_private_file(quote.deal, actor, EVIDENCE_FOLDER, uploaded, request_id,
+                                              subfolder_id=evidence_folder(actor, quote.deal, section_key, name))
+        OpportunityWorkspaceUpload.objects.filter(pk=result['id'][len('radai-'):]).update(
+            source_path=f'{EVIDENCE_PREFIX}{section_key}/{name}')
     return list_evidence(actor, quote_id, section_key), created
 
 
@@ -93,15 +108,99 @@ def remove_evidence(actor, quote_id, section_key, file_id):
 
     _evidence_section(section_key)
     quote = _quote(actor, quote_id, write=True)
-    if not _uploads(quote.deal, section_key).filter(pk=str(file_id).removeprefix('radai-')).exists():
+    upload = _uploads(quote.deal, section_key).filter(pk=str(file_id).removeprefix('radai-')).first()
+    if upload is None:
         raise ValidationError({'file': 'This evidence file is not enclosed in the section.'})
-    delete_private_file(quote.deal, actor, EVIDENCE_FOLDER, file_id)
+    delete_private_file(quote.deal, actor, upload.folder_key, file_id)
     return list_evidence(actor, quote_id, section_key)
 
 
+def include_evidence(actor, quote_id, section_key, request_id):
+    """Prepare a section's evidence for the next build ("Add evidence to the PDF").
+
+    Evidence still in the Internal folder (uploaded before the Sales Proposal Engineering
+    structure) is moved to the section's topic folder of 2. Technical Proposal, and the document
+    analysis is refreshed so the evidence joins the tender document selection; the selection
+    picks it up automatically once the analysis is complete.
+    """
+    import uuid
+
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    from .models import OpportunityWorkspaceUpload
+    from .opportunity_analysis import request_analysis
+    from .private_attachments import _identity, _read, delete_private_file, upload_private_file
+    from .proposal_workspace_service import _quote
+
+    _evidence_section(section_key)
+    if not isinstance(request_id, uuid.UUID):
+        raise ValidationError({'request_id': 'Provide a request_id (UUID).'})
+    quote = _quote(actor, quote_id, write=True)
+    deal = quote.deal
+    moved = 0
+    legacy = list(_uploads(deal, section_key).filter(folder_key=LEGACY_EVIDENCE_FOLDER))
+    if legacy:
+        for upload in legacy:
+            folder = evidence_folder(actor, deal, section_key, upload.name)
+            with _read(upload, _identity(upload)) as source:
+                data = source.read()
+            with transaction.atomic():
+                result, _ = upload_private_file(deal, actor, EVIDENCE_FOLDER, SimpleUploadedFile(upload.name, data),
+                                                uuid.uuid5(request_id, str(upload.pk)), subfolder_id=folder)
+                OpportunityWorkspaceUpload.objects.filter(pk=result['id'][len('radai-'):]).update(
+                    source_path=upload.source_path)
+                delete_private_file(deal, actor, LEGACY_EVIDENCE_FOLDER, f'radai-{upload.pk}')
+            moved += 1
+    analysis = request_analysis(deal, actor)
+    return {'moved': moved, 'files': list_evidence(actor, quote_id, section_key)['files'],
+            'analysis': {'status': analysis.get('status'), 'stale': analysis.get('stale')}}
+
+
+def evidence_folder(actor, deal, section_key, name=''):
+    """The subfolder id of the evidence's topic folder in 2. Technical Proposal (created when missing):
+    an org chart goes to Project Organization Chart, other files to their section's folder."""
+    import re
+
+    from proposal_engine.config import load_config
+
+    from .private_attachments import create_private_subfolder
+    from .proposal_folder_copy import _subfolder_id, ensure_bid_structure
+
+    layout = load_config(None)['thomas_layout']
+    topic = next((route['folder'] for route in layout.get('evidence_routes') or [] if re.search(route['match'], name)),
+                 None) or (layout.get('evidence_folders') or {}).get(section_key) or layout.get('evidence_default')         or 'Appendices'
+    ensure_bid_structure(actor, deal)
+    return _subfolder_id(actor, deal, EVIDENCE_FOLDER, (layout['folder'], topic), create_private_subfolder)
+
+
+def folder_evidence(deal, section_key):
+    """Company documents a reviewer uploaded straight into the section's topic folders of
+    2. Technical Proposal (e.g. the project organization chart), never files RADAI placed there."""
+    from proposal_engine.config import load_config
+
+    from .document_versions import current_uploads
+    from .models import OpportunityWorkspaceUpload
+    from .proposal_folder_copy import placed_by_radai
+    from .proposal_folder_update import PDF_MARK
+
+    layout = load_config(None)['thomas_layout']
+    folders = (layout.get('evidence_sources') or {}).get(section_key) or []
+    if not folders:
+        return []
+    uploads = current_uploads(OpportunityWorkspaceUpload.objects.filter(
+        workspace__opportunity=deal, provider='radai', folder_key=EVIDENCE_FOLDER, status='ready',
+        subfolder__name__in=folders, subfolder__parent__name=layout['folder'],
+        subfolder__parent__parent__isnull=True,
+    )).select_related('document__root_upload', 'subfolder', 'actor').order_by('created_at', 'pk')
+    return [upload for upload in uploads
+            if upload.name.lower().endswith(EVIDENCE_TYPES) and not placed_by_radai(upload)
+            and not str(upload.source_path or '').startswith((EVIDENCE_PREFIX, PDF_MARK))]
+
+
 def evidence_uploads(deal, section_keys):
-    """Current evidence documents per section, for a build."""
-    return {key: list(_uploads(deal, key)) for key in section_keys}
+    """Current evidence documents per section, for a build: uploaded in the section, then those
+    uploaded straight into its topic folders."""
+    return {key: list(_uploads(deal, key)) + folder_evidence(deal, key) for key in section_keys}
 
 
 def covering_letter(deal):
