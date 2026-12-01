@@ -40,7 +40,7 @@ DEFAULTS = {
         #   10"-SG-AC3N-8133 (size-service-class-sequence)  16"-PG-5140-031440-X-N (ADCO: size-service-sequence-class-ins-trace)
         'pattern': r'(?<![A-Z0-9])(\d{1,2}(?:\s?\d/\d)?|\d/\d)\s?(?:"|\u201d|\'\')\s?-\s?([A-Z]{1,4})((?:\s?-\s?[A-Z0-9]{1,8}){2,5})(?![A-Z0-9])',
         # Outlined/scanned drawings with no readable text: AI vision first (providers tried in order), then OCR.
-        'vision_providers': ['claude', 'openai'],
+        'vision_providers': ['claude', 'openai', 'gemini'],
         'use_vision': True,
         'use_ocr': True,
     },
@@ -178,44 +178,66 @@ def parse_line_numbers(text, pattern=None):
     return found
 
 
+# Chat provider id -> the P&ID vision extractor's provider id.
+VISION_PROVIDER = {'anthropic': 'claude', 'claude': 'claude', 'openai': 'openai', 'gemini': 'gemini'}
+
+
 def _extract(data, cfg, job=None):
-    """Line numbers from one P&ID: embedded text first, then AI vision, then OCR. Returns (rows, method, pages)."""
+    """Line numbers from one P&ID. Returns (rows, method, pages); each row says which reading found it.
+
+    With a model chosen in the chat for this request, that model always reads the drawing too (alongside the
+    embedded text), so lines found by both are confirmed twice and the rest are marked to verify. If the chosen
+    model cannot answer, no other paid model is used instead: the drawing text / OCR result is kept and noted.
+    Without a choice ("Auto"): embedded text first, then AI vision (providers in order), then OCR.
+    """
     import pdfplumber
+    chosen = ((job.params or {}).get('model') if job is not None else None) or None
     rows = {}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         pages = len(pdf.pages)
         for number, page in enumerate(pdf.pages, start=1):
             for tag, row in parse_line_numbers(page.extract_text() or '', cfg['pattern']).items():
-                rows.setdefault(tag, {**row, 'pages': []})['pages'].append(number)
-    if rows:
+                rows.setdefault(tag, {**row, 'pages': [], 'found_by': ['drawing text']})['pages'].append(number)
+    if rows and not chosen:
         return list(rows.values()), 'embedded text', pages
-    if cfg.get('use_vision'):
+    note = ''
+    if cfg.get('use_vision') or chosen:
         from apps.pid_checker_v2.services.vision_extractor import extract_line_tags_via_vision
-        for provider in cfg.get('vision_providers') or []:
+        attempts = ([(VISION_PROVIDER.get(chosen['provider']), chosen['model_id'])] if chosen
+                    else [(provider, None) for provider in cfg.get('vision_providers') or []])
+        for provider, model in attempts:
             try:
-                result = extract_line_tags_via_vision(data, provider, '')
+                result = extract_line_tags_via_vision(data, provider, '', model=model)
             except Exception as exc:  # noqa: BLE001 - no key, limit or outage: try the next way
                 logger.info('Line list vision (%s) unavailable: %s', provider, exc)
+                if chosen:
+                    note = f' ({model} could not read it: {type(exc).__name__})'
                 continue
             if job is not None:  # AI vision costs are charged to the project's AI budget
                 from apps.ai_budget import hooks as ai_budget
                 ai_budget.record(project=job.scope.project, user=job.requested_by, provider=provider,
                                  model=result.get('model') or '', usage=result.get('token_usage') or {},
                                  source='line-list-vision', request_id=str(job.pk))
+            reader = result.get('model') or model or provider
+            had_text = any('drawing text' in row['found_by'] for row in rows.values())
             for item in result.get('tags') or []:
                 text = item.get('tag') if isinstance(item, dict) else str(item)
                 for tag, row in parse_line_numbers(text, cfg['pattern']).items():
-                    rows.setdefault(tag, {**row, 'pages': []})
+                    found = rows.setdefault(tag, {**row, 'pages': [], 'found_by': []})['found_by']
+                    if reader not in found:
+                        found.append(reader)
             if rows:
-                return list(rows.values()), f'AI vision ({result.get("model") or provider})', pages
+                return list(rows.values()), f'{"drawing text + " if had_text else ""}AI vision ({reader})', pages
+    if rows:  # the chosen model could not read it: keep the drawing text
+        return list(rows.values()), f'embedded text{note}', pages
     if cfg.get('use_ocr'):
         from apps.pid_checker_v2.services import line_tag_extractor as extractor
         found = {}
         extractor._extract_via_ocr(data, found)
         for tag in found.values():
             rows.setdefault(tag.tag, {'tag': tag.tag, 'size': tag.size, 'service': tag.service, 'sequence': tag.serial,
-                                      'spec': tag.spec, 'suffix': '', 'pages': []})
-        return list(rows.values()), 'OCR', pages
+                                      'spec': tag.spec, 'suffix': '', 'pages': [], 'found_by': ['OCR']})
+        return list(rows.values()), f'OCR{note}', pages
     return [], 'no readable text', pages
 
 
@@ -246,7 +268,8 @@ def build_line_list(job):
         per_pid.append({'name': entry.name, 'path': entry.relative_path, 'version': entry.current_version.number if entry.current_version else None,
                         'lines': len(tags), 'method': method, 'sheets': sheets, 'error': error})
         for tag in tags:
-            row = lines.setdefault(tag['tag'], {**tag, 'pids': [], 'where': []})
+            row = lines.setdefault(tag['tag'], {**tag, 'pids': [], 'where': [], 'found_by': []})
+            row['found_by'] = list(dict.fromkeys(row['found_by'] + tag.get('found_by', [])))
             if entry.name not in row['pids']:
                 row['pids'].append(entry.name)
             if tag.get('pages'):
@@ -280,12 +303,13 @@ def build_line_list(job):
     for index, row in enumerate(lines.values(), start=1):
         sheets = '; '.join(row['where']) if len(row['pids']) > 1 else ', '.join(w.rsplit(' sh. ', 1)[-1] for w in row['where'])
         rows.append([index, ', '.join(row['pids']), sheets, row['tag'], row['size'], row['service'],
-                     'Legend not provided', row['sequence'], row['spec'], row['suffix'], '', '', '', '', '', 'Verify',
-                     'On several P&IDs' if len(row['pids']) > 1 else ''])
+                     'Legend not provided', row['sequence'], row['spec'], row['suffix'], '', '', '', '', '',
+                     'Confirmed twice' if len(row['found_by']) > 1 else 'Verify',
+                     'On several P&IDs' if len(row['pids']) > 1 else '', ' + '.join(row['found_by'])])
     table(sheet, ['No.', 'P&ID', 'Sheet', 'Line number (as printed)', 'Size (in)', 'Service code', 'Service description',
                   'Sequence', 'Piping class', 'Other codes', 'From', 'To', 'Design P', 'Design T', 'Design data source',
-                  'Verify', 'Remarks'],
-          rows, [6, 30, 22, 28, 9, 10, 18, 10, 12, 11, 18, 18, 10, 10, 22, 9, 20])
+                  'Verify', 'Remarks', 'Found by'],
+          rows, [6, 30, 22, 28, 9, 10, 18, 10, 12, 11, 18, 18, 10, 10, 22, 14, 20, 28])
     basis = book.create_sheet('Basis & Summary')
     for line in [
         [f'{number} Line List – Rev {rev}'], [draft], [],
@@ -294,7 +318,9 @@ def build_line_list(job):
         ['Prepared by', getattr(job.requested_by, 'email', '') or 'RADAI'],
         ['Source folder', cfg['pid_folder']], ['P&IDs read', len(pids)], ['Lines found', len(lines)], [],
         ['Rules'],
+        ['AI model', ((job.params or {}).get('model') or {}).get('model_id') or 'Auto (RADAI picks)'],
         ['Line numbers are copied as printed on the drawings (spaces removed): embedded drawing text first; for outlined or scanned drawings AI vision, then OCR. Unreadable text is not guessed.'],
+        ['When a model is chosen in the chat, it reads every drawing as well. "Confirmed twice" = found by the drawing text and the AI model; "Verify" = found by one reading only.'],
         ['Any project line-number format is recognised (size, inch mark, service code, then the class/sequence/other groups). Service descriptions need the project legend and are not filled in.'],
         ['A line that appears on several P&IDs is listed once with all P&IDs named.'],
         ['From/To, design pressure and temperature are left blank: they need the P&ID routing and the project legend, HMB or datasheets, and must be filled in by the engineer.'],

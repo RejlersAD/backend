@@ -123,7 +123,9 @@ class WorkspaceUtilisationView(APIView):
                    'cost_usd': _q(row.cost_usd, '0.0001'), 'tokens': row.tokens_input + row.tokens_output,
                    'project_key': row.dedicated_key} for row in spend[:8]]
         by_source = month.values('source').annotate(cost=Sum('cost_usd'), calls=Count('id')).order_by('-cost')[:6]
-        budget = services.status(project) if project and can_view_project_budget(request.user, project) else None
+        # Same rule as the project budget card it replaces: budget viewers, and the AI project's owner.
+        budget = (services.status(project) if project and (can_view_project_budget(request.user, project)
+                                                           or workspace.owner_id == request.user.pk) else None)
         return Response({
             'generated_at': timezone.now(), 'refresh_seconds': REFRESH_SECONDS,
             'scope': 'project' if project else 'ai_project',

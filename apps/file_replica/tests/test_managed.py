@@ -360,6 +360,38 @@ class ProjectAutomationTests(ManagedFilesBase):
         self.assertEqual(self.client_for(self.outsider).get(BASE + f'jobs/{job.pk}/').status_code, 404)
         self.assertEqual(owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'delete_everything'}, format='json').status_code, 400)
 
+    def test_chosen_model_reads_every_drawing_and_is_checked_against_the_menu(self):
+        from unittest.mock import patch as mock_patch
+        from apps.file_replica.models import ReplicaJob
+        project = self.make_project(code='5900741', name='Model choice')
+        scope = managed.project_scope(project)
+        managed.ensure_folder(scope, f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-006 P&IDs')
+        self.upload_pid(scope, 'C-0001.pdf', pid_pdf('10"-SG-AC3N-8133 TO V-806'))
+        menu = ([{'provider': 'anthropic', 'model_id': 'claude-opus-test', 'label': 'Claude Opus'}], [], False)
+        seen = {}
+
+        def fake_vision(data, provider, key, model=None):
+            seen.update(provider=provider, model=model)
+            return {'model': model, 'tags': [{'tag': '10"-SG-AC3N-8133'}, {'tag': '2"-FL-AC6N-8726'}], 'token_usage': {}}
+        owner = self.client_for(self.owner)
+        with mock_patch('apps.core.ai_workspace_views.conversation_models', return_value=menu), \
+                mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=fake_vision):
+            refused = owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list',
+                                                  'params': {'model': {'provider': 'openai', 'model_id': 'gpt-x'}}}, format='json')
+            self.assertEqual(refused.status_code, 400)       # not in this person's model menu
+            started = owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list',
+                                                  'params': {'model': {'provider': 'anthropic', 'model_id': 'claude-opus-test'}}}, format='json')
+        self.assertEqual(started.status_code, 201, started.data)
+        job = ReplicaJob.objects.get(pk=started.data['id'])
+        self.assertEqual(job.status, 'completed', job.error)
+        self.assertEqual(seen, {'provider': 'claude', 'model': 'claude-opus-test'})  # the chosen model, not a default
+        self.assertEqual(job.result['pids'][0]['method'], 'drawing text + AI vision (claude-opus-test)')
+        out = f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-010 Line List'
+        book = load_workbook(io.BytesIO(managed.read_bytes(managed.get_entry(scope, f'{out}/5900741-PRO-010-A_Line List (DRAFT).xlsx'))))
+        rows = {row[3]: row for row in book['Line List'].iter_rows(min_row=2, values_only=True)}
+        self.assertEqual((rows['10"-SG-AC3N-8133'][15], rows['10"-SG-AC3N-8133'][17]), ('Confirmed twice', 'drawing text + claude-opus-test'))
+        self.assertEqual(rows['2"-FL-AC6N-8726'][15], 'Verify')
+
     def test_line_list_without_pids_is_refused_clearly(self):
         scope = managed.project_scope(self.make_project(code='5900739', name='Empty'))
         response = self.client_for(self.admin).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
@@ -423,3 +455,109 @@ class DefaultStandardTests(ManagedFilesBase):
         queued = admin.post(BASE + 'managed/setup-all/')
         self.assertGreaterEqual(queued.data['queued'], 1)
         self.assertEqual(managed.project_scope(later).setup_status, 'completed')
+
+
+class PlacementAndAdvisorTests(DefaultStandardTests):
+    """Where files belong, and the project's next best actions, on a project set up from the real standard."""
+
+    def test_upload_placement_advice(self):
+        project = self.make_project(code='5901235', name='Placement')
+        scope = managed.project_scope(project)
+        names = ['5901235-PRO-006-B_P&IDs.pdf', 'Draft PRO-010 line list.xlsx', 'Cable Schedule v2.xlsx', 'MoM KOM.pdf',
+                 'Client BOD rev2.pdf', 'holiday photo.jpg']
+        response = self.client_for(self.owner).post(BASE + f'scopes/{scope.pk}/placement/', {'names': names}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        folder = {name: (row or {}).get('folder') for name, row in response.data['suggestions'].items()}
+        self.assertEqual(folder['5901235-PRO-006-B_P&IDs.pdf'], '8. Deliverables & Transmittals/5.1 Process')
+        self.assertEqual(folder['Draft PRO-010 line list.xlsx'], '5. Engineering/5.1 Process/PRO-010 Line List')
+        self.assertEqual(response.data['suggestions']['Draft PRO-010 line list.xlsx']['rename'], '5901235-PRO-010-<Rev>_Line List.xlsx')
+        self.assertEqual(folder['Cable Schedule v2.xlsx'], '5. Engineering/5.4 Electrical/ELE-019 Cable Schedule')
+        self.assertEqual(folder['MoM KOM.pdf'], '2. Project Management/Meetings (MoM)')
+        self.assertEqual(folder['Client BOD rev2.pdf'], '4. Client Input Data')
+        self.assertIsNone(folder['holiday photo.jpg'])
+        self.assertEqual(self.client_for(self.outsider).post(BASE + f'scopes/{scope.pk}/placement/', {'names': names}, format='json').status_code, 404)
+
+    def test_next_best_actions(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.project_control.recommendations import build
+        from apps.project_control.register_service import seed_from_standard, update_row
+        project = self.make_project(code='5901236', name='Advisor')
+        scope = managed.project_scope(project)
+        seed_from_standard(project, self.owner)
+        past = (timezone.localdate() - timedelta(days=4)).isoformat()
+        update_row(project, 'PRO-001', {'planned_finish': past, 'status': 'in_progress', 'responsible': 'A. Engineer'}, self.owner)
+        managed.put_file(scope, f'{scope.relative_path}/Draft PRO-010 line list.xlsx', b'x')       # loose in the root
+        managed.put_file(scope, f'{scope.relative_path}/4. Client Input Data/Client BOD.pdf', b'x')  # Process BOD received
+        result = build(project)
+        kinds = {item['kind'] for item in result['items']}
+        self.assertIn('late', kinds)
+        late = next(item for item in result['items'] if item['kind'] == 'late')
+        self.assertTrue(late['title'].startswith('PRO-001 Process Design Basis is 4 days late'))
+        self.assertTrue(late['path'].endswith('5. Engineering/5.1 Process/PRO-001 Process Design Basis'))
+        move = next(item for item in result['items'] if item['kind'] == 'misplaced')
+        self.assertTrue(move['path'].endswith('PRO-010 Line List') and move['entry_id'])
+        inputs = next(item for item in result['items'] if item['kind'] == 'input')
+        missing = {row['label'] for row in inputs['checklist']}
+        self.assertNotIn('Basis of Design / design basis data', missing)   # the BOD file was recognised
+        self.assertIn('Topographic and geotechnical survey', missing)
+        self.assertLess(result['score'], 85)
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class ChatKnowledgeTests(ManagedFilesBase):
+    """Knowledge lives in the project folder: files pinned "Use in chat", one copy, one version history."""
+
+    def test_pin_use_in_chat_and_chat_reads_pinned_files(self):
+        from apps.core.ai_project_files import knowledge_folder, project_file_context
+        from apps.core.ai_workspace_models import AIWorkspace
+        project = self.make_project(code='5900750', name='Knowledge')
+        scope = managed.project_scope(project)
+        entry, _ = managed.put_file(scope, f'{scope.relative_path}/4. Client Input Data/Reference/Design Basis.txt',
+                                    b'Design pressure 49 barg. Ambient 50 degC. Client standard DEP 31.38.')
+        owner = self.client_for(self.owner)
+        url = BASE + f'entries/{entry.pk}/chat/'
+        self.assertEqual(self.client_for(self.outsider).post(url, {'use_in_chat': True}, format='json').status_code, 404)
+        self.assertEqual(owner.post(url, {'use_in_chat': 'yes'}, format='json').status_code, 400)
+        response = owner.post(url, {'use_in_chat': True}, format='json')
+        self.assertEqual((response.status_code, response.data['use_in_chat']), (200, True))
+        listed = owner.get(BASE + 'entries/', {'scope': str(scope.pk), 'use_in_chat': '1'}).data
+        self.assertEqual([row['name'] for row in listed['results']], ['Design Basis.txt'])
+        workspace = AIWorkspace.objects.create(name='AI', owner=self.owner, enterprise_project=project)
+        context = project_file_context(self.owner, workspace, 'what is the weather')  # unrelated question
+        self.assertIn('PROJECT KNOWLEDGE', context['cache_prefix'])                  # pinned text is always there
+        self.assertIn('Design pressure 49 barg', context['cache_prefix'])
+        self.assertTrue(any(source.get('pinned') for source in context['sources']))
+        self.assertEqual(knowledge_folder(self.owner, workspace)['folder'], '4. Client Input Data/Reference')
+        with override_settings(AI_KNOWLEDGE_USE_PROJECT_FILES=False):
+            self.assertIsNone(knowledge_folder(self.owner, workspace))
+        owner.post(url, {'use_in_chat': False}, format='json')
+        self.assertNotIn('PROJECT KNOWLEDGE', project_file_context(self.owner, workspace, 'x')['cache_prefix'])
+
+    def test_move_knowledge_command(self):
+        from django.core.files.base import ContentFile
+        from apps.core.ai_workspace_models import AIWorkspace, AIWorkspaceDocument
+        project = self.make_project(code='5900751', name='Move')
+        scope = managed.project_scope(project)
+        linked = AIWorkspace.objects.create(name='Linked', owner=self.owner, enterprise_project=project)
+        alone = AIWorkspace.objects.create(name='Alone', owner=self.owner)
+        docs = []
+        for workspace, version, body in ((linked, 1, b'old basis'), (linked, 2, b'new basis'), (alone, 1, b'general')):
+            doc = AIWorkspaceDocument(workspace=workspace, name='Basis.txt', version=version, uploaded_by=self.owner, status='ready')
+            doc.file.save('basis.txt', ContentFile(body), save=True)
+            docs.append(doc)
+        self.addCleanup(lambda: [d.file.delete(save=False) for d in docs])
+        out = io.StringIO()
+        call_command('move_knowledge_to_project_files', stdout=out)            # dry run
+        self.assertIn('1 file(s) would move', out.getvalue())
+        self.assertIsNone(managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Reference/Basis.txt'))
+        call_command('move_knowledge_to_project_files', '--apply', stdout=io.StringIO())
+        entry = managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Reference/Basis.txt')
+        self.assertTrue(entry.use_in_chat)
+        self.assertEqual(managed.read_bytes(entry), b'new basis')               # the latest Knowledge version
+        self.assertFalse(AIWorkspaceDocument.objects.filter(workspace=linked, archived_at__isnull=True).exists())
+        self.assertTrue(AIWorkspaceDocument.objects.filter(workspace=alone, archived_at__isnull=True).exists())  # no folder: stays
+        self.assertEqual(AIWorkspaceDocument.objects.filter(workspace=linked).count(), 2)  # archived, not deleted
+        self.assertTrue(scope.changes.filter(action='knowledge_move').exists())
+        call_command('move_knowledge_to_project_files', '--apply', stdout=io.StringIO())  # nothing left to move
+        self.assertEqual(scope.changes.filter(action='knowledge_move').count(), 1)

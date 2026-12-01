@@ -141,6 +141,18 @@ class AIWorkspaceRegisterImportView(APIView):
         return Response(result)
 
 
+class AIWorkspaceAdvisorView(APIView):
+    """GET next best actions for the linked project: late / waiting / missing documents, where files belong,
+    and a health score. Read access to the project is enough; nothing is changed."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, workspace_id):
+        from apps.project_control.recommendations import build
+        _workspace, project, can_edit = _register_access(request, workspace_id)
+        return Response({**build(project), 'can_edit': can_edit,
+                         'project': {'id': project.pk, 'code': project.code, 'name': ' '.join((project.name or '').split())}})
+
+
 class AIWorkspaceRegisterScheduleView(APIView):
     """Primavera P6 schedule (.xer) into the register, in two steps so a person decides what changes:
     POST multipart file -> proposed matches and date / status changes (nothing saved);

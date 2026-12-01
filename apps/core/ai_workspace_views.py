@@ -299,9 +299,15 @@ class AIChatModelCatalogView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        from .ai_model_catalog import latest_chat_models
+        from .ai_model_catalog import latest_chat_models, provider_status
         real = [row for row in chat_models(request.user) if row['provider'] != 'auto']
-        return Response({'models': latest_chat_models(real)})
+        catalog = latest_chat_models(real)
+        try:
+            from apps.ai_budget.permissions import is_platform_admin
+            can_manage = is_platform_admin(request.user)
+        except Exception:  # noqa: BLE001 - optional app
+            can_manage = bool(request.user.is_superuser)
+        return Response({'models': catalog, 'providers': provider_status(catalog), 'can_manage_keys': can_manage})
 
 
 class AIWorkspaceUsageView(APIView):
@@ -825,11 +831,18 @@ class AIWorkspaceKnowledgeView(APIView):
         term = request.query_params.get('q', '').strip()
         if term:
             rows = rows.filter(name__icontains=term)
+        from .ai_project_files import knowledge_folder
+        folder = knowledge_folder(request.user, workspace)
         return Response({'results': [document_payload(row) for row in rows.order_by('-created_at', '-pk')[:100]],
-                         'can_edit': role in ('owner', 'editor')})
+                         'can_edit': role in ('owner', 'editor'), 'project_folder': folder})
 
     def post(self, request, workspace_id):
         workspace, _ = workspace_for(request.user, workspace_id, minimum='editor')
+        from .ai_project_files import knowledge_folder
+        if knowledge_folder(request.user, workspace):
+            # One copy of each document: a project with a project folder keeps its knowledge there ("Use in chat").
+            raise ValidationError({'file': 'This project keeps its knowledge in the project folder. Upload it in Knowledge '
+                                           'or Files; it is saved to the project folder and used in chat.'})
         uploaded = request.FILES.get('file')
         if not uploaded:
             raise ValidationError({'file': 'Choose a document.'})

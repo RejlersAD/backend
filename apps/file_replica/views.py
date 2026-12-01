@@ -107,6 +107,7 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
     serializer_class = ScopeSerializer
     pagination_class = ReplicaPagination
     http_method_names = ['get', 'patch', 'post', 'delete', 'head', 'options']  # post/delete: access, setup actions only
+    permission_action = None  # set per @action where the RBAC route guard needs it (e.g. placement = read)
 
     def get_queryset(self):
         require_action(self.request.user, 'read')
@@ -160,6 +161,19 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
                                      detail={'user': int(user_id), 'email': email})
         return Response(status=204)
 
+    @action(detail=True, methods=['post'], permission_action='read')  # advice only: changes nothing
+    def placement(self, request, pk=None):
+        """Folder advice for files about to be uploaded: POST {names: [...]} -> {name: suggestion or null}."""
+        scope = self.get_object()
+        if scope.source.mode != 'managed' or scope.source.purpose != 'projects':
+            return Response({'suggestions': {}})
+        names = request.data.get('names')
+        if not isinstance(names, list) or len(names) > 50 or not all(isinstance(n, str) and n for n in names):
+            raise ValidationError({'names': 'Give up to 50 file names.'})
+        from .placement import suggest_many
+        code = managed.BAD_NAME_CHARS.sub('-', (scope.project.code or '').strip()) if scope.project_id else ''
+        return Response({'suggestions': suggest_many(scope, [n[:255] for n in names], code)})
+
     @action(detail=True, methods=['get'])
     def audit(self, request, pk=None):
         scope = self.get_object()
@@ -181,6 +195,7 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
 
 class EntryViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
+    permission_action = None  # set per @action where the RBAC route guard needs it (e.g. chat = update)
     serializer_class = EntrySerializer
     pagination_class = ReplicaPagination
 
@@ -196,6 +211,8 @@ class EntryViewSet(viewsets.ReadOnlyModelViewSet):
                 qs = qs.filter(**{key + '_id': valid_uuid(self.request.query_params[key])})
         if self.request.query_params.get('project'):
             qs = qs.filter(scope__project_id=valid_project_id(self.request.query_params['project']))
+        if self.request.query_params.get('use_in_chat') == '1':
+            qs = qs.filter(use_in_chat=True, is_directory=False)
         search = self.request.query_params.get('search', '').strip()[:200]
         if search:
             # Only current extracted content contributes to search results.
@@ -213,6 +230,27 @@ class EntryViewSet(viewsets.ReadOnlyModelViewSet):
         if not can_edit_scope(self.request.user, entry.scope):
             raise PermissionDenied('You can only change files in RADAI-managed folders you are an editor of.')
         return entry
+
+    @action(detail=True, methods=['post'], permission_action='update')
+    def chat(self, request, pk=None):
+        """Pin a file for RAD Intelligence chat (project knowledge), or unpin it: POST {use_in_chat: true|false}."""
+        entry = self.get_object()
+        if entry.is_directory or entry.scope.source.mode != 'managed':
+            raise ValidationError('Only files in RADAI-managed project folders can be used in chat.')
+        if not can_upload_scope(request.user, entry.scope):
+            raise PermissionDenied('Contributors and editors of this project folder choose what chat uses.')
+        value = request.data.get('use_in_chat')
+        if not isinstance(value, bool):
+            raise ValidationError({'use_in_chat': 'true or false.'})
+        if entry.use_in_chat != value:
+            entry.use_in_chat = value
+            entry.save(update_fields=['use_in_chat'])
+            ReplicaChange.objects.create(scope=entry.scope, entry=entry, actor=request.user,
+                                         action='chat_pin' if value else 'chat_unpin', path=entry.relative_path, detail={})
+            if value:
+                from .content import schedule_index
+                schedule_index(entry)
+        return Response(EntrySerializer(entry).data)
 
     def _uploadable_scope(self):
         scope = get_object_or_404(visible_scopes(self.request.user), pk=valid_uuid(self.request.data.get('scope')))
@@ -700,6 +738,25 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
     def get_serializer_class(self):
         return JobSerializer
 
+    @staticmethod
+    def _chosen_model(user, value, workspace_id):
+        """The model picked in the chat for this request, accepted only if it is in that person's model menu."""
+        if not value:
+            return None
+        if not isinstance(value, dict) or not isinstance(value.get('model_id'), str):
+            raise ValidationError({'params': 'model must be {provider, model_id}.'})
+        provider, model_id = str(value.get('provider') or ''), value['model_id'][:100]
+        if provider in ('auto', 'free', '') or model_id in ('auto', 'free'):
+            return None  # "Auto": RADAI picks, as before
+        if provider not in ('anthropic', 'openai', 'gemini'):
+            raise ValidationError({'params': 'Drawings can be read by Claude, OpenAI or Gemini models.'})
+        from apps.core.ai_workspace_views import conversation_models, workspace_for
+        workspace = workspace_for(user, int(workspace_id))[0] if str(workspace_id or '').isdigit() else None
+        menu, _pool, _restricted = conversation_models(user, workspace)
+        if not any(row['provider'] == provider and row['model_id'] == model_id for row in menu):
+            raise ValidationError({'params': f'{model_id} is not one of the models you can use here.'})
+        return {'provider': provider, 'model_id': model_id}
+
     def create(self, request):
         from .automation import kinds, pid_files, start
         kind = request.data.get('kind')
@@ -722,12 +779,14 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
             pids = list(dict.fromkeys((pids or []) + saved))
         if kind == 'line_list' and not pid_files(scope, only=pids):
             raise ValidationError({'params': 'No matching P&ID PDFs in this project\'s P&ID folder.'})
+        model = self._chosen_model(request.user, params.get('model'), origin.get('ai_workspace'))
         running = scope.jobs.filter(kind=kind, status__in=['queued', 'running']).first()
         if running:
             return Response(JobSerializer(running).data, status=200)
         from apps.ai_budget.hooks import gate
         gate(request.user, scope.project)  # AI vision may be used: the project's AI budget must allow it
-        job = ReplicaJob.objects.create(scope=scope, kind=kind, params={'pids': pids} if pids else {},
+        job_params = {**({'pids': pids} if pids else {}), **({'model': model} if model else {})}
+        job = ReplicaJob.objects.create(scope=scope, kind=kind, params=job_params,
                                         requested_by=request.user,
                                         origin={k: v for k, v in origin.items() if k in ('ai_workspace', 'conversation')})
         ReplicaChange.objects.create(scope=scope, actor=request.user, action='job', path=scope.relative_path,

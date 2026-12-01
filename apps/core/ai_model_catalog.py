@@ -112,11 +112,52 @@ def latest_chat_models(ready_rows):
                 logger.warning('RADAI model catalog: %s list unavailable (%s)', provider, type(exc).__name__)
                 ids = []
                 cache.set(key, ids, 300)  # don't re-ask a failing provider on every chat request
+                # Key-free reason, so the Models tab can say why only the configured model is offered.
+                from .ai_workspace_views import failure_reason
+                cache.set(f'radai:chat-model-catalog-error:{provider}', failure_reason(exc), 300)
         ordered = [configured['model_id']] + [model_id for model_id in ids if model_id != configured['model_id']]
         for index, model_id in enumerate(ordered[:PER_PROVIDER]):
             catalog.append({'provider': provider, 'model_id': model_id, 'label': model_label(provider, model_id),
                             'configured': index == 0})
     return catalog
+
+
+PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini'}
+
+
+def provider_status(catalog):
+    """Why each cloud provider does or does not appear in the model list (never any key material).
+
+    state: ready | not_set_up | no_key | disabled | key_disabled | storage | policy
+    list_error: when only the configured model is offered because the provider's model list could not be read.
+    """
+    from .ai_credentials import AICredentialUnavailable, get_provider_configuration
+    rows = []
+    for provider in CLOUD_PROVIDERS:
+        try:
+            config = get_provider_configuration(provider)
+        except AICredentialUnavailable:
+            config = {}
+        models = [row for row in catalog if row['provider'] == provider]
+        if models:
+            state = 'ready'
+        elif not config.get('managed'):
+            state = 'not_set_up'
+        elif not config.get('key_configured'):
+            state = 'no_key'
+        elif not config.get('enabled'):
+            state = 'disabled'
+        elif not config.get('encryption_ready'):
+            state = 'storage'
+        elif not config.get('ready'):
+            state = 'key_disabled'
+        else:
+            state = 'policy'  # set up and ready, but the organization's approved-model list leaves it out
+        listed = cache.get(f'radai:chat-model-catalog:{provider}')
+        rows.append({'provider': provider, 'name': PROVIDER_NAMES[provider], 'state': state, 'models': len(models),
+                     'configured_model': config.get('model') or '',
+                     'list_error': cache.get(f'radai:chat-model-catalog-error:{provider}') if models and not listed else None})
+    return rows
 
 
 # --- Usage totals --------------------------------------------------------------------------

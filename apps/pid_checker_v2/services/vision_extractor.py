@@ -27,7 +27,7 @@ Image.MAX_IMAGE_PIXELS = None
 
 
 # ─── Soft-coded config ────────────────────────────────────────────────
-SUPPORTED_PROVIDERS = ('openai', 'claude')
+SUPPORTED_PROVIDERS = ('openai', 'claude', 'gemini')
 
 # Claude model selection — env/setting-overridable so a new model can be
 # picked up without a code change or deploy. VISION_MODEL_CLAUDE_FALLBACK
@@ -83,9 +83,16 @@ def _resolve_claude_vision_model() -> str:
 # existing retry logic handle it, not block for the full task budget.
 VISION_REQUEST_TIMEOUT_S = 150.0
 
+def _resolve_gemini_vision_model() -> str:
+    """Soft-coded Gemini vision model: setting PID_VISION_MODEL_GEMINI, else a multimodal Flash model."""
+    from django.conf import settings
+    return getattr(settings, 'PID_VISION_MODEL_GEMINI', '') or 'gemini-3-flash-preview'
+
+
 VISION_MODELS = {
     'openai': 'gpt-4o',
     'claude': _resolve_claude_vision_model(),
+    'gemini': _resolve_gemini_vision_model(),
 }
 
 # 32000 — sized to an even 16000-tokens-thinking / 16000-tokens-answer
@@ -789,6 +796,8 @@ def _call_vision(provider: str, api_key: str, image_b64: str, user_prompt: str =
         fn = _call_openai
     elif provider == 'claude':
         fn = (lambda k, b64, p: _call_claude(k, b64, p, model=model)) if model else _call_claude
+    elif provider == 'gemini':
+        fn = (lambda k, b64, p: _call_gemini(k, b64, p, model=model)) if model else _call_gemini
     else:
         raise ValueError(f"unknown provider {provider}")
     effective_model = model or VISION_MODELS['claude']
@@ -931,6 +940,28 @@ def _call_openai(api_key: str, image_b64: str, user_prompt: str = VISION_USER_PR
     text = resp.choices[0].message.content or ''
     inp, out = read_openai_usage(resp)
     return text, inp, out
+
+
+def _call_gemini(api_key: str, image_b64: str, user_prompt: str = VISION_USER_PROMPT, model: str | None = None):
+    """Gemini vision read of one image (same prompt and JSON contract as Claude / OpenAI). Billed to the
+    project budget through the central provider client."""
+    import base64 as _b64
+    from google import genai
+    from google.genai import types
+    http_options = {'api_version': 'v1beta', 'timeout': int(VISION_REQUEST_TIMEOUT_S * 1000)}
+    client = lazy_provider_client('gemini', genai.Client, api_key=lambda: (api_key), http_options=http_options)
+    resp = client.models.generate_content(
+        model=model or VISION_MODELS['gemini'],
+        contents=[types.Content(role='user', parts=[
+            types.Part.from_bytes(data=_b64.b64decode(image_b64), mime_type='image/png'),
+            types.Part(text=user_prompt)])],
+        config=types.GenerateContentConfig(system_instruction=VISION_SYSTEM_PROMPT, temperature=0.0,
+                                           max_output_tokens=VISION_MAX_TOKENS),
+    )
+    usage = getattr(resp, 'usage_metadata', None)
+    inp = int(getattr(usage, 'prompt_token_count', 0) or 0)
+    out = int(getattr(usage, 'candidates_token_count', 0) or 0) + int(getattr(usage, 'thoughts_token_count', 0) or 0)
+    return (getattr(resp, 'text', None) or ''), inp, out
 
 
 def _call_claude(api_key: str, image_b64: str, user_prompt: str = VISION_USER_PROMPT, model: str | None = None):

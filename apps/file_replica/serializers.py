@@ -138,7 +138,7 @@ class EntrySerializer(serializers.ModelSerializer):
     class Meta:
         model = ReplicaEntry
         fields = ['id', 'source', 'scope', 'relative_path', 'parent_path', 'name', 'is_directory',
-                  'size_bytes', 'modified_at', 'status', 'error', 'current_version', 'version_number',
+                  'size_bytes', 'modified_at', 'status', 'error', 'current_version', 'version_number', 'use_in_chat',
                   'content_type', 'checksum', 'last_seen_at', 'file_extension', 'type_label',
                   'deleted_at', 'deleted_by_name', 'trashed_path']
         read_only_fields = fields
