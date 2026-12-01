@@ -17,6 +17,8 @@ urlpatterns = [
     path('agent/scans/<uuid:scan_id>/complete/', views.agent_complete),
     path('agent/entries/<uuid:entry_id>/content/', views.agent_content),
     path('managed/overview/', views.managed_overview),
+    path('managed/standard/import/', views.managed_import_standard),
+    path('managed/setup-all/', views.managed_setup_all),
     path('managed/projects/<int:project_id>/setup/', views.managed_setup_project),
     path('', include(router.urls)),
 ]

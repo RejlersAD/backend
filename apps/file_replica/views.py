@@ -735,3 +735,64 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
         start(job)
         job.refresh_from_db()
         return Response(JobSerializer(job).data, status=201)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated, ReplicaAdminPermission])
+def managed_import_standard(request):
+    """Administrators: load the Project Setup Standard from a zip of the Project Setup Tool, or the built-in copy."""
+    upload = request.FILES.get('file')
+    if upload:
+        if upload.size > managed.MAX_STANDARD_ZIP_BYTES:
+            raise ValidationError('The zip is larger than 50 MB.')
+        files = managed.files_from_zip(upload)
+        origin = f'zip {upload.name}'[:200]
+    elif request.data.get('source') == 'default':
+        files = managed.files_from_dir(managed.default_standard_dir())
+        origin = 'built-in standard'
+    else:
+        raise ValidationError('Upload a zip of the Project Setup Tool, or choose the built-in standard.')
+    if not files:
+        raise ValidationError('No files found.')
+    scope, count = managed.import_standard(files, request.user)
+    folders = managed.standard_folders(scope) or []
+    if not folders:
+        raise ValidationError(f'{count} files imported, but "{managed.FOLDER_CSV}" is missing or has no Path rows.')
+    ReplicaChange.objects.create(scope=scope, actor=request.user, action='import_standard', path=scope.relative_path,
+                                 detail={'origin': origin, 'files': count, 'folders': len(folders)})
+    return Response({'files': count, 'folders': len(folders), 'scope': str(scope.pk)})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated, ReplicaAdminPermission])
+def managed_setup_all(request):
+    """Administrators: build or complete the folder of every project without a finished folder (in the background)."""
+    import threading
+    from django.conf import settings as django_settings
+    from django.db import close_old_connections
+    completed = set(ReplicaScope.objects.filter(source__mode='managed', source__purpose='projects',
+                                                setup_status='completed').values_list('project_id', flat=True))
+    pending = list(Project.objects.filter(is_deleted=False).exclude(pk__in=completed).values_list('pk', flat=True))
+    if not pending:
+        return Response({'queued': 0})
+    if not managed.ensure_standard(request.user):
+        raise ValidationError('Import the Project Setup Standard first.')
+    actor_id = request.user.pk
+
+    def run(project_ids=tuple(pending)):
+        from django.contrib.auth import get_user_model
+        close_old_connections()
+        actor = get_user_model().objects.filter(pk=actor_id).first()
+        try:
+            for project in Project.objects.filter(pk__in=project_ids):
+                try:
+                    managed.setup_project(project, actor)
+                except Exception:  # noqa: BLE001 - recorded on that project's folder; continue with the rest
+                    logger.exception('Bulk setup failed for project %s', project.pk)
+        finally:
+            close_old_connections()
+    if getattr(django_settings, 'FILE_REPLICA_JOBS_INLINE', False):
+        run()
+    else:
+        transaction.on_commit(lambda: threading.Thread(target=run, daemon=True, name='replica-setup-all').start())
+    return Response({'queued': len(pending)}, status=202)

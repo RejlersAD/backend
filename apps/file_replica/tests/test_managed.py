@@ -151,6 +151,7 @@ class ManagedProjectFileTests(ManagedFilesBase):
         self.assertEqual(managed.read_bytes(managed.get_entry(scope, info.relative_path)), b'edited by the team')
         self.assertEqual(ReplicaScope.objects.filter(source__purpose='projects', project=project).count(), 1)
 
+    @override_settings(FILE_REPLICA_USE_DEFAULT_STANDARD=False)
     def test_no_standard_means_no_folder_and_project_creation_still_succeeds(self):
         ReplicaSource.objects.filter(purpose='standard').delete()
         project = self.make_project(code='7301000', name='No standard yet')
@@ -380,3 +381,45 @@ class ProjectAutomationTests(ManagedFilesBase):
         # Someone without access to the folder gets nothing from it.
         stranger = AIWorkspace.objects.create(name='Other', owner=self.outsider, enterprise_project=project)
         self.assertIsNone(project_file_context(self.outsider, stranger, 'what files are there'))
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class DefaultStandardTests(ManagedFilesBase):
+    """A new installation (e.g. production) has no imported standard: the bundled one is used automatically."""
+
+    def setUp(self):
+        super().setUp()
+        ReplicaSource.objects.filter(purpose='standard').delete()  # as on a fresh installation
+
+    def test_new_project_gets_the_real_standard_without_any_import(self):
+        project = self.make_project(code='5901234', name='The sample project')
+        scope = managed.project_scope(project)
+        self.assertEqual(scope.setup_status, 'completed')
+        folders = ReplicaEntry.objects.filter(scope=scope, is_directory=True).count() - 1
+        self.assertEqual(folders, 377)  # the bundled Project Setup Tool folder list
+        self.assertIsNotNone(managed.get_entry(scope, f'{scope.relative_path}/2. Project Management/5901234 Deliverables Register.xlsx'))
+        self.assertEqual(ReplicaEntry.objects.filter(scope=scope, is_directory=False).count(), 9)
+
+    def test_admin_imports_standard_from_zip_or_built_in_and_sets_up_all(self):
+        import zipfile
+        admin = self.client_for(self.admin)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            for rel, data in standard_files().items():
+                archive.writestr(f'Project Setup Tool/{rel}', data)
+        buffer.seek(0)
+        upload = SimpleUploadedFile('Project Setup Tool.zip', buffer.read(), content_type='application/zip')
+        response = admin.post(BASE + 'managed/standard/import/', {'file': upload}, format='multipart')
+        self.assertEqual((response.status_code, response.data['folders']), (200, len(FOLDERS)), response.data)
+        self.assertEqual(self.client_for(self.owner).post(BASE + 'managed/standard/import/', {'source': 'default'}, format='json').status_code, 403)
+        built_in = admin.post(BASE + 'managed/standard/import/', {'source': 'default'}, format='json')
+        self.assertEqual((built_in.status_code, built_in.data['folders']), (200, 377))
+        bad = admin.post(BASE + 'managed/standard/import/', {'file': SimpleUploadedFile('x.zip', b'not a zip')}, format='multipart')
+        self.assertEqual(bad.status_code, 400)
+        # Existing projects without a folder are set up in one go.
+        with patch('apps.file_replica.signals._enabled', return_value=False), self.captureOnCommitCallbacks(execute=True):
+            later = Project.objects.create(code='5901300', name='Older project', owner=self.owner)
+        self.assertIsNone(managed.project_scope(later))
+        queued = admin.post(BASE + 'managed/setup-all/')
+        self.assertGreaterEqual(queued.data['queued'], 1)
+        self.assertEqual(managed.project_scope(later).setup_status, 'completed')

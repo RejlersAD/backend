@@ -391,6 +391,12 @@ def _stamp_register(data, project):
 
 # --------------------------------------------------------------------------- project setup
 
+def _use_default_standard():
+    """Soft-coded (FILE_REPLICA_USE_DEFAULT_STANDARD, default on): import the bundled standard when none exists."""
+    from django.conf import settings
+    return getattr(settings, 'FILE_REPLICA_USE_DEFAULT_STANDARD', True)
+
+
 def setup_project(project, actor=None):
     """Create or complete a project's folder from the standard. Safe to run again: adds only what is missing.
 
@@ -398,6 +404,9 @@ def setup_project(project, actor=None):
     """
     std = standard_scope()
     folders = standard_folders(std) if std else None
+    if not folders and _use_default_standard():
+        std = ensure_standard(actor)  # first use on a new installation: the bundled standard
+        folders = standard_folders(std) if std else None
     if not folders:
         return {'status': 'no_standard', 'detail': 'Import the Project Setup Standard first.'}
     source = projects_source()
@@ -484,3 +493,54 @@ def _copy_missing(scope, path, standard_entry, actor):
         return 0
     put_file(scope, path, data, actor, audit=False)
     return 1
+
+
+# --------------------------------------------------------------------------- default standard (production)
+
+def default_standard_dir():
+    """Bundled copy of the Project Setup Tool's setup files; override with FILE_REPLICA_DEFAULT_STANDARD_DIR."""
+    from pathlib import Path
+    from django.conf import settings
+    configured = getattr(settings, 'FILE_REPLICA_DEFAULT_STANDARD_DIR', '')
+    return Path(configured) if configured else Path(__file__).resolve().parent / 'standard_default' / STANDARD_ROOT
+
+
+def files_from_dir(path):
+    from pathlib import Path
+    path = Path(path)
+    return {item.relative_to(path).as_posix(): item.read_bytes() for item in path.rglob('*') if item.is_file()} if path.is_dir() else {}
+
+
+MAX_STANDARD_ZIP_BYTES = 50 * 1024 * 1024
+MAX_STANDARD_ZIP_FILES = 2000
+
+
+def files_from_zip(fileobj):
+    """{relative path: bytes} from a zip of the Project Setup Tool (with or without the top folder)."""
+    import zipfile
+    try:
+        archive = zipfile.ZipFile(fileobj)
+    except zipfile.BadZipFile:
+        raise ManagedError('Upload a .zip of the Project Setup Tool folder.')
+    entries = [info for info in archive.infolist() if not info.is_dir()]
+    if len(entries) > MAX_STANDARD_ZIP_FILES or sum(info.file_size for info in entries) > MAX_STANDARD_ZIP_BYTES:
+        raise ManagedError('The zip is too large (at most 2000 files and 50 MB unpacked).')
+    prefix = STANDARD_ROOT + '/'
+    files = {}
+    for info in entries:
+        name = info.filename.replace(chr(92), '/')  # Windows zips may use backslashes
+        files[name[len(prefix):] if name.startswith(prefix) else name] = archive.read(info)
+    return files
+
+
+def ensure_standard(actor=None):
+    """The standard's scope, importing the bundled default the first time if none was imported yet."""
+    scope = standard_scope()
+    if scope and standard_folders(scope):
+        return scope
+    files = files_from_dir(default_standard_dir())
+    if not files:
+        return scope
+    scope, _count = import_standard(files, actor)
+    logger.info('Imported the bundled Project Setup Standard (%s files).', len(files))
+    return scope
