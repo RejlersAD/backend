@@ -140,13 +140,15 @@ def template_facts(root, config):
     return found
 
 
-def update_proposal_folder(source, out_dir, new, *, config_path=None, old=None, deliverables=None):
+def update_proposal_folder(source, out_dir, new, *, config_path=None, old=None, deliverables=None, sections=None):
     """Update the Technical Proposal folder in place into `out_dir` (DEC-TP-001 gap 2).
 
     `source` – the Technical Proposal folder (the master template); it is never modified.
     `new` – identification of the bid being produced: quote_ref, rft_number, rft_title,
     client, validity_days (any may be missing; missing values are not replaced).
     `old` – identification of the folder's previous bid; read from the folder when omitted.
+    `sections` – the proposal version's sections: each configured `writeback` target's drafted
+    part is written into its document at the anchor heading (writeback.py).
     `deliverables` – drafted, tender-cited deliverable packages (registers.deliverable_packages);
     when given, the Deliverables Register and the unpriced Schedule of Fees are rewritten in
     their template format. The Schedule of Fees is always checked for prices.
@@ -171,6 +173,11 @@ def update_proposal_folder(source, out_dir, new, *, config_path=None, old=None, 
                             excluded=excluded, pdf_text=pdf_text)
     found = fact_checks(old, new) + update_findings(results)
     found += _update_registers(config, results, out_dir / source.name, deliverables, source)
+    if sections is not None:
+        from .writeback import write_back
+
+        found += write_back(results, out_dir / source.name, sections, config.get('writeback') or [],
+                            config.get('variant_markers') or [])
     found += consistency_findings(results, out_dir / source.name, old, new)
     (out_dir / 'CHANGELOG.md').write_text(change_log(results), encoding='utf-8')
     report = {

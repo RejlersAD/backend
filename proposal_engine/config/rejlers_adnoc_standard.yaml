@@ -106,8 +106,126 @@ expected_inputs:
 # Company registers updated in their original Word/Excel format by the folder update
 # (DEC-TP-001 gap 3). `match` is a regex on the path inside the Technical Proposal folder.
 registers:
-  deliverables: {match: '(?:List of Deliverables|Deliverables? (?:List|Register))[^/]*\.docx$', label: Deliverables Register}
-  schedule_of_fees: {match: '(?:Unpriced[^/]*/[^/]+|(?:Unpriced |Pricing |)Schedule of (?:Fees|Prices|Payment)[^/]*|Pricing Schedule[^/]*)\.(?:docx|xlsx)$', label: Unpriced Schedule of Fees}
+  deliverables: {match: '(?:List of Deliverables|(?:^|/)Deliverables?(?: List| Register)?)[^/]*\.docx$', label: Deliverables Register}
+  schedule_of_fees: {match: '(?:Unpriced[^/]*/[^/]+|(?:Unpriced |Pricing |)Schedule of (?:Fees|Prices|Payment)[^/]*|Pricing Schedule[^/]*|(?:^|/)SoF[^/]*)\.(?:docx|xlsx)$', label: Unpriced Schedule of Fees}
+
+# Thomas's Technical Proposal folder layout (Sales Proposal Engineering, DEC-TP-001): one subfolder
+# per topic. The drafted topics get their document (Word, plus a PDF copy after each build), built
+# from a past bid's own documents (topics.py), else from the Rejlers template; the other topic
+# folders hold the company's uploaded documents (org chart, CVs, references, ...). `from` finds the source document; `chapters` keep only those chapters of it
+# (same anchors as write-back). `routes` file the past bid's other files; the rest go to `rest`.
+# `proposal_folders` / `internal_folders`: the bid folder structure (03_Proposal / 04_Internal).
+thomas_layout:
+  folder: '2. Technical Proposal'
+  proposal_folders: ['1. Budgetary Proposal', '2. Technical Proposal', '4. Bid Review']
+  internal_folders: ['1. Discipline Inputs', '2. KOM Presentation', '3. Sub-Contractor Quotes', '4. Costing Sheet', "5. TQ's"]
+  drop: ['(?:EXECUT|ORGCHA|LISTOF)~\d', 'Execution Plan[^/]*\.pdf$', 'List of Deliverables[^/]*\.pdf$']
+  rest: Appendices
+  # Company evidence a reviewer encloses in a proposal section is filed in that topic's folder.
+  evidence_folders: {qs: Company Profile, experience: Relevant Project References, resources: 'Key Personnel & CVs',
+                     schedule: Project Schedule, hse: Project Execution Plan, subcontractors: Appendices}
+  evidence_default: Appendices
+  # Files named like an org chart go to its own folder whatever section they are uploaded in.
+  evidence_routes:
+    - {match: '(?i)org(?:ani[sz]ation(?:al)?)?\.? ?chart', folder: Project Organization Chart}
+  # Files a reviewer uploads straight into these folders are enclosed in the section too.
+  evidence_sources: {resources: [Project Organization Chart, 'Key Personnel & CVs'], experience: [Relevant Project References]}
+  topic_folders: [Cover Letter, Executive Summary, Understanding of Scope, 'Methodology & Approach', Project Execution Plan,
+                  Deliverables, Project Schedule, Project Organization Chart, 'Key Personnel & CVs', Company Profile,
+                  Relevant Project References, 'Assumptions & Exclusions', Appendices]
+  routes:
+    - {match: '(?:Cover(?:ing)? Letter|Technical Letter)[^/]*$|(?:^|/)0_Cover/', folder: Cover Letter}
+    - {match: 'Executive Summary[^/]*$', folder: Executive Summary}
+    - {match: '(?:\bCVs?\b|Curriculum|Key Personnel|Resumes?)[^/]*$', folder: 'Key Personnel & CVs'}
+    - {match: '(?:Schedule|Gantt|Level[- ]?\d|Programme)[^/]*\.(?:pdf|xlsx?|mpp|docx?)$', folder: Project Schedule}
+    - {match: '(?:Org\.? ?Chart|Organi[sz]ation Chart)[^/]*$', folder: Project Organization Chart}
+    - {match: '(?:Company Profile|Qualification Statement|Brochure|Certificat)[^/]*$|(?:^|/)1_QS/', folder: Company Profile}
+    - {match: '(?:Previous Experience|Project References?|Experience List|Track Record)[^/]*$', folder: Relevant Project References}
+    - {match: '(?:Assumptions|Exclusions|Deviations|Clarifications)[^/]*$', folder: 'Assumptions & Exclusions'}
+    - {match: '(?:Deliverables?)[^/]*$', folder: Deliverables}
+  documents:
+    - {name: Cover Letter/Cover Letter.docx, from: '(?:Cover(?:ing)? Letter|Technical Letter)[^/]*\.docx$|(?:^|/)0_Cover/[^/]*Letter[^/]*\.docx$', optional: true}
+    - name: Executive Summary/Executive Summary.docx
+      from: 'Executive Summary[^/]*\.docx$'
+      optional: true
+    - name: Understanding of Scope/Understanding of Scope.docx
+      from: '(?:Understanding of Scope|Project Understanding|Execution Plan)[^/]*\.docx$'
+      chapters:
+        - {anchor: '^DEFINITIONS?$'}
+        - {anchor: '^INTRODUCTION$|^PROJECT UNDERSTANDING$|^UNDERSTANDING OF (?:THE )?SCOPE$'}
+        - {anchor: '^OBJECTIVES?$|^PROJECT OBJECTIVES?$'}
+        - {anchor: '^SCOPE OF (?:SERVICES|WORK)$'}
+    - name: Methodology & Approach/Methodology & Approach.docx
+      from: '(?:Methodology|Method Statement|Execution Plan)[^/]*\.docx$'
+      chapters:
+        - {anchor: '^DESIGN GUIDELINES|^(?:ENGINEERING )?METHODOLOGY(?: & APPROACH)?$|^ENGINEERING EXECUTION$', until: '^PROJECT CONTROL$|^COMMUNICATION'}
+    - name: Project Execution Plan/Project Execution Plan.docx
+      from: '(?:Project Execution Plan|Execution Plan)[^/]*\.docx$'
+      chapters:
+        - {anchor: '^PROJECT SUCCESS FACTORS$'}
+        - {anchor: '^EXECUTION OVERVIEW$|^EXECUTION STRATEGY$', until: '^DESIGN GUIDELINES|^PROJECT CONTROL$|^COMMUNICATION'}
+        - {anchor: '^PROJECT CONTROL$', until: '^COMMUNICATION'}
+        - {anchor: '^COMMUNICATION & MANAGEMENT PLAN$'}
+        - {anchor: '^DOCUMENT AND DATA MANAGEMENT PLAN$'}
+        - {anchor: '^QUALITY (?:MANAGEMENT )?PLAN$|^QA ?/? ?QC'}
+        - {anchor: '^HEALTH, SAFETY AND ENVIRONMENT|^HSE (?:MANAGEMENT )?PLAN$'}
+    - {name: Deliverables/Deliverables.docx, from: '(?:List of Deliverables|Deliverables? (?:List|Register))[^/]*\.docx$'}
+    - name: Project Schedule/Project Schedule.docx
+      from: '(?:Project Schedule|Work Schedule)[^/]*\.docx$'
+      optional: true
+    - {name: 'Key Personnel & CVs/Key Personnel.docx', from: '(?:Key Personnel|Resources)[^/]*\.docx$', optional: true}
+    - name: Company Profile/Company Profile.docx
+      from: '(?:Company Profile|Qualification Statement)[^/]*\.docx$'
+      optional: true
+    - name: Relevant Project References/Relevant Project References.docx
+      from: '(?:Project References|Previous Experience)[^/]*\.docx$'
+      optional: true
+    - name: 'Assumptions & Exclusions/Assumptions & Exclusions.docx'
+      from: '(?:Assumptions|Exclusions)[^/]*\.docx$'
+      optional: true
+    - name: Appendices/Appendices.docx
+      from: '(?:Appendices|Execution Plan)[^/]*\.docx$'
+      optional: true
+      chapters:
+        - {anchor: '^APPENDIX I\b|^APPENDIX I –', until: '^APPENDIX II'}
+    - {name: Appendices/SoF.docx, from: '(?:Unpriced[^/]*/[^/]+|Schedule of (?:Fees|Prices|Payment)[^/]*|Pricing Schedule[^/]*|(?:^|/)SoF[^/]*)\.(?:docx|xlsx)$', optional: true}
+
+# Drafted proposal parts written back into the Technical Proposal folder documents (DEC-TP-001).
+# `file`: documents that may hold the target (Thomas's layout, the earlier topic layout, else the
+# Execution Plan); `part`: the drafted part heading (rejlers_technical_proposal.yaml); `anchor`: the
+# heading in the document whose chapter is replaced; `until`: where the chapter ends (default: the
+# next heading of the same or a higher level); `replace_anchor`: the anchor heading itself is
+# replaced too. A missing anchor is TEMPLATE_ANCHOR_MISSING; nothing is written elsewhere.
+writeback:
+  - {target: Understanding of Scope, part: DEFINITIONS, anchor: '^DEFINITIONS?$',
+     file: '(?:Understanding of Scope|Project Understanding)[^/]*\.docx$'}
+  - {target: Understanding of Scope, part: INTRODUCTION, anchor: '^INTRODUCTION$|^PROJECT UNDERSTANDING$',
+     file: '(?:Understanding of Scope|Project Understanding|Execution Plan)[^/]*\.docx$'}
+  - {target: Understanding of Scope, part: OBJECTIVE, anchor: '^OBJECTIVES?$|^PROJECT OBJECTIVES?$',
+     file: '(?:Understanding of Scope|Project Understanding|Execution Plan)[^/]*\.docx$'}
+  - {target: Understanding of Scope, part: SCOPE OF SERVICES, anchor: '^SCOPE OF (?:SERVICES|WORK)$',
+     file: '(?:Understanding of Scope|Project Understanding|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan, part: PROJECT SUCCESS FACTORS, anchor: '^PROJECT SUCCESS FACTORS$',
+     file: '(?:Execution Strategy|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan, part: EXECUTION OVERVIEW, anchor: '^EXECUTION OVERVIEW$|^EXECUTION STRATEGY$',
+     until: '^DESIGN GUIDELINES|^PROJECT CONTROL$|^COMMUNICATION', file: '(?:Execution Strategy|Execution Plan)[^/]*\.docx$'}
+  - {target: Methodology & Approach, part: ENGINEERING EXECUTION, anchor: '^DESIGN GUIDELINES|^(?:ENGINEERING )?METHODOLOGY$',
+     until: '^PROJECT CONTROL$|^COMMUNICATION', replace_anchor: true,
+     file: '(?:Methodology|Method Statement|(?<!Project )Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan, part: PROJECT CONTROL, anchor: '^PROJECT CONTROL$',
+     until: '^COMMUNICATION', file: '(?:Project Management|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan, part: COMMUNICATION & MANAGEMENT PLAN, anchor: '^COMMUNICATION & MANAGEMENT PLAN$',
+     file: '(?:Project Management|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan (QA/QC), part: QUALITY MANAGEMENT PLAN, anchor: '^QUALITY (?:MANAGEMENT )?PLAN$|^QA ?/? ?QC',
+     file: '(?:QA ?/?QC|Quality|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan (HSE), part: 'HEALTH, SAFETY AND ENVIRONMENT (HSE) PLAN', anchor: '^HEALTH, SAFETY AND ENVIRONMENT|^HSE (?:MANAGEMENT )?PLAN$',
+     file: '(?:HSE|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Execution Plan (Document Control), part: DOCUMENT AND DATA MANAGEMENT PLAN, anchor: '^DOCUMENT AND DATA MANAGEMENT PLAN$',
+     file: '(?:Project Management|Execution Plan)[^/]*\.docx$'}
+  - {target: Project Schedule, part: WORK SCHEDULE, anchor: '^(?:WORK|PROJECT) SCHEDULE$',
+     file: '(?:Project Schedule|Work Schedule)[^/]*\.docx$'}
+  - {target: Appendices, part: 'APPENDIX I – EXECUTION OVERVIEW', anchor: '^APPENDIX I\b|^APPENDIX I –', until: '^APPENDIX II',
+     file: '(?:^|/)Appendices[^/]*\.docx$'}
 
 # Formats the engine can render into the binder.
 supported_formats: [pdf, docx, doc, pptx, ppt, xlsx, xls]

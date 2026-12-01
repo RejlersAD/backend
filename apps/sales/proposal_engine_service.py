@@ -12,6 +12,7 @@ Permissions are the existing proposal and workspace checks, re-evaluated in the 
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import shutil
 import tempfile
@@ -29,6 +30,8 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from .models import OpportunityProposalSourceSelection, ProposalBuildJob, QuoteTechnicalProposalVersion
 
+logger = logging.getLogger(__name__)
+
 TEMPLATE_VERSION = 'rejlers_authored_v1'
 LEASE_SECONDS = 1800
 MAX_ATTEMPTS = 3
@@ -36,10 +39,29 @@ OUTPUT_FOLDER = 'proposal'
 GENERATED_OUTPUT_NAME = re.compile(r'^.+ Technical Proposal\.pdf$')
 
 
-def is_generated_output(folder_key, name):
+def is_generated_output(folder_key, name, upload=None):
     """The proposal deliverable is an output, not tender evidence: document analysis ignores it,
-    so storing a new version never makes the tender selection stale."""
-    return folder_key == OUTPUT_FOLDER and bool(GENERATED_OUTPUT_NAME.match(str(name or '')))
+    so storing a new version never makes the tender selection stale.
+
+    With `upload`, the Technical Proposal folder is ignored too (DEC-TP-001): its documents are
+    company templates that every build writes the proposal into, never tender evidence.
+    """
+    if folder_key != OUTPUT_FOLDER:
+        return False
+    if GENERATED_OUTPUT_NAME.match(str(name or '')):
+        return True
+    return upload is not None and in_technical_proposal_folder(upload)
+
+
+def in_technical_proposal_folder(upload):
+    """Whether a Proposal-folder upload sits in the Technical Proposal folder (subfolder or archive path)."""
+    from .proposal_folder_update import ROOT_SEGMENT, _subfolder_names
+
+    if upload.subfolder_id:
+        parts = _subfolder_names(upload.subfolder)
+    else:
+        parts = (upload.source_path or '').replace('\\', '/').split('/')[:-1]
+    return any(ROOT_SEGMENT.search(part) for part in parts)
 
 
 def engine_enabled():
@@ -65,13 +87,13 @@ def standard_section_titles():
 # --- inputs -------------------------------------------------------------------------------
 
 def _selection(quote, actor):
-    from .proposal_workspace_service import _report
+    from .proposal_workspace_service import _report, carry_selection
 
     selection = OpportunityProposalSourceSelection.objects.filter(opportunity=quote.deal, actor=actor).first()
     if selection is None or not selection.source_keys:
         raise ValidationError({'sources': 'Select the tender documents before generating.'})
     report = _report(quote.deal, actor)
-    if selection.expected_snapshot != report.snapshot:
+    if not carry_selection(selection, report):
         raise ValidationError({'sources': 'The tender documents changed. Review the selection again.'})
     rows = list(report.sources.filter(source_key__in=selection.source_keys))
     if {row.source_key for row in rows} != set(selection.source_keys):
@@ -180,8 +202,11 @@ def _serialize_job(job):
     }
 
 
-def request_build(actor, quote_id, *, section_key='', reason=''):
-    """Commit a generation request (idempotent while one is active) and hand it to the worker."""
+def request_build(actor, quote_id, *, section_key='', reason='', author=''):
+    """Commit a generation request (idempotent while one is active) and hand it to the worker.
+
+    `author='deterministic'` drafts without AI (approved standard text and quoted tender clauses).
+    """
     from .proposal_workspace_service import _quote
     from .workflow import _audit
 
@@ -201,6 +226,7 @@ def request_build(actor, quote_id, *, section_key='', reason=''):
                 job = ProposalBuildJob.objects.create(
                     quote=quote, requested_by=actor, source_keys=list(selection.source_keys),
                     source_snapshot=report.snapshot, section_key=section_key or '', reason=reason or '',
+                    summary={'author': author} if author == 'deterministic' else {},
                 )
         except IntegrityError:  # a concurrent request won the single active slot
             return _serialize_job(ProposalBuildJob.objects.get(quote=quote, status__in=('queued', 'running'))), False
@@ -404,14 +430,44 @@ def run_build_job(job_id):
         return {'processed': True, 'status': 'retry'}
     counts = {level: sum(1 for f in content['build_findings'] if f['severity'] == level) for level in ('ERROR', 'WARN', 'INFO')}
     summary = {'counts': counts, 'version': version.version}
+    summary['folder'] = _update_folder_after_build(actor, quote, job)
+    if (job.summary or {}).get('author'):
+        summary['author'] = job.summary['author']
     if (job.summary or {}).get('mode') == EDIT_MODE:
         summary['mode'] = EDIT_MODE
     _finish(job, 'succeeded', summary=summary, version=version)
     return {'processed': True, 'status': 'succeeded', 'version': version.version}
 
 
+def _update_folder_after_build(actor, quote, job):
+    """Write the new version into the bid's Technical Proposal folder (DEC-TP-001).
+
+    Each changed document becomes a new version; the proposal version itself never depends on
+    it. Returns a short summary for the job; problems are reported, not raised.
+    """
+    from .proposal_folder_copy import create_default_folder
+    from .proposal_folder_update import technical_proposal_files, update_technical_proposal_folder
+
+    try:
+        created = None
+        if not technical_proposal_files(quote.deal):
+            # No folder copied from a past bid: Thomas's documents from the Rejlers company template.
+            created = create_default_folder(actor, quote, uuid.uuid5(uuid.NAMESPACE_URL, f'radai-build-template:{job.pk}'))
+            if not technical_proposal_files(quote.deal):
+                return {'status': 'no_folder'}
+        report = update_technical_proposal_folder(actor, quote.pk, apply=True,
+                                                  request_id=uuid.uuid5(uuid.NAMESPACE_URL, f'radai-build-folder:{job.pk}'))
+    except Exception as error:   # the new proposal version stands; the folder can be updated again
+        logger.warning('Technical Proposal folder update after build %s failed: %s', job.pk, type(error).__name__)
+        return {'status': 'failed'}
+    errors = sum(1 for item in report['findings'] if item['severity'] == 'ERROR')
+    return {'status': 'updated', 'stored': len(report['stored']), 'errors': errors,
+            'created_from': 'rejlers_template' if created else 'existing'}
+
+
 # Findings a reviewer's edit settles for the edited section.
-EDIT_SETTLES = {'OPEN_POINT', 'OPEN_POINTS_SUMMARISED', 'UNSUPPORTED_STATEMENT_REMOVED', 'SECTION_NOT_DRAFTED'}
+EDIT_SETTLES = {'OPEN_POINT', 'OPEN_POINTS_SUMMARISED', 'UNSUPPORTED_STATEMENT_REMOVED', 'SECTION_NOT_DRAFTED',
+                'EDITORIAL_REVIEW_REQUIRED', 'TENDER_CLAUSE_NOT_FOUND'}
 
 
 def _section_state(version, key):
@@ -624,6 +680,10 @@ def _generate(quote, actor, job, report, selection):
     from .technical_proposal_authoring import draft_section, finding, paragraph_records, proposal_facts
 
     cfg = config()
+    if (job.summary or {}).get('author') == 'deterministic':
+        import copy
+        cfg = copy.deepcopy(cfg)
+        cfg['author']['mode'] = 'deterministic'   # no AI for this build
     from .technical_proposal_authoring import MAX_COMPLIANCE_ROWS, compliance_requirements, is_primary_requirement
 
     requirements, sources, pool, standard, precedence = _tender(quote, actor, selection)
@@ -842,7 +902,7 @@ def _generate(quote, actor, job, report, selection):
                                     for item in precedence['superseded']],
         'requirements_included': len(requirements), 'requirements_truncated': truncated,
         'build_meta': {'engine': 'proposal_engine', 'standard': TEMPLATE_VERSION, 'job_id': str(job.pk),
-                       'facts': provenance, 'labels': labels},
+                       'facts': provenance, 'labels': labels, 'author_mode': cfg['author'].get('mode', 'ai')},
         'build_findings': [{k: v for k, v in f.items() if k != 'section'} | ({'section': f['section']} if f.get('section') else {})
                            for f in findings],
         'build_inventory': [],
@@ -853,15 +913,24 @@ def _generate(quote, actor, job, report, selection):
 
 
 def _store_deliverable(quote, actor, job, handle):
-    """Store the PDF as the next version of the proposal's single deliverable document."""
+    """Store the PDF as the next version of the proposal's single deliverable document.
+
+    It is filed in the bid's "2. Technical Proposal" folder (Sales Proposal Engineering structure),
+    which is created with the rest of the bid folders when missing.
+    """
+    from proposal_engine.config import load_config
+
     from .private_attachments import upload_private_file
+    from .proposal_folder_copy import ensure_bid_structure
 
     name = config()['deliverable']['name'].format(quote_ref=quote.deal.deal_code)
     data = handle.read()
     handle.seek(0)
     digest = hashlib.sha256(data).hexdigest()
     request_id = uuid.uuid5(uuid.NAMESPACE_URL, f'proposal_build:{job.pk}:deliverable:{digest}')
-    item, _ = upload_private_file(quote.deal, actor, OUTPUT_FOLDER, File(handle, name=name), request_id)
+    folder = ensure_bid_structure(actor, quote.deal).get(load_config(None)['thomas_layout']['folder'])
+    item, _ = upload_private_file(quote.deal, actor, OUTPUT_FOLDER, File(handle, name=name), request_id,
+                                  subfolder_id=folder)
     return {'file_id': item['id'], 'name': name, 'sha256': digest, 'size': len(data),
             'document_version': item.get('version')}
 

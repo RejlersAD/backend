@@ -68,7 +68,7 @@ def _report(deal, actor):
     if report is None:
         raise ValidationError({'analysis': 'Start and complete document analysis before selecting sources.'})
     if report.dirty:
-        raise ValidationError({'analysis': 'The source analysis is stale. Refresh it before proposal generation.'})
+        raise ValidationError({'analysis': 'Refresh it before proposal generation.'})
     from .opportunity_analysis import inventory, snapshot
     if report.snapshot != snapshot(deal, actor, inventory(deal, actor)):
         raise ValidationError({'analysis': 'The source inventory changed. Refresh analysis before proposal generation.'})
@@ -151,12 +151,58 @@ def save_source_selection(actor, deal_id, payload):
     }
 
 
+AUTO_SELECTED_FOLDERS = ('tender', 'correspondence')
+
+
+def carry_selection(selection, report):
+    """Bring a saved document selection up to a newer, complete analysis (no manual re-save).
+
+    A selected file's new version replaces it; a removed file drops out; company evidence enclosed
+    in a proposal section, and files uploaded to Tender or Correspondence after the selection was
+    saved, are added. Files the user left unselected stay unselected. Returns True when the
+    selection matches the analysis.
+    """
+    if selection is None or selection.expected_snapshot == report.snapshot:
+        return selection is not None
+    from .models import OpportunityWorkspaceUpload
+    from .proposal_evidence import EVIDENCE_PREFIX
+
+    available = {source.source_key: source.metadata or {} for source in report.sources.all()}
+    upload_ids = {key[len('upload:'):] for key in [*selection.source_keys, *available] if key.startswith('upload:')}
+    uploads = {str(row.pk): row for row in OpportunityWorkspaceUpload.objects.filter(pk__in=upload_ids)
+               .select_related('document')}
+    carried = []
+    for key in selection.source_keys:
+        if key not in available and key.startswith('upload:'):
+            row = uploads.get(key[len('upload:'):])
+            head = row.document.head_upload_id if row is not None and row.document_id else None
+            key = f'upload:{head}' if head else key
+        if key in available and key not in carried:
+            carried.append(key)
+    for key, metadata in available.items():
+        row = uploads.get(key[len('upload:'):]) if key.startswith('upload:') else None
+        if row is None or key in carried:
+            continue
+        evidence = str(metadata.get('source_path') or '').startswith(EVIDENCE_PREFIX)
+        new_upload = (metadata.get('folder') in AUTO_SELECTED_FOLDERS and row.version_number == 1
+                      and row.created_at > selection.updated_at)
+        if evidence or new_upload:
+            carried.append(key)
+    if not carried:
+        return False
+    selection.source_keys = carried
+    selection.expected_snapshot = report.snapshot
+    selection.save(update_fields=['source_keys', 'expected_snapshot', 'updated_at'])
+    return True
+
+
 def selected_source_projection(actor, deal_id):
     deal = _deal(actor, deal_id)
     report = _report(deal, actor)
     selection = OpportunityProposalSourceSelection.objects.filter(
         opportunity=deal, actor=actor,
     ).first()
+    carry_selection(selection, report)
     stale = bool(selection and selection.expected_snapshot != report.snapshot)
     return {
         'source_keys': selection.source_keys if selection else [],
@@ -172,7 +218,7 @@ def _selected_matrix(quote, actor):
     if selection is None or not selection.source_keys:
         raise ValidationError({'sources': 'Select current proposal source files before generation.'})
     report = _report(quote.deal, actor)
-    if selection.expected_snapshot != report.snapshot:
+    if not carry_selection(selection, report):
         raise ValidationError({'sources': 'The selected source snapshot changed. Review the selection again.'})
     source_rows = list(report.sources.filter(source_key__in=selection.source_keys))
     found = {row.source_key for row in source_rows}

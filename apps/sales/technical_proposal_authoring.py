@@ -305,7 +305,8 @@ def package_register(pool):
     """
     register, seen_tor = {}, {}
     for item in pool:
-        source = str(item.get('source') or '').replace('\\', '/')
+        # The archive path holds the SOW folder ("02_RFT/.../8. SOW - P14462/..."); the name alone does not.
+        source = str(item.get('source_path') or item.get('source') or '').replace('\\', '/')
         match = _SOW_FOLDER.search(source)
         if match:
             number, code = int(match.group(1)), match.group(2).upper()
@@ -327,7 +328,7 @@ def package_register(pool):
                 texts.add(text)
                 unique.append(item)
         # The package's own terms of reference / scope of work first, attachments and standards last.
-        entry['items'] = sorted(unique, key=lambda item: _main_document_rank(item['source']))
+        entry['items'] = sorted(unique, key=lambda item: _main_document_rank(item.get('source_path') or item['source']))
     return sorted(register.values(), key=lambda entry: entry['number'])
 
 
@@ -417,7 +418,8 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
     budget = author['excerpt_budget_bytes']
     label = part['heading']
     findings, cited = [], set()
-    style = author['style']
+    # The company writing style, then the Sales Proposal Engineering rules (Thomas specification).
+    style = '\n'.join(filter(None, (author['style'], author.get('rules'))))
     if part.get('mode') == 'fixed':
         items = [item for item in standard if item['chapter'] in set(part.get('standard') or [])]
         intro = [item for item in items if not item.get('section')]
@@ -429,6 +431,11 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
                            'citations': [item['id'] for item in rows]})
         return {'blocks': blocks, 'cited': {item['id'] for item in items}, 'findings': [] if items else [
             finding('ERROR', 'SECTION_NOT_DRAFTED', f'{label}: the approved standard text is missing')]}
+    if author.get('mode') == 'deterministic':
+        # No AI: approved standard text and quoted tender clauses only (DEC-TP-001).
+        from .deterministic_authoring import draft_part_deterministic
+
+        return draft_part_deterministic(part, pool, standard, facts, config)
     if part.get('mode') == 'packages':
         result, packages = scope_packages(pool, standard, facts, config, style)
         if result.get('status') != 'completed':
@@ -584,12 +591,14 @@ def proposal_facts(quote, pool, config, version):
                   (('quote_ref', facts['quote_ref']), ('client', facts['client']), ('tender_title', facts['tender_title']))}
     from proposal_engine.precedence import fact_order
 
-    # The latest Tender Bulletin first (it changes the RFT), then the Request for Tender itself,
-    # then the other primary tender documents.
-    ordered = fact_order(pool)
+    # Facts a Tender Bulletin legitimately changes (`bulletin_overrides`: validity, closing dates)
+    # come from the latest bulletin first. Identity facts (tender reference, client) come from the
+    # Request for Tender first: bulletin forms quote other reference numbers.
+    bulletin_first = fact_order(pool)
     rft_first = sorted(pool, key=lambda item: (not RFT_SOURCE.search(item['source'] or ''), not item.get('primary'),
                                                not item.get('requirement')))
     for name, rule in (config.get('facts') or {}).items():
+        ordered = bulletin_first if rule.get('bulletin_overrides') else rft_first
         if rule.get('mode') == 'most_frequent':
             counts, first = {}, {}
             for item in ordered:

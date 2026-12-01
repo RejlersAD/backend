@@ -253,7 +253,8 @@ def place_figures(blocks, figures, packages, *, scope_heading='SCOPE OF SERVICES
     for block in out:
         if block.get('type') == 'figure':
             number += 1
-            caption = re.sub(r'^\s*fig(?:ure)?\.?\s*\d+[a-z]?\s*[:.\-–]?\s*', '', block['caption'], flags=re.I)
+            # The tender's own number goes ("Figure 5.4:", "Fig 1.2.1", "Figure 1-1:"); the proposal numbers its figures.
+            caption = re.sub(r'^\s*fig(?:ure)?\.?\s*\d+(?:[.\-]\d+)*[a-z]?\s*[:.\-–]?\s*', '', block['caption'], flags=re.I)
             block['number'] = number
             block['text'] = f'Figure {number}: {caption}'
     return out, placed
