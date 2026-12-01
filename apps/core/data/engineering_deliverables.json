@@ -1,0 +1,2717 @@
+[
+ {
+  "doc_id": "PRO-001",
+  "discipline": "Process",
+  "title": "Process Design Basis",
+  "needs": [],
+  "feeds_into": [
+   "PRO-002",
+   "PRO-003",
+   "MEC-001"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "Within 10 WD of KOM (Process sheet note)",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-002",
+  "discipline": "Process",
+  "title": "Process Simulation - Calculation",
+  "needs": [
+   "PRO-001"
+  ],
+  "feeds_into": [
+   "PRO-004"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-003",
+  "discipline": "Process",
+  "title": "PFD & Heat and Mass Balance",
+  "needs": [
+   "PRO-001"
+  ],
+  "feeds_into": [
+   "PRO-004",
+   "MEC-002",
+   "PIP-002",
+   "PIP-003",
+   "INS-002",
+   "INS-005",
+   "COR-003"
+  ],
+  "interfaces": [
+   "Corrosion & Integrity",
+   "Instrumentation",
+   "Mechanical",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-004",
+  "discipline": "Process",
+  "title": "Process Study Reports",
+  "needs": [
+   "PRO-002",
+   "PRO-003"
+  ],
+  "feeds_into": [
+   "PRO-005",
+   "PRO-006"
+  ],
+  "interfaces": [],
+  "remarks": "Adequacy, steady-state hydraulic, dynamic, flare system, process calculation reports",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-005",
+  "discipline": "Process",
+  "title": "Operation, Control, Safeguarding & Shutdown Philosophies",
+  "needs": [
+   "PRO-004"
+  ],
+  "feeds_into": [
+   "PRO-006",
+   "PRO-007",
+   "INS-002",
+   "INS-008",
+   "INS-016"
+  ],
+  "interfaces": [
+   "Instrumentation"
+  ],
+  "remarks": "Tie-in, isolation & maintenance, drain, blowdown, sparing philosophies",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-006",
+  "discipline": "Process",
+  "title": "P&IDs",
+  "needs": [
+   "PRO-004",
+   "PRO-005"
+  ],
+  "feeds_into": [
+   "PRO-007",
+   "PRO-011",
+   "PIP-005",
+   "PIP-008",
+   "PIP-010",
+   "ELE-022",
+   "INS-007",
+   "INS-008",
+   "HSE-002",
+   "COR-006"
+  ],
+  "interfaces": [
+   "Corrosion & Integrity",
+   "Electrical",
+   "HSE",
+   "Instrumentation",
+   "Piping"
+  ],
+  "remarks": "Iterative inputs: instrument valve sizes & tag nos (INS-025), I-O list (INS-008), piping GAs",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-007",
+  "discipline": "Process",
+  "title": "Design Review",
+  "needs": [
+   "PRO-005",
+   "PRO-006"
+  ],
+  "feeds_into": [
+   "PRO-008",
+   "PRO-009",
+   "PRO-010"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-008",
+  "discipline": "Process",
+  "title": "Process Datasheets",
+  "needs": [
+   "PRO-007"
+  ],
+  "feeds_into": [
+   "PRO-011",
+   "MEC-004",
+   "MEC-007",
+   "PIP-004",
+   "INS-025"
+  ],
+  "interfaces": [
+   "Instrumentation",
+   "Mechanical",
+   "Piping"
+  ],
+  "remarks": "P&ID FF + 5 days (Process sheet note)",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-009",
+  "discipline": "Process",
+  "title": "Equipment List",
+  "needs": [
+   "PRO-007"
+  ],
+  "feeds_into": [
+   "PRO-011",
+   "MEC-005",
+   "PIP-006",
+   "ELE-005",
+   "ELE-015"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Mechanical",
+   "Piping"
+  ],
+  "remarks": "P&ID FF + 5 days (Process sheet note)",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-010",
+  "discipline": "Process",
+  "title": "Line List",
+  "needs": [
+   "PRO-007"
+  ],
+  "feeds_into": [
+   "PRO-011",
+   "MEC-007",
+   "PIP-011",
+   "PIP-013",
+   "PIP-020",
+   "PIP-022"
+  ],
+  "interfaces": [
+   "Mechanical",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-011",
+  "discipline": "Process",
+  "title": "HAZOP Workshop & Report",
+  "needs": [
+   "PRO-006",
+   "PRO-008",
+   "PRO-009",
+   "PRO-010",
+   "HSE-002"
+  ],
+  "feeds_into": [
+   "PRO-012"
+  ],
+  "interfaces": [
+   "HSE"
+  ],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-012",
+  "discipline": "Process",
+  "title": "Precommissioning, Commissioning & Start-up Procedures",
+  "needs": [
+   "PRO-011",
+   "MEC-010"
+  ],
+  "feeds_into": [
+   "PRO-013"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "FF + 10 days (Process sheet note)",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-013",
+  "discipline": "Process",
+  "title": "Operating & Maintenance Manuals",
+  "needs": [
+   "PRO-012",
+   "INS-016"
+  ],
+  "feeds_into": [
+   "PRO-014"
+  ],
+  "interfaces": [
+   "Instrumentation"
+  ],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-014",
+  "discipline": "Process",
+  "title": "HAZOP Close-out Report",
+  "needs": [
+   "PRO-013"
+  ],
+  "feeds_into": [
+   "PRO-015"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "PRO-015",
+  "discipline": "Process",
+  "title": "Commissioning - Start-up Support",
+  "needs": [
+   "PRO-014"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.01
+ },
+ {
+  "doc_id": "MEC-001",
+  "discipline": "Mechanical",
+  "title": "Mechanical Design Basis",
+  "needs": [
+   "PRO-001"
+  ],
+  "feeds_into": [
+   "MEC-002"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-002",
+  "discipline": "Mechanical",
+  "title": "Mechanical Study & Reports",
+  "needs": [
+   "MEC-001",
+   "PRO-003"
+  ],
+  "feeds_into": [
+   "MEC-003",
+   "ELE-004",
+   "ELE-005"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-003",
+  "discipline": "Mechanical",
+  "title": "Specifications for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-002",
+   "COR-003",
+   "COR-004",
+   "PIP-003",
+   "INS-004",
+   "ELE-004",
+   "CIV-027"
+  ],
+  "feeds_into": [
+   "MEC-004"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Corrosion & Integrity",
+   "Electrical",
+   "Instrumentation",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-004",
+  "discipline": "Mechanical",
+  "title": "Datasheets for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-003",
+   "PRO-008",
+   "PIP-002",
+   "CIV-008",
+   "ELE-022"
+  ],
+  "feeds_into": [
+   "MEC-005",
+   "MEC-011",
+   "PIP-006",
+   "PIP-012",
+   "ELE-015",
+   "INS-009"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Electrical",
+   "Instrumentation",
+   "Piping",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-005",
+  "discipline": "Mechanical",
+  "title": "Preliminary Calculations for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-004",
+   "PRO-009",
+   "CIV-007",
+   "CIV-026"
+  ],
+  "feeds_into": [
+   "MEC-006"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-006",
+  "discipline": "Mechanical",
+  "title": "Equipment Layouts for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-005",
+   "PIP-008",
+   "CIV-011",
+   "ELE-018",
+   "INS-011"
+  ],
+  "feeds_into": [
+   "MEC-007",
+   "PIP-016"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Electrical",
+   "Instrumentation",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-007",
+  "discipline": "Mechanical",
+  "title": "Mechanical Equipment List - MTO",
+  "needs": [
+   "MEC-006",
+   "PRO-008",
+   "PRO-010",
+   "PIP-012"
+  ],
+  "feeds_into": [
+   "MEC-008"
+  ],
+  "interfaces": [
+   "Piping",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-008",
+  "discipline": "Mechanical",
+  "title": "MRs for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-007",
+   "ELE-018",
+   "ELE-022",
+   "PIP-005",
+   "INS-011"
+  ],
+  "feeds_into": [
+   "MEC-009"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Instrumentation",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-009",
+  "discipline": "Mechanical",
+  "title": "TBE for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-008"
+  ],
+  "feeds_into": [
+   "MEC-010"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-010",
+  "discipline": "Mechanical",
+  "title": "VDRs for Mechanical Equipment & Packages",
+  "needs": [
+   "MEC-009"
+  ],
+  "feeds_into": [
+   "PRO-012",
+   "PIP-017",
+   "CIV-013",
+   "CIV-018"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Piping",
+   "Process"
+  ],
+  "remarks": "Review by all disciplines",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "MEC-011",
+  "discipline": "Mechanical",
+  "title": "HVAC Drawings",
+  "needs": [
+   "MEC-004"
+  ],
+  "feeds_into": [
+   "ELE-020",
+   "CIV-011",
+   "CIV-012"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Electrical"
+  ],
+  "remarks": "Shown as Mechanical output on Process, Civil and Electrical sheets",
+  "weight": 0.009090909090909092
+ },
+ {
+  "doc_id": "PIP-001",
+  "discipline": "Piping",
+  "title": "Piping Design Basis",
+  "needs": [],
+  "feeds_into": [
+   "PIP-002",
+   "PIP-003"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-002",
+  "discipline": "Piping",
+  "title": "Overall Plot Plan",
+  "needs": [
+   "PIP-001",
+   "PRO-003",
+   "HSE-001"
+  ],
+  "feeds_into": [
+   "MEC-004",
+   "PIP-006",
+   "ELE-009",
+   "ELE-019",
+   "ELE-022",
+   "CIV-002",
+   "CIV-003",
+   "CIV-008",
+   "CIV-010",
+   "CIV-011"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Electrical",
+   "HSE",
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-003",
+  "discipline": "Piping",
+  "title": "Piping Material Specifications",
+  "needs": [
+   "PIP-001",
+   "COR-003",
+   "PRO-003"
+  ],
+  "feeds_into": [
+   "MEC-003",
+   "PIP-004",
+   "PIP-005"
+  ],
+  "interfaces": [
+   "Corrosion & Integrity",
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-004",
+  "discipline": "Piping",
+  "title": "Piping Wall Thickness Calculations",
+  "needs": [
+   "PIP-003",
+   "PRO-008"
+  ],
+  "feeds_into": [],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-005",
+  "discipline": "Piping",
+  "title": "Piping Specifications",
+  "needs": [
+   "PIP-003",
+   "PRO-006"
+  ],
+  "feeds_into": [
+   "MEC-008",
+   "PIP-009",
+   "PIP-010",
+   "PIP-011"
+  ],
+  "interfaces": [
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-006",
+  "discipline": "Piping",
+  "title": "3D Modelling (Start)",
+  "needs": [
+   "PIP-002",
+   "PRO-009",
+   "MEC-004"
+  ],
+  "feeds_into": [
+   "PIP-007",
+   "INS-024"
+  ],
+  "interfaces": [
+   "Instrumentation",
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-007",
+  "discipline": "Piping",
+  "title": "Routing Studies",
+  "needs": [
+   "PIP-006",
+   "CIV-008"
+  ],
+  "feeds_into": [
+   "PIP-008"
+  ],
+  "interfaces": [
+   "Civil & Structural"
+  ],
+  "remarks": "Iterative: coordinate with cable tray - trench routing (ELE-021, INS-024)",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-008",
+  "discipline": "Piping",
+  "title": "Unit Plot Plans",
+  "needs": [
+   "PIP-007",
+   "PRO-006"
+  ],
+  "feeds_into": [
+   "MEC-006",
+   "PIP-012",
+   "ELE-021"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-009",
+  "discipline": "Piping",
+  "title": "Piping Standard Drawings - Pipe Support Standards",
+  "needs": [
+   "PIP-005"
+  ],
+  "feeds_into": [
+   "PIP-012"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-010",
+  "discipline": "Piping",
+  "title": "Datasheets for Valves & Piping Speciality Items",
+  "needs": [
+   "PIP-005",
+   "PRO-006"
+  ],
+  "feeds_into": [
+   "PIP-012"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-011",
+  "discipline": "Piping",
+  "title": "Stress Critical Line List",
+  "needs": [
+   "PIP-005",
+   "PRO-010"
+  ],
+  "feeds_into": [
+   "PIP-012"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-012",
+  "discipline": "Piping",
+  "title": "3D Model Review (30%)",
+  "needs": [
+   "PIP-008",
+   "PIP-009",
+   "PIP-010",
+   "PIP-011",
+   "MEC-004"
+  ],
+  "feeds_into": [
+   "MEC-007",
+   "PIP-013"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-013",
+  "discipline": "Piping",
+  "title": "Tie-in Schedule",
+  "needs": [
+   "PIP-012",
+   "PRO-010"
+  ],
+  "feeds_into": [
+   "PIP-014"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-014",
+  "discipline": "Piping",
+  "title": "Stress Analysis (Preliminary)",
+  "needs": [
+   "PIP-013"
+  ],
+  "feeds_into": [
+   "PIP-015",
+   "PIP-022",
+   "CIV-016"
+  ],
+  "interfaces": [
+   "Civil & Structural"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-015",
+  "discipline": "Piping",
+  "title": "Updating 3D Model for Piperack - Pipe Supports",
+  "needs": [
+   "PIP-014"
+  ],
+  "feeds_into": [
+   "PIP-016"
+  ],
+  "interfaces": [],
+  "remarks": "Iterative: exchange platform, crossover and piperack foundation details with Civil (CIV-016, CIV-019)",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-016",
+  "discipline": "Piping",
+  "title": "3D Model Review (60%)",
+  "needs": [
+   "PIP-015",
+   "MEC-006"
+  ],
+  "feeds_into": [
+   "PIP-017"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-017",
+  "discipline": "Piping",
+  "title": "Stress Analysis Report",
+  "needs": [
+   "PIP-016",
+   "MEC-010"
+  ],
+  "feeds_into": [
+   "PIP-018",
+   "PIP-024",
+   "CIV-014"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-018",
+  "discipline": "Piping",
+  "title": "3D Model Review (90%)",
+  "needs": [
+   "PIP-017",
+   "PIP-026"
+  ],
+  "feeds_into": [
+   "PIP-019",
+   "INS-021",
+   "INS-022"
+  ],
+  "interfaces": [
+   "Instrumentation"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-019",
+  "discipline": "Piping",
+  "title": "Key Plan for Piping GAs",
+  "needs": [
+   "PIP-018"
+  ],
+  "feeds_into": [
+   "PIP-020"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-020",
+  "discipline": "Piping",
+  "title": "Piping Isometrics",
+  "needs": [
+   "PIP-019",
+   "PRO-010"
+  ],
+  "feeds_into": [
+   "PIP-021"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-021",
+  "discipline": "Piping",
+  "title": "Piping GAs - Layouts",
+  "needs": [
+   "PIP-020",
+   "PIP-027",
+   "ELE-021",
+   "INS-020",
+   "CIV-021"
+  ],
+  "feeds_into": [
+   "PIP-028"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Electrical",
+   "Instrumentation"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-022",
+  "discipline": "Piping",
+  "title": "Piping MTO (Preliminary)",
+  "needs": [
+   "PIP-014",
+   "PRO-010"
+  ],
+  "feeds_into": [
+   "PIP-023"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-023",
+  "discipline": "Piping",
+  "title": "Piping Material Requisitions",
+  "needs": [
+   "PIP-022"
+  ],
+  "feeds_into": [
+   "PIP-024"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-024",
+  "discipline": "Piping",
+  "title": "Piping MTO (Intermediate)",
+  "needs": [
+   "PIP-023",
+   "PIP-017"
+  ],
+  "feeds_into": [
+   "PIP-025"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-025",
+  "discipline": "Piping",
+  "title": "Piping TBE",
+  "needs": [
+   "PIP-024"
+  ],
+  "feeds_into": [
+   "PIP-026"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-026",
+  "discipline": "Piping",
+  "title": "Piping Vendor Drawing Review",
+  "needs": [
+   "PIP-025"
+  ],
+  "feeds_into": [
+   "PIP-018",
+   "PIP-027"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-027",
+  "discipline": "Piping",
+  "title": "Piping MTO (Final)",
+  "needs": [
+   "PIP-026"
+  ],
+  "feeds_into": [
+   "PIP-021",
+   "PIP-028"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "PIP-028",
+  "discipline": "Piping",
+  "title": "Piping As-builts",
+  "needs": [
+   "PIP-021",
+   "PIP-027"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.008928571428571428
+ },
+ {
+  "doc_id": "ELE-001",
+  "discipline": "Electrical",
+  "title": "Electrical Design Basis",
+  "needs": [],
+  "feeds_into": [
+   "ELE-002",
+   "ELE-003",
+   "ELE-004",
+   "ELE-022"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-002",
+  "discipline": "Electrical",
+  "title": "Specification for HV - MV Systems",
+  "needs": [
+   "ELE-001"
+  ],
+  "feeds_into": [
+   "ELE-005"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-003",
+  "discipline": "Electrical",
+  "title": "Specification for LV Systems",
+  "needs": [
+   "ELE-001"
+  ],
+  "feeds_into": [
+   "ELE-005"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-004",
+  "discipline": "Electrical",
+  "title": "Other Electrical Specifications (DCS interface, CP)",
+  "needs": [
+   "ELE-001",
+   "INS-026",
+   "MEC-002"
+  ],
+  "feeds_into": [
+   "MEC-003",
+   "ELE-005"
+  ],
+  "interfaces": [
+   "Instrumentation",
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-005",
+  "discipline": "Electrical",
+  "title": "Load List",
+  "needs": [
+   "ELE-002",
+   "ELE-003",
+   "ELE-004",
+   "PRO-009",
+   "MEC-002",
+   "INS-026"
+  ],
+  "feeds_into": [
+   "ELE-006",
+   "ELE-007",
+   "ELE-008",
+   "ELE-009",
+   "ELE-010",
+   "ELE-011"
+  ],
+  "interfaces": [
+   "Instrumentation",
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "Iterative: update with Mechanical equipment list (MEC-007) when issued",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-006",
+  "discipline": "Electrical",
+  "title": "Transformer Sizing Calculation",
+  "needs": [
+   "ELE-005"
+  ],
+  "feeds_into": [
+   "ELE-012",
+   "ELE-013"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-007",
+  "discipline": "Electrical",
+  "title": "Generator Sizing Calculation",
+  "needs": [
+   "ELE-005",
+   "HSE-001"
+  ],
+  "feeds_into": [
+   "ELE-013"
+  ],
+  "interfaces": [
+   "HSE"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-008",
+  "discipline": "Electrical",
+  "title": "Cable Sizing Calculation",
+  "needs": [
+   "ELE-005"
+  ],
+  "feeds_into": [
+   "ELE-013"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-009",
+  "discipline": "Electrical",
+  "title": "Illumination Calculation (Indoor - Outdoor)",
+  "needs": [
+   "ELE-005",
+   "CIV-011",
+   "PIP-002"
+  ],
+  "feeds_into": [
+   "ELE-024"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-010",
+  "discipline": "Electrical",
+  "title": "AC UPS Sizing Calculation",
+  "needs": [
+   "ELE-005"
+  ],
+  "feeds_into": [
+   "ELE-012",
+   "ELE-013"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-011",
+  "discipline": "Electrical",
+  "title": "DC UPS Sizing Calculation",
+  "needs": [
+   "ELE-005"
+  ],
+  "feeds_into": [
+   "ELE-013"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-012",
+  "discipline": "Electrical",
+  "title": "Substation Sizing",
+  "needs": [
+   "ELE-006",
+   "ELE-010"
+  ],
+  "feeds_into": [
+   "CIV-012"
+  ],
+  "interfaces": [
+   "Civil & Structural"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-013",
+  "discipline": "Electrical",
+  "title": "Single Line Diagram",
+  "needs": [
+   "ELE-006",
+   "ELE-007",
+   "ELE-008",
+   "ELE-010",
+   "ELE-011"
+  ],
+  "feeds_into": [
+   "ELE-014",
+   "ELE-015"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-014",
+  "discipline": "Electrical",
+  "title": "Power System Study (Load Flow, Short Circuit, Transient)",
+  "needs": [
+   "ELE-013"
+  ],
+  "feeds_into": [
+   "ELE-032"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-015",
+  "discipline": "Electrical",
+  "title": "Electrical Equipment List",
+  "needs": [
+   "ELE-013",
+   "PRO-009",
+   "MEC-004"
+  ],
+  "feeds_into": [
+   "ELE-016",
+   "ELE-017",
+   "ELE-018"
+  ],
+  "interfaces": [
+   "Mechanical",
+   "Process"
+  ],
+  "remarks": "Iterative: update with Mechanical equipment list (MEC-007) when issued",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-016",
+  "discipline": "Electrical",
+  "title": "Datasheets for HV - MV Systems",
+  "needs": [
+   "ELE-015"
+  ],
+  "feeds_into": [
+   "ELE-019",
+   "ELE-027"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-017",
+  "discipline": "Electrical",
+  "title": "Datasheets for LV - DC Systems",
+  "needs": [
+   "ELE-015"
+  ],
+  "feeds_into": [
+   "ELE-019",
+   "ELE-027"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-018",
+  "discipline": "Electrical",
+  "title": "Other Electrical Datasheets",
+  "needs": [
+   "ELE-015"
+  ],
+  "feeds_into": [
+   "MEC-006",
+   "MEC-008",
+   "ELE-019",
+   "ELE-027"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-019",
+  "discipline": "Electrical",
+  "title": "Cable Schedule",
+  "needs": [
+   "ELE-016",
+   "ELE-017",
+   "ELE-018",
+   "PIP-002"
+  ],
+  "feeds_into": [
+   "ELE-020",
+   "ELE-021"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-020",
+  "discipline": "Electrical",
+  "title": "HVAC Equipment Room Layout",
+  "needs": [
+   "ELE-019",
+   "CIV-011",
+   "MEC-011"
+  ],
+  "feeds_into": [],
+  "interfaces": [
+   "Civil & Structural",
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-021",
+  "discipline": "Electrical",
+  "title": "Cable Routing Tray - Trench Layouts",
+  "needs": [
+   "ELE-019",
+   "PIP-008"
+  ],
+  "feeds_into": [
+   "PIP-021",
+   "ELE-023",
+   "ELE-024",
+   "ELE-025",
+   "CIV-014",
+   "CIV-018"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-022",
+  "discipline": "Electrical",
+  "title": "Hazardous Area Classification Drawings - Schedule",
+  "needs": [
+   "ELE-001",
+   "PRO-006",
+   "PIP-002"
+  ],
+  "feeds_into": [
+   "MEC-004",
+   "MEC-008",
+   "HSE-002"
+  ],
+  "interfaces": [
+   "HSE",
+   "Mechanical",
+   "Piping",
+   "Process"
+  ],
+  "remarks": "Goes to HSE workshop. Flowchart draws it after Cable Schedule; moved earlier because Mechanical datasheets need it",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-023",
+  "discipline": "Electrical",
+  "title": "Power Layouts",
+  "needs": [
+   "ELE-021"
+  ],
+  "feeds_into": [
+   "ELE-026"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-024",
+  "discipline": "Electrical",
+  "title": "Lighting Layouts",
+  "needs": [
+   "ELE-021",
+   "ELE-009"
+  ],
+  "feeds_into": [
+   "ELE-026"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-025",
+  "discipline": "Electrical",
+  "title": "Earthing Layouts",
+  "needs": [
+   "ELE-021"
+  ],
+  "feeds_into": [
+   "ELE-026"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-026",
+  "discipline": "Electrical",
+  "title": "Final BOMs - BOQs",
+  "needs": [
+   "ELE-023",
+   "ELE-024",
+   "ELE-025"
+  ],
+  "feeds_into": [
+   "ELE-028"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-027",
+  "discipline": "Electrical",
+  "title": "MR for Electrical Equipment",
+  "needs": [
+   "ELE-016",
+   "ELE-017",
+   "ELE-018"
+  ],
+  "feeds_into": [
+   "ELE-029"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-028",
+  "discipline": "Electrical",
+  "title": "MR for Bulk Materials",
+  "needs": [
+   "ELE-026"
+  ],
+  "feeds_into": [
+   "ELE-029"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-029",
+  "discipline": "Electrical",
+  "title": "Electrical TBE",
+  "needs": [
+   "ELE-027",
+   "ELE-028"
+  ],
+  "feeds_into": [
+   "ELE-030"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-030",
+  "discipline": "Electrical",
+  "title": "Electrical Vendor Document - Drawing Review",
+  "needs": [
+   "ELE-029"
+  ],
+  "feeds_into": [
+   "ELE-031"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-031",
+  "discipline": "Electrical",
+  "title": "Electrical Interconnection Diagram",
+  "needs": [
+   "ELE-030"
+  ],
+  "feeds_into": [
+   "ELE-032"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-032",
+  "discipline": "Electrical",
+  "title": "Relay Coordination - Relay Settings",
+  "needs": [
+   "ELE-031",
+   "ELE-014"
+  ],
+  "feeds_into": [
+   "ELE-033"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "ELE-033",
+  "discipline": "Electrical",
+  "title": "Electrical As-builts",
+  "needs": [
+   "ELE-032"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.004545454545454545
+ },
+ {
+  "doc_id": "INS-001",
+  "discipline": "Instrumentation",
+  "title": "Instrumentation Design Basis",
+  "needs": [],
+  "feeds_into": [
+   "INS-002",
+   "INS-003"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-002",
+  "discipline": "Instrumentation",
+  "title": "Instrument Control Philosophy",
+  "needs": [
+   "INS-001",
+   "PRO-005",
+   "PRO-003"
+  ],
+  "feeds_into": [
+   "INS-004",
+   "INS-005",
+   "INS-006"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-003",
+  "discipline": "Instrumentation",
+  "title": "System Architecture Diagram",
+  "needs": [
+   "INS-001"
+  ],
+  "feeds_into": [
+   "INS-026"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-004",
+  "discipline": "Instrumentation",
+  "title": "Specification for Package Instruments",
+  "needs": [
+   "INS-002"
+  ],
+  "feeds_into": [
+   "MEC-003",
+   "INS-013"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-005",
+  "discipline": "Instrumentation",
+  "title": "Specification for Inline Instruments",
+  "needs": [
+   "INS-002",
+   "PRO-003"
+  ],
+  "feeds_into": [
+   "INS-007",
+   "INS-008",
+   "INS-025"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-006",
+  "discipline": "Instrumentation",
+  "title": "Specification for Other Instruments",
+  "needs": [
+   "INS-002"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-007",
+  "discipline": "Instrumentation",
+  "title": "Instrument Index",
+  "needs": [
+   "INS-005",
+   "PRO-006"
+  ],
+  "feeds_into": [
+   "INS-009"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-008",
+  "discipline": "Instrumentation",
+  "title": "I-O List",
+  "needs": [
+   "INS-005",
+   "PRO-006",
+   "PRO-005"
+  ],
+  "feeds_into": [
+   "INS-026"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-009",
+  "discipline": "Instrumentation",
+  "title": "Control Room GA",
+  "needs": [
+   "INS-007",
+   "CIV-011",
+   "MEC-004"
+  ],
+  "feeds_into": [
+   "INS-010",
+   "INS-011",
+   "INS-012",
+   "INS-024",
+   "CIV-012"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Mechanical"
+  ],
+  "remarks": "Called 'Control Room Layout' on Civil sheet",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-010",
+  "discipline": "Instrumentation",
+  "title": "Fire & Gas Layout (Control Room)",
+  "needs": [
+   "INS-009"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-011",
+  "discipline": "Instrumentation",
+  "title": "Datasheets for Inline Instruments",
+  "needs": [
+   "INS-009",
+   "INS-025"
+  ],
+  "feeds_into": [
+   "MEC-006",
+   "MEC-008",
+   "INS-013"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-012",
+  "discipline": "Instrumentation",
+  "title": "Datasheets for Other Instruments",
+  "needs": [
+   "INS-009"
+  ],
+  "feeds_into": [
+   "INS-013"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-013",
+  "discipline": "Instrumentation",
+  "title": "Instrument Material Requisitions",
+  "needs": [
+   "INS-011",
+   "INS-012",
+   "INS-004"
+  ],
+  "feeds_into": [
+   "INS-014"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-014",
+  "discipline": "Instrumentation",
+  "title": "Instrument TBE",
+  "needs": [
+   "INS-013"
+  ],
+  "feeds_into": [
+   "INS-015"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-015",
+  "discipline": "Instrumentation",
+  "title": "Instrument Vendor Document - Drawing Review",
+  "needs": [
+   "INS-014"
+  ],
+  "feeds_into": [
+   "INS-016"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-016",
+  "discipline": "Instrumentation",
+  "title": "ESD Cause & Effect Diagrams",
+  "needs": [
+   "INS-015",
+   "PRO-005"
+  ],
+  "feeds_into": [
+   "PRO-013",
+   "INS-017"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-017",
+  "discipline": "Instrumentation",
+  "title": "Control Narratives",
+  "needs": [
+   "INS-016"
+  ],
+  "feeds_into": [
+   "INS-018"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-018",
+  "discipline": "Instrumentation",
+  "title": "Cable Block Diagram",
+  "needs": [
+   "INS-017"
+  ],
+  "feeds_into": [
+   "INS-019"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-019",
+  "discipline": "Instrumentation",
+  "title": "Instrument Interconnection Diagrams",
+  "needs": [
+   "INS-018"
+  ],
+  "feeds_into": [
+   "INS-020"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-020",
+  "discipline": "Instrumentation",
+  "title": "Hook-up Diagrams",
+  "needs": [
+   "INS-019"
+  ],
+  "feeds_into": [
+   "PIP-021",
+   "INS-021",
+   "INS-022",
+   "INS-023"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-021",
+  "discipline": "Instrumentation",
+  "title": "Instrument Location Plan",
+  "needs": [
+   "INS-020",
+   "PIP-018"
+  ],
+  "feeds_into": [
+   "INS-027"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-022",
+  "discipline": "Instrumentation",
+  "title": "Field Fire & Gas Layout",
+  "needs": [
+   "INS-020",
+   "PIP-018"
+  ],
+  "feeds_into": [
+   "INS-027"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-023",
+  "discipline": "Instrumentation",
+  "title": "Instrument List, I-O List & Datasheets (Fire & Gas)",
+  "needs": [
+   "INS-020"
+  ],
+  "feeds_into": [
+   "INS-027"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-024",
+  "discipline": "Instrumentation",
+  "title": "Instrument Cable Tray - Trench Layout",
+  "needs": [
+   "INS-009",
+   "PIP-006"
+  ],
+  "feeds_into": [
+   "CIV-014",
+   "CIV-018"
+  ],
+  "interfaces": [
+   "Civil & Structural",
+   "Piping"
+  ],
+  "remarks": "Added - used by other disciplines but missing on the flowchart",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-025",
+  "discipline": "Instrumentation",
+  "title": "Control Valve - Instrument Sizing & Tag Numbers",
+  "needs": [
+   "INS-005",
+   "PRO-008"
+  ],
+  "feeds_into": [
+   "INS-011"
+  ],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "Added - used by other disciplines but missing on the flowchart",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-026",
+  "discipline": "Instrumentation",
+  "title": "Instrument Load Requirements (UPS, DCS interface)",
+  "needs": [
+   "INS-008",
+   "INS-003"
+  ],
+  "feeds_into": [
+   "ELE-004",
+   "ELE-005"
+  ],
+  "interfaces": [
+   "Electrical"
+  ],
+  "remarks": "Added - used by other disciplines but missing on the flowchart",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "INS-027",
+  "discipline": "Instrumentation",
+  "title": "Instrumentation As-builts",
+  "needs": [
+   "INS-021",
+   "INS-022",
+   "INS-023"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "Added - flowchart has no as-builts step",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-001",
+  "discipline": "Civil & Structural",
+  "title": "Civil - Structural Design Basis",
+  "needs": [],
+  "feeds_into": [
+   "CIV-002",
+   "CIV-003",
+   "CIV-004",
+   "CIV-027"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-002",
+  "discipline": "Civil & Structural",
+  "title": "Specification for Topo - Underground Survey",
+  "needs": [
+   "CIV-001",
+   "PIP-002",
+   "PLN-001"
+  ],
+  "feeds_into": [
+   "CIV-005"
+  ],
+  "interfaces": [
+   "Pipeline",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-003",
+  "discipline": "Civil & Structural",
+  "title": "Specification for Geotechnical Investigation",
+  "needs": [
+   "CIV-001",
+   "PIP-002",
+   "PLN-002"
+  ],
+  "feeds_into": [
+   "CIV-006"
+  ],
+  "interfaces": [
+   "Pipeline",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-004",
+  "discipline": "Civil & Structural",
+  "title": "Typical - Standard Drawings",
+  "needs": [
+   "CIV-001"
+  ],
+  "feeds_into": [
+   "CIV-009"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-005",
+  "discipline": "Civil & Structural",
+  "title": "TBE for Topo - Underground Survey",
+  "needs": [
+   "CIV-002"
+  ],
+  "feeds_into": [
+   "CIV-007"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-006",
+  "discipline": "Civil & Structural",
+  "title": "TBE for Geotechnical Investigation",
+  "needs": [
+   "CIV-003"
+  ],
+  "feeds_into": [
+   "CIV-007"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-007",
+  "discipline": "Civil & Structural",
+  "title": "Topo - Geotechnical Survey & Reports",
+  "needs": [
+   "CIV-005",
+   "CIV-006"
+  ],
+  "feeds_into": [
+   "MEC-005",
+   "CIV-008",
+   "CIV-009",
+   "CIV-019",
+   "CIV-026"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-008",
+  "discipline": "Civil & Structural",
+  "title": "Grading Drawings",
+  "needs": [
+   "CIV-007",
+   "PIP-002",
+   "PLN-005"
+  ],
+  "feeds_into": [
+   "MEC-004",
+   "PIP-007",
+   "CIV-010"
+  ],
+  "interfaces": [
+   "Mechanical",
+   "Pipeline",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-009",
+  "discipline": "Civil & Structural",
+  "title": "Civil 3D Modelling",
+  "needs": [
+   "CIV-007",
+   "CIV-004"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-010",
+  "discipline": "Civil & Structural",
+  "title": "Road & Fence Layouts",
+  "needs": [
+   "CIV-008",
+   "PIP-002"
+  ],
+  "feeds_into": [
+   "CIV-011"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-011",
+  "discipline": "Civil & Structural",
+  "title": "Building - Shelter GAs",
+  "needs": [
+   "CIV-010",
+   "PIP-002",
+   "MEC-011"
+  ],
+  "feeds_into": [
+   "MEC-006",
+   "ELE-009",
+   "ELE-020",
+   "INS-009",
+   "CIV-012",
+   "CIV-013",
+   "CIV-014"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Instrumentation",
+   "Mechanical",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-012",
+  "discipline": "Civil & Structural",
+  "title": "Design Calculations (Buildings - Shelters)",
+  "needs": [
+   "CIV-011",
+   "MEC-011",
+   "ELE-012",
+   "INS-009"
+  ],
+  "feeds_into": [
+   "CIV-015"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Instrumentation",
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-013",
+  "discipline": "Civil & Structural",
+  "title": "Design Calculations (Equipment Foundations)",
+  "needs": [
+   "CIV-011",
+   "MEC-010"
+  ],
+  "feeds_into": [
+   "CIV-018"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-014",
+  "discipline": "Civil & Structural",
+  "title": "Design Calculations (Piperack, Pipe Supports)",
+  "needs": [
+   "CIV-011",
+   "PIP-017",
+   "ELE-021",
+   "INS-024"
+  ],
+  "feeds_into": [
+   "CIV-016",
+   "CIV-022"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Instrumentation",
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-015",
+  "discipline": "Civil & Structural",
+  "title": "Building Structural Drawings",
+  "needs": [
+   "CIV-012"
+  ],
+  "feeds_into": [
+   "CIV-018"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-016",
+  "discipline": "Civil & Structural",
+  "title": "Structural Details for Piperacks - Pipe Bridges",
+  "needs": [
+   "CIV-014",
+   "PIP-014"
+  ],
+  "feeds_into": [
+   "CIV-017",
+   "CIV-019"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-017",
+  "discipline": "Civil & Structural",
+  "title": "Structural Details for Pipe Supports",
+  "needs": [
+   "CIV-016"
+  ],
+  "feeds_into": [
+   "CIV-020"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-018",
+  "discipline": "Civil & Structural",
+  "title": "Foundation Details for Equipment",
+  "needs": [
+   "CIV-013",
+   "CIV-015",
+   "MEC-010",
+   "ELE-021",
+   "INS-024"
+  ],
+  "feeds_into": [
+   "CIV-021"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Instrumentation",
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-019",
+  "discipline": "Civil & Structural",
+  "title": "Foundation Details for Piperacks - Pipe Bridges",
+  "needs": [
+   "CIV-016",
+   "CIV-007"
+  ],
+  "feeds_into": [
+   "CIV-020"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-020",
+  "discipline": "Civil & Structural",
+  "title": "Foundation Details for Pipe Supports",
+  "needs": [
+   "CIV-017",
+   "CIV-019"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-021",
+  "discipline": "Civil & Structural",
+  "title": "Civil Layout - Drainage Layout (incl. UG Layout)",
+  "needs": [
+   "CIV-018"
+  ],
+  "feeds_into": [
+   "PIP-021",
+   "CIV-023"
+  ],
+  "interfaces": [
+   "Piping"
+  ],
+  "remarks": "UG layout used by Piping",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-022",
+  "discipline": "Civil & Structural",
+  "title": "Civil Vendor Documents Review",
+  "needs": [
+   "CIV-014"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-023",
+  "discipline": "Civil & Structural",
+  "title": "Civil BOMs - BOQs",
+  "needs": [
+   "CIV-021"
+  ],
+  "feeds_into": [
+   "CIV-024"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-024",
+  "discipline": "Civil & Structural",
+  "title": "Civil TBE",
+  "needs": [
+   "CIV-023"
+  ],
+  "feeds_into": [
+   "CIV-025"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-025",
+  "discipline": "Civil & Structural",
+  "title": "Civil As-builts",
+  "needs": [
+   "CIV-024"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-026",
+  "discipline": "Civil & Structural",
+  "title": "Seismic & Wind Report, Anchor Bolt Specs",
+  "needs": [
+   "CIV-007"
+  ],
+  "feeds_into": [
+   "MEC-005"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "Added - used by other disciplines but missing on the flowchart",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "CIV-027",
+  "discipline": "Civil & Structural",
+  "title": "Civil Specifications",
+  "needs": [
+   "CIV-001"
+  ],
+  "feeds_into": [
+   "MEC-003"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "Added - used by other disciplines but missing on the flowchart",
+  "weight": 0.005555555555555556
+ },
+ {
+  "doc_id": "HSE-001",
+  "discipline": "HSE",
+  "title": "HSE Philosophy",
+  "needs": [],
+  "feeds_into": [
+   "PIP-002",
+   "ELE-007",
+   "HSE-002"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Piping"
+  ],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "HSE-002",
+  "discipline": "HSE",
+  "title": "HSE Reviews - Workshops",
+  "needs": [
+   "HSE-001",
+   "PRO-006",
+   "ELE-022"
+  ],
+  "feeds_into": [
+   "PRO-011"
+  ],
+  "interfaces": [
+   "Electrical",
+   "Process"
+  ],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "PLN-001",
+  "discipline": "Pipeline",
+  "title": "Pipeline Route Plans",
+  "needs": [],
+  "feeds_into": [
+   "CIV-002",
+   "PLN-002",
+   "PLN-005"
+  ],
+  "interfaces": [
+   "Civil & Structural"
+  ],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "PLN-002",
+  "discipline": "Pipeline",
+  "title": "Topographical Survey for Pipeline",
+  "needs": [
+   "PLN-001"
+  ],
+  "feeds_into": [
+   "CIV-003",
+   "PLN-003",
+   "PLN-004"
+  ],
+  "interfaces": [
+   "Civil & Structural"
+  ],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "PLN-003",
+  "discipline": "Pipeline",
+  "title": "Pipeline Alignment Sheets",
+  "needs": [
+   "PLN-002"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "PLN-004",
+  "discipline": "Pipeline",
+  "title": "Pipeline Reports",
+  "needs": [
+   "PLN-002"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "PLN-005",
+  "discipline": "Pipeline",
+  "title": "Pipeline Station Approach",
+  "needs": [
+   "PLN-001"
+  ],
+  "feeds_into": [
+   "CIV-008"
+  ],
+  "interfaces": [
+   "Civil & Structural"
+  ],
+  "remarks": "No flowchart sheet yet - placeholder from inputs used by other sheets",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-001",
+  "discipline": "Corrosion & Integrity",
+  "title": "Integrity Management and Assurance Plan",
+  "needs": [],
+  "feeds_into": [
+   "COR-005"
+  ],
+  "interfaces": [],
+  "remarks": "From Sheet1 (no flowchart yet)",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-002",
+  "discipline": "Corrosion & Integrity",
+  "title": "Corrosion Risk Assessment Study",
+  "needs": [
+   "COR-005"
+  ],
+  "feeds_into": [
+   "COR-003",
+   "COR-008"
+  ],
+  "interfaces": [],
+  "remarks": "By independent approved corrosion consultant",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-003",
+  "discipline": "Corrosion & Integrity",
+  "title": "Material Selection Report",
+  "needs": [
+   "COR-002",
+   "PRO-003"
+  ],
+  "feeds_into": [
+   "MEC-003",
+   "PIP-003",
+   "COR-004",
+   "COR-007",
+   "COR-009",
+   "COR-010"
+  ],
+  "interfaces": [
+   "Mechanical",
+   "Piping",
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-004",
+  "discipline": "Corrosion & Integrity",
+  "title": "Material Selection Diagrams (MSDs)",
+  "needs": [
+   "COR-003"
+  ],
+  "feeds_into": [
+   "MEC-003"
+  ],
+  "interfaces": [
+   "Mechanical"
+  ],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-005",
+  "discipline": "Corrosion & Integrity",
+  "title": "MR for Corrosion Risk Assessment Study & Bid Evaluation",
+  "needs": [
+   "COR-001"
+  ],
+  "feeds_into": [
+   "COR-002"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-006",
+  "discipline": "Corrosion & Integrity",
+  "title": "Dead-Leg Register",
+  "needs": [
+   "PRO-006"
+  ],
+  "feeds_into": [],
+  "interfaces": [
+   "Process"
+  ],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-007",
+  "discipline": "Corrosion & Integrity",
+  "title": "Requirements for Well Casing Cathodic Protection",
+  "needs": [
+   "COR-003"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-008",
+  "discipline": "Corrosion & Integrity",
+  "title": "Fitness for Service & Remaining Life Assessment (Vessels & Piping)",
+  "needs": [
+   "COR-002"
+  ],
+  "feeds_into": [
+   "COR-011"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-009",
+  "discipline": "Corrosion & Integrity",
+  "title": "Painting - Coating and Insulation Specifications",
+  "needs": [
+   "COR-003"
+  ],
+  "feeds_into": [
+   "COR-011"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-010",
+  "discipline": "Corrosion & Integrity",
+  "title": "Passive Fire Protection Specifications",
+  "needs": [
+   "COR-003"
+  ],
+  "feeds_into": [
+   "COR-011"
+  ],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ },
+ {
+  "doc_id": "COR-011",
+  "discipline": "Corrosion & Integrity",
+  "title": "Inputs to EPC Scope of Work",
+  "needs": [
+   "COR-008",
+   "COR-009",
+   "COR-010"
+  ],
+  "feeds_into": [],
+  "interfaces": [],
+  "remarks": "",
+  "weight": 0.002777777777777778
+ }
+]

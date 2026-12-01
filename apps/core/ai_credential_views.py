@@ -316,6 +316,11 @@ class CredentialSelectView(AdminCredentialView):
             row = _key_lock(pk, data['expected_revision'])
             if not row.enabled:
                 raise ValidationError({'detail': 'Enable this credential before selecting it.'})
+            # A key restricted to specific projects cannot also be the platform-wide key.
+            from apps.ai_budget.hooks import is_dedicated
+            if is_dedicated(row):
+                raise ValidationError({'detail': 'This key is restricted to specific projects. Remove the restriction '
+                                                 'before making it the platform key.'})
             # Selection does not turn a deliberately disabled provider back on.
             configuration.selected_credential = row
             _updated_provider(configuration, request.user)

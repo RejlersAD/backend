@@ -6,7 +6,7 @@ import secrets
 import uuid
 from datetime import timedelta
 
-from django.db import transaction
+from django.db import models, transaction
 from django.db.models import F, Max, Q
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
@@ -24,9 +24,12 @@ from apps.core.project_models import Project
 from apps.project_control.access import can_write_enterprise_project
 from .models import ReplicaEntry, ReplicaExtraction, ReplicaScan, ReplicaScope, ReplicaSource, ReplicaVersion
 from .paths import config_hash, included, included_entries_query, normalize_path, path_key
-from .permissions import ReplicaAdminPermission, action_allowed, is_replica_admin, visible_entries, visible_scopes
-from .serializers import (EntrySerializer, ExtractionSerializer, InventorySerializer, ScopeSerializer,
-                          SourceSerializer, VersionSerializer)
+from . import managed
+from .models import ReplicaAccessGrant, ReplicaChange, ReplicaJob
+from .permissions import (ReplicaAdminPermission, action_allowed, can_edit_scope, can_upload_scope, is_replica_admin,
+                          visible_entries, visible_scopes)
+from .serializers import (ChangeSerializer, EntrySerializer, ExtractionSerializer, GrantSerializer, JobSerializer,
+                          InventorySerializer, ScopeSerializer, SourceSerializer, VersionSerializer)
 
 logger = logging.getLogger(__name__)
 
@@ -103,11 +106,16 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
     permission_classes = [IsAuthenticated]
     serializer_class = ScopeSerializer
     pagination_class = ReplicaPagination
-    http_method_names = ['get', 'patch', 'head', 'options']
+    http_method_names = ['get', 'patch', 'post', 'delete', 'head', 'options']  # post/delete: access, setup actions only
 
     def get_queryset(self):
         require_action(self.request.user, 'read')
         qs = visible_scopes(self.request.user)
+        purpose = self.request.query_params.get('purpose')
+        if purpose in ('projects', 'standard'):
+            qs = qs.filter(source__mode='managed', source__purpose=purpose)
+        elif purpose == 'server':
+            qs = qs.exclude(source__mode='managed')
         for key in ['source', 'project']:
             if self.request.query_params.get(key):
                 validator = valid_project_id if key == 'project' else valid_uuid
@@ -119,6 +127,57 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
             raise PermissionDenied('Only a replica administrator can publish folder access or change project mappings.')
         serializer.save()
 
+    @action(detail=True, methods=['get', 'post'])
+    def access(self, request, pk=None):
+        """Who, besides administrators and project members, can view or edit this managed folder."""
+        scope = self.get_object()
+        if not is_replica_admin(request.user):
+            raise PermissionDenied('Only an administrator can manage folder access.')
+        if scope.source.mode != 'managed' or scope.source.purpose != 'projects':
+            raise ValidationError('Access can be granted only on RADAI-managed project folders.')
+        if request.method == 'POST':
+            from django.contrib.auth import get_user_model
+            user = get_object_or_404(get_user_model(), pk=valid_project_id(request.data.get('user')), is_active=True)
+            role = request.data.get('role', 'viewer')
+            if role not in dict(ReplicaAccessGrant.ROLE_CHOICES):
+                raise ValidationError('Role must be viewer, contributor or editor.')
+            grant, created = ReplicaAccessGrant.objects.update_or_create(
+                scope=scope, user=user, defaults={'role': role, 'granted_by': request.user})
+            ReplicaChange.objects.create(scope=scope, actor=request.user, action='grant', path=scope.relative_path,
+                                         detail={'user': user.pk, 'email': user.email, 'role': role})
+            return Response(GrantSerializer(grant).data, status=201 if created else 200)
+        return Response(GrantSerializer(scope.grants.select_related('user', 'granted_by'), many=True).data)
+
+    @action(detail=True, methods=['delete'], url_path=r'access/(?P<user_id>[0-9]+)')
+    def revoke(self, request, pk=None, user_id=None):
+        scope = self.get_object()
+        if not is_replica_admin(request.user):
+            raise PermissionDenied('Only an administrator can manage folder access.')
+        grant = get_object_or_404(scope.grants.select_related('user'), user_id=int(user_id))
+        email = grant.user.email
+        grant.delete()
+        ReplicaChange.objects.create(scope=scope, actor=request.user, action='revoke', path=scope.relative_path,
+                                     detail={'user': int(user_id), 'email': email})
+        return Response(status=204)
+
+    @action(detail=True, methods=['get'])
+    def audit(self, request, pk=None):
+        scope = self.get_object()
+        if not (is_replica_admin(request.user) or can_edit_scope(request.user, scope)):
+            raise PermissionDenied('The change history is available to administrators and editors.')
+        return Response(ChangeSerializer(scope.changes.select_related('actor')[:200], many=True).data)
+
+    @action(detail=True, methods=['post'])
+    def setup(self, request, pk=None):
+        """Add whatever is missing from the Project Setup Standard (never overwrites or deletes)."""
+        scope = self.get_object()
+        if not is_replica_admin(request.user):
+            raise PermissionDenied('Only an administrator can run project setup.')
+        if scope.source.purpose != 'projects' or not scope.project:
+            raise ValidationError('Setup runs only on RADAI-managed project folders.')
+        result = managed.setup_project(scope.project, request.user)
+        return Response(result, status=200 if result['status'] == 'completed' else 409)
+
 
 class EntryViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
@@ -128,6 +187,10 @@ class EntryViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         require_action(self.request.user, 'read')
         qs = visible_entries(self.request.user)
+        if self.request.query_params.get('trash') == '1' or self.action == 'restore':
+            qs = qs.filter(deleted_at__isnull=False)
+        else:
+            qs = qs.filter(deleted_at__isnull=True)
         for key in ['source', 'scope']:
             if self.request.query_params.get(key):
                 qs = qs.filter(**{key + '_id': valid_uuid(self.request.query_params[key])})
@@ -142,6 +205,77 @@ class EntryViewSet(viewsets.ReadOnlyModelViewSet):
         elif 'parent_path' in self.request.query_params and self.action == 'list':
             qs = qs.filter(parent_path__iexact=normalize_path(self.request.query_params['parent_path'], allow_empty=True))
         return qs
+
+    # ---- changes to RADAI-managed folders (administrators everywhere; editors where granted)
+
+    def _editable_entry(self):
+        entry = self.get_object()
+        if not can_edit_scope(self.request.user, entry.scope):
+            raise PermissionDenied('You can only change files in RADAI-managed folders you are an editor of.')
+        return entry
+
+    def _uploadable_scope(self):
+        scope = get_object_or_404(visible_scopes(self.request.user), pk=valid_uuid(self.request.data.get('scope')))
+        if not can_upload_scope(self.request.user, scope):
+            raise PermissionDenied('You can view these files but not add to them. Ask an administrator for upload access.')
+        return scope
+
+    def _parent(self, scope):
+        parent = normalize_path(self.request.data.get('parent_path') or scope.relative_path)
+        entry = managed.get_entry(scope, parent)
+        if not entry or not entry.is_directory:
+            raise ValidationError('The folder no longer exists.')
+        return parent
+
+    @action(detail=False, methods=['post'])
+    def folder(self, request):
+        scope = self._uploadable_scope()
+        parent = self._parent(scope)
+        name = managed._clean_name(request.data.get('name'))
+        if managed.get_entry(scope, f'{parent}/{name}'):
+            raise ValidationError('Something with that name already exists here.')
+        entry, _ = managed.ensure_folder(scope, f'{parent}/{name}', request.user)
+        return Response(EntrySerializer(entry).data, status=201)
+
+    @action(detail=False, methods=['post'])
+    def upload(self, request):
+        """Upload up to 50 files; a file with the same name becomes a new version."""
+        scope = self._uploadable_scope()
+        parent = self._parent(scope)
+        files = request.FILES.getlist('file')
+        if not files:
+            raise ValidationError('Choose at least one file.')
+        results = []
+        for upload in files[:50]:
+            name = managed._clean_name(re.split(r'[\\/]', upload.name)[-1])
+            entry, created = managed.put_file(scope, f'{parent}/{name}', upload, request.user)
+            entry.refresh_from_db()
+            results.append({**EntrySerializer(entry).data, 'created': created})
+        return Response(results, status=201)
+
+    @action(detail=True, methods=['post'])
+    def rename(self, request, pk=None):
+        entry = managed.rename(self._editable_entry(), request.data.get('name'), request.user)
+        return Response(EntrySerializer(entry).data)
+
+    @action(detail=True, methods=['post'])
+    def move(self, request, pk=None):
+        entry = managed.move(self._editable_entry(), request.data.get('parent_path') or '', request.user)
+        return Response(EntrySerializer(entry).data)
+
+    @action(detail=True, methods=['post'], url_path='delete')
+    def trash(self, request, pk=None):
+        return Response({'deleted': managed.trash(self._editable_entry(), request.user)})
+
+    @action(detail=True, methods=['post'])
+    def restore(self, request, pk=None):
+        return Response({'restored': managed.restore(self._editable_entry(), request.user)})
+
+    @action(detail=True, methods=['post'], url_path='restore-version')
+    def restore_version(self, request, pk=None):
+        entry = self._editable_entry()
+        version = get_object_or_404(entry.versions, pk=valid_uuid(request.data.get('version')))
+        return Response(EntrySerializer(managed.restore_version(entry, version, request.user)).data)
 
     @action(detail=True, methods=['get'])
     def versions(self, request, pk=None):
@@ -488,3 +622,116 @@ def agent_complete(request, scan_id):
         source.active_run, source.last_heartbeat, source.last_error = None, now, scan.error
         source.save(update_fields=['active_run', 'last_heartbeat', 'last_success_at', 'last_error'])
     return Response({'id': scan.id, 'status': scan.status})
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated, ReplicaAdminPermission])
+def managed_overview(request):
+    """Administrators: the standard, and every enterprise project with its managed folder state."""
+    std = managed.standard_scope()
+    folders = managed.standard_folders(std) if std else None
+    scopes = {s.project_id: s for s in ReplicaScope.objects.filter(source__mode='managed', source__purpose='projects')
+              .exclude(project=None)}
+    grant_counts = {row['scope']: row['n'] for row in ReplicaAccessGrant.objects.filter(scope__in=list(scopes.values()))
+                    .values('scope').annotate(n=models.Count('id'))}
+    rows = []
+    for project in Project.objects.filter(is_deleted=False).order_by('code'):
+        scope = scopes.get(project.pk)
+        rows.append({
+            'project': project.pk, 'code': project.code, 'name': project.name, 'status': project.status,
+            'scope': str(scope.pk) if scope else None, 'folder': scope.relative_path if scope else '',
+            'setup_status': scope.setup_status if scope else '', 'setup_detail': scope.setup_detail if scope else {},
+            'setup_completed_at': scope.setup_completed_at if scope else None,
+            'grants': grant_counts.get(scope.pk, 0) if scope else 0,
+        })
+    return Response({
+        'standard': {'scope': str(std.pk) if std else None, 'folder_count': len(folders or []),
+                     'ready': bool(folders), 'root': std.relative_path if std else ''},
+        'projects': rows,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated, ReplicaAdminPermission])
+def managed_setup_project(request, project_id):
+    """Set up (or complete) one project's folder from the standard."""
+    project = get_object_or_404(Project, pk=project_id, is_deleted=False)
+    result = managed.setup_project(project, request.user)
+    return Response(result, status=200 if result['status'] == 'completed' else 409)
+
+
+class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    """Background actions on managed project folders (e.g. build a draft line list from the P&IDs)."""
+    permission_classes = [IsAuthenticated]
+    pagination_class = ReplicaPagination
+
+    @staticmethod
+    def _save_chat_attachments(user, scope, names, conversation_id):
+        """Copy the person's own PDF attachments of one RAD Intelligence chat into the P&ID folder."""
+        from apps.core.ai_workspace_models import AIWorkspaceAttachment
+        from .automation import config
+        if not isinstance(names, list) or len(names) > 20 or not all(isinstance(v, str) for v in names) or not conversation_id:
+            raise ValidationError({'params': 'attachments must be up to 20 file names from this chat.'})
+        rows = list(AIWorkspaceAttachment.objects.filter(conversation_id=valid_project_id(conversation_id), user=user,
+                                                         name__in=names))
+        found = {row.name for row in rows}
+        missing = [name for name in names if name not in found]
+        if missing:
+            raise ValidationError({'params': f'Not attached to this chat by you: {", ".join(missing)}.'})
+        folder = f"{scope.relative_path}/{config('line_list')['pid_folder']}"
+        saved = []
+        for row in rows:
+            if not row.name.lower().endswith('.pdf'):
+                raise ValidationError({'params': f'{row.name} is not a PDF.'})
+            with row.file.open('rb') as handle:
+                managed.put_file(scope, f'{folder}/{managed._clean_name(row.name)}', handle.read(), user)
+            saved.append(row.name)
+        return saved
+
+    def get_queryset(self):
+        from .automation import mark_stale
+        require_action(self.request.user, 'read')
+        qs = ReplicaJob.objects.filter(scope__in=visible_scopes(self.request.user)).select_related('requested_by')
+        if self.request.query_params.get('scope'):
+            qs = qs.filter(scope_id=valid_uuid(self.request.query_params['scope']))
+        mark_stale(qs)
+        return qs
+
+    def get_serializer_class(self):
+        return JobSerializer
+
+    def create(self, request):
+        from .automation import kinds, pid_files, start
+        kind = request.data.get('kind')
+        if kind not in kinds():
+            raise ValidationError({'kind': f'Choose one of: {", ".join(kinds())}.'})
+        scope = get_object_or_404(visible_scopes(request.user), pk=valid_uuid(request.data.get('scope')))
+        if not can_upload_scope(request.user, scope):
+            raise PermissionDenied('You need upload access to this project folder to run this.')
+        params = request.data.get('params') or {}
+        if not isinstance(params, dict):
+            raise ValidationError({'params': 'Must be an object.'})
+        pids = params.get('pids')
+        if pids is not None and (not isinstance(pids, list) or len(pids) > 40 or not all(isinstance(v, str) for v in pids)):
+            raise ValidationError({'params': 'pids must be a list of up to 40 file names.'})
+        origin = request.data.get('origin') if isinstance(request.data.get('origin'), dict) else {}
+        attached = params.get('attachments')
+        if kind == 'line_list' and attached:
+            # P&IDs attached to the chat: save them into the project's P&ID folder first, then use them.
+            saved = self._save_chat_attachments(request.user, scope, attached, origin.get('conversation'))
+            pids = list(dict.fromkeys((pids or []) + saved))
+        if kind == 'line_list' and not pid_files(scope, only=pids):
+            raise ValidationError({'params': 'No matching P&ID PDFs in this project\'s P&ID folder.'})
+        running = scope.jobs.filter(kind=kind, status__in=['queued', 'running']).first()
+        if running:
+            return Response(JobSerializer(running).data, status=200)
+        from apps.ai_budget.hooks import gate
+        gate(request.user, scope.project)  # AI vision may be used: the project's AI budget must allow it
+        job = ReplicaJob.objects.create(scope=scope, kind=kind, params={'pids': pids} if pids else {},
+                                        requested_by=request.user,
+                                        origin={k: v for k, v in origin.items() if k in ('ai_workspace', 'conversation')})
+        ReplicaChange.objects.create(scope=scope, actor=request.user, action='job', path=scope.relative_path,
+                                     detail={'kind': kind, 'job': str(job.pk)})
+        start(job)
+        job.refresh_from_db()
+        return Response(JobSerializer(job).data, status=201)

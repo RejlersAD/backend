@@ -935,3 +935,4 @@ class PlanningPackage(BaseModel):
 from .epc_models import IntegratedBaseline, RequisitionWBSLink, WBSActivityLink  # noqa: E402,F401
 from .execution_models import EPCWorkEvent, EPCWorkItem  # noqa: E402,F401
 
+from .register_models import EngineeringDeliverable, EngineeringRegisterInfo  # noqa: E402,F401

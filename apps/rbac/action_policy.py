@@ -104,6 +104,9 @@ INDEPENDENT_WORKFLOWS = {
     ('apps.timesheet.mirror_views', 'heartbeat'),
     ('apps.timesheet.mirror_views', 'ingest_users'),
     ('apps.sales.intake_views', 'sales_email_intake'),
+    # File server connector: no RADAI user; each call authenticates with its source's own token (agent_source).
+    *{('apps.file_replica.views', name) for name in (
+        'agent_config', 'agent_start', 'agent_inventory', 'agent_heartbeat', 'agent_complete', 'agent_content')},
     # Disabled outside the opt-in local test pilot; validates the intake key,
     # exact source bytes and the current reviewed actor's record/action scope.
     ('apps.sales.email_archive_files', 'sales_test_archive_files'),

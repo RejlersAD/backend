@@ -14,7 +14,10 @@ class ReplicaSource(models.Model):
     root_path = models.CharField(max_length=1024)
     included_paths = models.JSONField(default=list, blank=True)
     excluded_paths = models.JSONField(default=list, blank=True)
-    mode = models.CharField(max_length=16, choices=[('catalogue', 'Catalogue'), ('mirror', 'Mirror')], default='catalogue')
+    # 'managed': RADAI is the master (S3); no office connector, files are edited in RADAI.
+    mode = models.CharField(max_length=16, choices=[('catalogue', 'Catalogue'), ('mirror', 'Mirror'), ('managed', 'RADAI managed')], default='catalogue')
+    # For managed sources: 'projects' holds project folders, 'standard' holds the Project Setup Standard.
+    purpose = models.CharField(max_length=16, blank=True, default='', choices=[('', 'Office file server'), ('projects', 'RADAI projects'), ('standard', 'Project Setup Standard')])
     enabled = models.BooleanField(default=True)
     max_file_size_mb = models.PositiveIntegerField(default=100)
     interval_seconds = models.PositiveIntegerField(default=300)
@@ -49,6 +52,10 @@ class ReplicaScope(models.Model):
     path_key = models.CharField(max_length=64)
     project = models.ForeignKey('core.Project', null=True, blank=True, on_delete=models.SET_NULL, related_name='replica_scopes')
     access_enabled = models.BooleanField(default=False)
+    # Automatic project setup (managed sources): '', 'running', 'completed' or 'failed'.
+    setup_status = models.CharField(max_length=16, blank=True, default='')
+    setup_detail = models.JSONField(default=dict, blank=True)
+    setup_completed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['relative_path', 'id']
@@ -88,6 +95,10 @@ class ReplicaEntry(models.Model):
     last_seen_scan = models.ForeignKey(ReplicaScan, null=True, on_delete=models.SET_NULL, related_name='+')
     last_seen_at = models.DateTimeField(null=True, blank=True)
     current_version = models.ForeignKey('ReplicaVersion', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    # Managed sources only: a deleted entry keeps its bytes and versions and can be restored.
+    deleted_at = models.DateTimeField(null=True, blank=True)
+    deleted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    trashed_path = models.CharField(max_length=2048, blank=True, default='')
 
     class Meta:
         ordering = ['-is_directory', 'name', 'id']
@@ -127,3 +138,75 @@ class ReplicaExtraction(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class ReplicaAccessGrant(models.Model):
+    """An administrator's explicit grant on one managed project folder."""
+    ROLE_CHOICES = [('viewer', 'Viewer'), ('contributor', 'Contributor'), ('editor', 'Editor')]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    scope = models.ForeignKey(ReplicaScope, on_delete=models.CASCADE, related_name='grants')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='replica_grants')
+    role = models.CharField(max_length=12, choices=ROLE_CHOICES, default='viewer')
+    granted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['scope', 'user_id']
+        constraints = [models.UniqueConstraint(fields=['scope', 'user'], name='replica_grant_scope_user_unique')]
+
+
+class ReplicaChange(models.Model):
+    """Audit trail of every change made to managed project files."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    scope = models.ForeignKey(ReplicaScope, on_delete=models.CASCADE, related_name='changes')
+    entry = models.ForeignKey(ReplicaEntry, null=True, blank=True, on_delete=models.SET_NULL, related_name='changes')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    action = models.CharField(max_length=32)
+    path = models.CharField(max_length=2048, blank=True)
+    detail = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['scope', '-created_at'])]
+
+
+class ReplicaJob(models.Model):
+    """A background action on a managed project folder (e.g. build a draft line list from its P&IDs)."""
+    STATUS_CHOICES = [('queued', 'Queued'), ('running', 'Running'), ('completed', 'Completed'), ('failed', 'Failed')]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    scope = models.ForeignKey(ReplicaScope, on_delete=models.CASCADE, related_name='jobs')
+    kind = models.CharField(max_length=40)
+    params = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default='queued')
+    progress = models.JSONField(default=dict, blank=True)
+    result = models.JSONField(default=dict, blank=True)
+    error = models.TextField(blank=True)
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    # Where the request came from, e.g. {"ai_workspace": 2, "conversation": 37}
+    origin = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['scope', '-created_at'])]
+
+
+class ReplicaChunk(models.Model):
+    """A passage of a project file's text, for retrieval in RADAI Intelligence chat (RAG)."""
+    id = models.BigAutoField(primary_key=True)
+    scope = models.ForeignKey(ReplicaScope, on_delete=models.CASCADE, related_name='chunks')
+    entry = models.ForeignKey(ReplicaEntry, on_delete=models.CASCADE, related_name='chunks')
+    version = models.ForeignKey(ReplicaVersion, on_delete=models.CASCADE, related_name='chunks')
+    position = models.PositiveIntegerField()
+    location = models.CharField(max_length=64, blank=True)   # e.g. "page 12", "sheet Register"
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['entry', 'position']
+        indexes = [models.Index(fields=['scope', 'entry'])]
+        constraints = [models.UniqueConstraint(fields=['version', 'position'], name='replica_chunk_version_position_unique')]

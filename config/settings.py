@@ -184,7 +184,7 @@ INSTALLED_APPS = [
     'apps.api',
     'apps.rbac',
     'apps.hr_core',  # HR Core - Unified Employee Master System (Phase 1: Parallel to existing tables)
-    'apps.enterprise',  # Team & Enterprise tiers: teams, org governance policy, audit (off unless ENABLE_ENTERPRISE_TEAMS=true)
+    'apps.enterprise',  # Team & Enterprise tiers: teams, org governance policy, audit (on by default; set ENABLE_ENTERPRISE_TEAMS=false to disable)
     
     # Local apps - Features (Plugin Architecture)
     'apps.pid_analysis',
@@ -230,6 +230,7 @@ INSTALLED_APPS = [
     'apps.site_visits',          # Site Visit Tracking — GPS-based attendance for off-site engineers
     'apps.dashboard',             # Personal Dashboard — role-scoped data bundles + AI insights
     'apps.portfolio',             # Dated POC workbook snapshots and SharePoint synchronization
+    'apps.ai_budget',             # AI budgets (USD) per enterprise project, spend ledger, project-dedicated API keys
 ]
 
 # ✨ SMART APP LOADING - Only load apps that exist (prevents deployment crashes)
@@ -277,6 +278,7 @@ MIDDLEWARE = [
     'apps.activity.tracker.ActivityMiddleware',  # Activity tracking middleware
     'apps.usage_tracking.middleware.UsageTrackingMiddleware',  # Usage metering - Internal Analytics
     'apps.core.middleware.ApiUsageLoggingMiddleware',  # Writes to api_usage_logs table
+    'apps.ai_budget.middleware.ProjectChargingMiddleware',  # Charges AI calls to the request's enterprise project budget
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -1237,6 +1239,7 @@ for _app_config_module in (
     'apps.finance.config',
     'apps.dashboard.config',
     'apps.payroll.config',
+    'apps.usage_tracking.config',
 ):
     try:
         import importlib as _importlib
@@ -1804,3 +1807,25 @@ S3D_APPROVED_REFERENCE_SET_IDS = _s3d_json.loads(config('S3D_APPROVED_REFERENCE_
 S3D_DISPOSABLE_PILOT_TARGETS = _s3d_json.loads(config('S3D_DISPOSABLE_PILOT_TARGETS', default='[]'))
 if not all(isinstance(value, list) for value in (S3D_RELEASE_AUTHORITY_USER_IDS, S3D_APPROVED_REFERENCE_SET_IDS, S3D_DISPOSABLE_PILOT_TARGETS)):
     raise ValueError('S3D governance configuration must use JSON arrays.')
+
+# File server replica: optional dedicated private bucket for engineering project files (S3 replaces R:).
+# Empty = replica files use the default storage below (private/file-replica in the main bucket, or local disk).
+FILE_REPLICA_S3_BUCKET = config('FILE_REPLICA_S3_BUCKET', default='')
+FILE_REPLICA_S3_REGION = config('FILE_REPLICA_S3_REGION', default='')
+# RADAI-managed project files (Project Files in RADAI Intelligence).
+# What project owners and members may do in their own project's folder: viewer | contributor | editor.
+# contributor = upload files and create folders; renaming, moving and deleting stay with editors and administrators.
+FILE_REPLICA_MEMBER_ACCESS = config('FILE_REPLICA_MEMBER_ACCESS', default='contributor')
+# Build a new project's folder from the Project Setup Standard automatically when it is created.
+FILE_REPLICA_AUTO_SETUP = config('FILE_REPLICA_AUTO_SETUP', default=True, cast=bool)
+# RADAI Intelligence chat: skip a provider for a while after it reports no credit or a rate limit.
+RADAI_PROVIDER_COOLDOWN = config('RADAI_PROVIDER_COOLDOWN', default=True, cast=bool)
+# Gemini models tried last when the configured Gemini chat model cannot answer (comma-separated).
+RADAI_GEMINI_BACKUP_CHAT_MODELS = [m.strip() for m in config('RADAI_GEMINI_BACKUP_CHAT_MODELS', default='gemini-3-flash-preview').split(',') if m.strip()]
+# AI budgets per enterprise project (apps.ai_budget).
+# Projects with no budget: 'allow' (default) or 'block' until an AI budget manager allocates one.
+AI_BUDGET_WITHOUT_BUDGET = config('AI_BUDGET_WITHOUT_BUDGET', default='allow')
+# Monthly USD cap for AI use not linked to an enterprise project (general chat, unlinked AI projects); blank = none.
+_unassigned_cap = config('AI_BUDGET_UNASSIGNED_MONTHLY_USD', default='')
+AI_BUDGET_UNASSIGNED_MONTHLY_USD = float(_unassigned_cap) if _unassigned_cap not in ('', None) else None
+AI_BUDGET_ALERT_THRESHOLDS = [int(v) for v in config('AI_BUDGET_ALERT_THRESHOLDS', default='50,80,100').split(',') if v.strip()]
