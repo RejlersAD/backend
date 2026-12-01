@@ -41,12 +41,17 @@ def enable_local_model():
         'data_policy': 'onprem', 'chain': ['ollama:qwen3:8b']})
 
 
+# Model catalogs and free-source pauses are cached; keep tests off the shared (live) Redis cache.
+PRIVATE_CACHE = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'ai-workspace-tests'}}
+
+
 def patch_chat_models(rows):
     """Stand-in for chat_models that answers both of its call forms."""
     return patch('apps.core.ai_workspace_views.chat_models',
                  side_effect=lambda user=None, with_restriction=False: (rows, False) if with_restriction else rows)
 
 
+@override_settings(CACHES=PRIVATE_CACHE)
 class AIWorkspaceHTTPTests(TestCase):
     def setUp(self):
         enable_local_model()
@@ -696,6 +701,7 @@ class ProviderStreamingTests(TestCase):
         self.assertEqual((result['token_usage']['input_tokens'], result['token_usage']['output_tokens']), (9, 2))
 
 
+@override_settings(CACHES=PRIVATE_CACHE)
 class ModelChoiceAndFallbackTests(TestCase):
     """OpenAI and Gemini join the menu with Auto, and a provider that runs out hands over to the next."""
 
@@ -713,6 +719,11 @@ class ModelChoiceAndFallbackTests(TestCase):
         models = patch_chat_models(self.MODELS)
         models.start()
         self.addCleanup(models.stop)
+        # Never list models from the real providers in tests (a test may still patch these listers).
+        from apps.core import ai_model_catalog
+        listers = patch.dict(ai_model_catalog._LISTERS, {name: (lambda: []) for name in ai_model_catalog._LISTERS})
+        listers.start()
+        self.addCleanup(listers.stop)
         for target, value in (('apps.core.ai_workspace_views.resolve_provider_credential', ('claude-key', {})),
                               ('apps.core.ai_workspace_views.get_provider_configuration', {'ready': True})):
             patcher = patch(target, return_value=value)
@@ -748,21 +759,43 @@ class ModelChoiceAndFallbackTests(TestCase):
         self.assertEqual(failure_reason(ChatConfigurationError('no key')), 'not_configured')
         self.assertEqual(failure_reason(RuntimeError('overloaded')), 'unavailable')
 
-    def test_general_chat_offers_only_gemini_flash(self):
+    def test_general_chat_defaults_to_gemini_flash_and_offers_every_platform(self):
         listed = self.client.get('/api/v1/ai-workspaces/models/')
-        self.assertEqual([(row['provider'], row['model_id']) for row in listed.data['models']],
+        self.assertEqual([(row['provider'], row['model_id']) for row in listed.data['models']][:1],
                          [('gemini', 'gemini-2.5-flash')])
+        self.assertTrue({'anthropic', 'openai', 'gemini'} <= {row['provider'] for row in listed.data['models']})
         self.assertEqual((listed.data['scope'], listed.data['default_model']), ('general', 'gemini-2.5-flash'))
-        refused = self.client.post(self.url, {'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-sonnet-4-6'},
+        refused = self.client.post(self.url, {'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-not-offered'},
                                    format='json')
         self.assertEqual(refused.status_code, 400)
+
+    def test_newest_models_are_offered_and_the_chosen_one_answers_first(self):
+        from django.core.cache import cache
+        from apps.core import ai_model_catalog
+        cache.clear()  # the private test cache only (PRIVATE_CACHE)
+        self.addCleanup(cache.clear)
+        newest = {'anthropic': ['claude-opus-5-5', 'claude-haiku-5-5'], 'openai': [], 'gemini': []}
+        listers = {provider: (lambda provider=provider: newest[provider]) for provider in newest}
+        answer = {'answer': 'Opus here.', 'provider': 'claude', 'model': 'claude-opus-5-5',
+                  'token_usage': {'input_tokens': 1, 'output_tokens': 1, 'cost_usd': '0'}}
+        with patch.dict(ai_model_catalog._LISTERS, listers):
+            listed = self.client.get('/api/v1/ai-workspaces/models/')
+            self.assertIn(('anthropic', 'claude-opus-5-5'),
+                          [(row['provider'], row['model_id']) for row in listed.data['models']])
+            with patch('apps.pid_checker_v2.services.radai_chat.answer_question', return_value=answer) as model:
+                sent = self.client.post(self.url, {'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-opus-5-5'},
+                                        format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        self.assertEqual(model.call_args.kwargs['model'], 'claude-opus-5-5')
 
     def test_general_chat_uses_flash_even_when_a_pro_model_is_configured(self):
         from apps.core.ai_workspace_views import conversation_models
         rows = [{'provider': 'gemini', 'model_id': 'gemini-2.5-pro', 'label': 'Gemini'}]
         with patch_chat_models(rows):
             menu, pool, _restricted = conversation_models(self.user)
-        self.assertEqual([row['model_id'] for row in menu], ['gemini-2.5-flash'])
+        from apps.core.ai_model_catalog import GENERAL_CHAT_FALLBACK_MODEL
+        self.assertEqual(menu[0]['model_id'], GENERAL_CHAT_FALLBACK_MODEL)  # Flash stays the default; others are opt-in
+        self.assertEqual(pool[0]['model_id'], GENERAL_CHAT_FALLBACK_MODEL)
 
     def test_claude_limit_falls_back_to_openai_and_is_recorded(self):
         calls = []
@@ -795,6 +828,62 @@ class ModelChoiceAndFallbackTests(TestCase):
         self.assertEqual(sent.status_code, 502)
         self.assertEqual([call.kwargs['provider'] for call in model.call_args_list], ['gemini', 'claude', 'openai'])
         self.assertFalse(AIWorkspaceMessage.objects.exists())
+
+
+@override_settings(CACHES=PRIVATE_CACHE, GROQ_API_KEY='groq-test-key', GROQ_FREE_MODELS='llama-free-test',
+                   OPENROUTER_API_KEY='', GEMINI_FREE_API_KEY='')
+class FreeGeneralChatTests(TestCase):
+    """General chat's Free choice uses free sources first, records no cost, and falls back to paid Flash."""
+
+    MODELS = ModelChoiceAndFallbackTests.MODELS
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.delete('radai:free-chat-pause:groq')
+        self.user = get_user_model().objects.create_user(username='ai-free', email='ai-free@example.test')
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        created = self.client.post('/api/v1/ai-workspaces/general/conversations/', {}, format='json')
+        self.url = f"/api/v1/ai-workspaces/general/conversations/{created.data['id']}/send/"
+        for patcher in (patch_chat_models(self.MODELS),
+                        patch('apps.core.ai_model_catalog.latest_chat_models', return_value=[]),
+                        patch('apps.core.ai_workspace_views.get_provider_configuration', return_value={'ready': True})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_free_is_the_default_and_answers_at_no_cost(self):
+        listed = self.client.get('/api/v1/ai-workspaces/models/')
+        self.assertEqual((listed.data['models'][0]['provider'], listed.data['default_model']), ('free', 'free'))
+        answer = {'answer': 'Free answer.', 'provider': 'openai', 'model': 'llama-free-test',
+                  'token_usage': {'input_tokens': 3, 'output_tokens': 4, 'cost_usd': '0.01'}}
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question', return_value=answer) as model:
+            sent = self.client.post(self.url, {'question': 'Hi', 'provider': 'free', 'model': 'free'}, format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        call = model.call_args.kwargs
+        self.assertEqual((call['provider'], call['model'], call['api_key'], call['base_url']),
+                         ('openai', 'llama-free-test', 'groq-test-key', 'https://api.groq.com/openai/v1'))
+        saved = sent.data['conversation']['messages'][1]
+        self.assertEqual((saved['provider'], saved['token_usage']['cost_usd'], saved['token_usage']['free_source']),
+                         ('groq', '0', 'groq'))
+
+    def test_free_limit_falls_back_to_paid_gemini_flash(self):
+        calls = []
+
+        def answer(**kwargs):
+            calls.append((kwargs['provider'], kwargs['model']))
+            if kwargs.get('base_url'):
+                raise RuntimeError('429 rate limit')
+            return {'answer': 'Flash answer.', 'provider': 'gemini', 'model': 'gemini-2.5-flash',
+                    'token_usage': {'input_tokens': 1, 'output_tokens': 1, 'cost_usd': '0.0001'}}
+
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question', side_effect=answer):
+            sent = self.client.post(self.url, {'question': 'Hi', 'provider': 'free', 'model': 'free'}, format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        self.assertEqual(calls, [('openai', 'llama-free-test'), ('gemini', 'gemini-2.5-flash')])
+        saved = sent.data['conversation']['messages'][1]
+        self.assertEqual(saved['token_usage']['fallback_from'][0]['reason'], 'limit')
+        from django.core.cache import cache
+        self.assertEqual(cache.get('radai:free-chat-pause:groq'), 'limit')  # skipped first next time
 
 
 class GeminiAndOpenAIStreamingTests(TestCase):

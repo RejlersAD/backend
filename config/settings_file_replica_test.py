@@ -9,3 +9,4 @@ ROOT_URLCONF = 'config.urls_file_replica_test'
 USE_S3 = False
 FILE_REPLICA_ROOT = BASE_DIR / 'private' / 'replica-tests'  # noqa: F405
 REST_FRAMEWORK = {**REST_FRAMEWORK, 'DEFAULT_THROTTLE_CLASSES': []}  # noqa: F405
+FILE_REPLICA_JOBS_INLINE = True  # background jobs/indexing run inline (SQLite cannot share writes with threads)

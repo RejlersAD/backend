@@ -22,7 +22,7 @@ CATALOG_CACHE_SECONDS = 3600
 PER_PROVIDER = 8
 # The UAE dirham is pegged to the US dollar at 3.6725.
 AED_PER_USD = Decimal('3.6725')
-GENERAL_CHAT_FALLBACK_MODEL = 'gemini-2.5-flash'
+GENERAL_CHAT_FALLBACK_MODEL = 'gemini-3.8-flash'
 
 
 def model_label(provider, model_id):
@@ -111,6 +111,7 @@ def latest_chat_models(ready_rows):
             except Exception as exc:  # noqa: BLE001 - a provider outage must not hide the others
                 logger.warning('RADAI model catalog: %s list unavailable (%s)', provider, type(exc).__name__)
                 ids = []
+                cache.set(key, ids, 300)  # don't re-ask a failing provider on every chat request
         ordered = [configured['model_id']] + [model_id for model_id in ids if model_id != configured['model_id']]
         for index, model_id in enumerate(ordered[:PER_PROVIDER]):
             catalog.append({'provider': provider, 'model_id': model_id, 'label': model_label(provider, model_id),

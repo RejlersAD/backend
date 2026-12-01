@@ -637,8 +637,13 @@ class OrgModelsView(EnterpriseAPIView):
     def get(self, request):
         if not (self.caps['manage_policy'] or self.caps['view_audit']):
             raise PermissionDenied('Only organization admins, security officers or auditors can see this.')
-        from apps.core.ai_workspace_views import chat_models
-        return Response({'models': chat_models()})
+        from apps.core.ai_workspace_views import chat_models, merge_models
+        from apps.core.ai_model_catalog import CLOUD_PROVIDERS, latest_chat_models
+        configured = chat_models()
+        real = [row for row in configured if row['provider'] in CLOUD_PROVIDERS]
+        newest = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': row['label']}
+                  for row in latest_chat_models(real)]
+        return Response({'models': merge_models(configured, newest)})
 
 
 class AuditLogExportView(EnterpriseAPIView):

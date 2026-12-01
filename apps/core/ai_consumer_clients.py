@@ -70,6 +70,9 @@ class AIProviderOperationError(RuntimeError):
         }.get(self.status_code, 'provider_unavailable')
         if type(error).__name__ in {'APITimeoutError', 'TimeoutError', 'ReadTimeout'}:
             self.code = 'provider_timeout'
+        # A yes/no flag only (no provider text kept): lets chat skip an account that has run out of credit.
+        self.out_of_credit = any(word in str(error).lower() for word in (
+            'credit balance', 'no credits', 'insufficient_quota', 'credit_balance', 'purchase credits'))
         # Safe diagnostics: provider error bodies never contain credentials —
         # log type + truncated message so 400s are debuggable without keys.
         import logging
@@ -134,6 +137,22 @@ def _close(value):
             pass
 
 
+def _charging():
+    """AI budget accounting (apps.ai_budget) when installed: every managed-key call is checked and charged."""
+    from django.apps import apps
+    if not apps.is_installed('apps.ai_budget'):
+        return None
+    from apps.ai_budget import charging
+    return charging
+
+
+def _charge(meter, result):
+    if meter:
+        hooks = _charging()
+        if hooks:
+            hooks.after_call(meter[0], meter[1], result)
+
+
 def _safe_operation(operation, *args, **kwargs):
     try:
         with _private_provider_logs():
@@ -145,14 +164,21 @@ def _safe_operation(operation, *args, **kwargs):
 
 
 class _ResultView:
-    def __init__(self, result):
+    def __init__(self, result, meter=None):
         self._result = result
+        self._meter = meter  # (provider, model) to charge, or None
 
     def __getattr__(self, name):
         value = getattr(self._result, name)
         if isinstance(value, Iterator):
-            return _ResultView(value)
+            return _ResultView(value, self._meter)
         if callable(value):
+            if name == 'get_final_message':  # Anthropic stream: the final message carries the usage
+                def final(*args, **kwargs):
+                    message = _safe_operation(value, *args, **kwargs)
+                    _charge(self._meter, message)
+                    return message
+                return final
             return lambda *args, **kwargs: _safe_operation(value, *args, **kwargs)
         return value
 
@@ -171,14 +197,20 @@ class _ResultView:
 
 class _LiveResult(_ResultView):
     """Keep the SDK client alive until a stream/context manager is finished."""
-    def __init__(self, result, client):
-        super().__init__(result)
+    def __init__(self, result, client, meter=None):
+        super().__init__(result, meter)
         self._client = client
         self._closed = False
 
     def __iter__(self):
+        last_with_usage = None
         try:
-            yield from super().__iter__()
+            for value in super().__iter__():
+                if getattr(value, 'usage', None) is not None or getattr(value, 'usage_metadata', None) is not None:
+                    last_with_usage = value  # OpenAI (include_usage) and Gemini report usage on the last chunks
+                yield value
+            if last_with_usage is not None:
+                _charge(self._meter, last_with_usage)
         except ai_credentials.AICredentialUnavailable:
             raise
         except Exception as error:
@@ -190,7 +222,7 @@ class _LiveResult(_ResultView):
         try:
             with _private_provider_logs():
                 entered = self._result.__enter__()
-            return _ResultView(entered)
+            return _ResultView(entered, self._meter)
         except Exception as error:
             self.close()
             raise AIProviderOperationError(error) from None
@@ -265,6 +297,10 @@ class _ProviderClient(_Resource):
         if not key:
             raise ai_credentials.AICredentialUnavailable()
         options = {**self._options, 'api_key': key}
+        hooks = _charging()
+        if hooks:
+            hooks.before_call(self._provider)  # BudgetExceeded is the intended hard stop: let it through
+        meter = (self._provider, kwargs.get('model') or '')
         if metadata['managed']:
             # Bind managed and explicit personal credentials to official hosts.
             options.pop('http_client', None)
@@ -297,8 +333,9 @@ class _ProviderClient(_Resource):
                     target = getattr(target, name)
                 result = target(*args, **kwargs)
             if isinstance(result, Iterator) or (hasattr(result, '__enter__') and hasattr(result, '__exit__')):
-                return _LiveResult(result, client)
+                return _LiveResult(result, client, meter)
             _close(client)
+            _charge(meter, result)
             return result
         except ai_credentials.AICredentialUnavailable:
             _close(client)

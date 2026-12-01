@@ -1,7 +1,7 @@
 from rest_framework import serializers
 
 from apps.core.project_models import Project
-from .models import ReplicaEntry, ReplicaExtraction, ReplicaScope, ReplicaSource, ReplicaVersion
+from .models import ReplicaAccessGrant, ReplicaChange, ReplicaEntry, ReplicaJob, ReplicaExtraction, ReplicaScope, ReplicaSource, ReplicaVersion
 from .paths import config_hash, included, normalize_path
 
 
@@ -29,10 +29,10 @@ class SourceSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ReplicaSource
-        fields = ['id', 'name', 'root_path', 'included_paths', 'excluded_paths', 'mode', 'enabled',
+        fields = ['id', 'name', 'root_path', 'included_paths', 'excluded_paths', 'mode', 'purpose', 'enabled',
                   'max_file_size_mb', 'interval_seconds', 'last_heartbeat', 'last_success_at',
                   'last_error', 'status', 'created_at', 'active_run', 'latest_scan', 'scan_state']
-        read_only_fields = ['id', 'last_heartbeat', 'last_success_at', 'last_error', 'created_at', 'active_run']
+        read_only_fields = ['id', 'purpose', 'last_heartbeat', 'last_success_at', 'last_error', 'created_at', 'active_run']
 
     def get_latest_scan(self, obj):
         return scan_details(obj, self.context)[0]
@@ -79,13 +79,35 @@ class ScopeSerializer(serializers.ModelSerializer):
     source_last_success_at = serializers.DateTimeField(source='source.last_success_at', read_only=True)
     source_scan_state = serializers.SerializerMethodField()
     in_inventory_scope = serializers.SerializerMethodField()
+    source_purpose = serializers.CharField(source='source.purpose', read_only=True)
+    can_edit = serializers.SerializerMethodField()
+    can_upload = serializers.SerializerMethodField()
+    my_role = serializers.SerializerMethodField()
+
+    def _role(self, obj):
+        from .permissions import scope_role
+        request = self.context.get('request')
+        cache = self.context.setdefault('_replica_roles', {})
+        if obj.pk not in cache:
+            cache[obj.pk] = scope_role(request.user, obj) if request else ''
+        return cache[obj.pk]
+
+    def get_my_role(self, obj):
+        return self._role(obj)
+
+    def get_can_edit(self, obj):
+        return self._role(obj) in ('admin', 'editor')
+
+    def get_can_upload(self, obj):
+        return self._role(obj) in ('admin', 'editor', 'contributor')
 
     class Meta:
         model = ReplicaScope
         fields = ['id', 'source', 'relative_path', 'project', 'project_code', 'project_name', 'access_enabled',
                   'source_mode', 'source_status', 'source_last_heartbeat', 'source_last_success_at',
-                  'source_scan_state', 'in_inventory_scope']
-        read_only_fields = ['id', 'source', 'relative_path']
+                  'source_scan_state', 'in_inventory_scope', 'source_purpose', 'setup_status', 'setup_detail',
+                  'setup_completed_at', 'can_edit', 'can_upload', 'my_role']
+        read_only_fields = ['id', 'source', 'relative_path', 'setup_status', 'setup_detail', 'setup_completed_at']
 
     def get_source_scan_state(self, obj):
         return scan_details(obj.source, self.context)[1]
@@ -107,12 +129,18 @@ class EntrySerializer(serializers.ModelSerializer):
     version_number = serializers.IntegerField(source='current_version.number', read_only=True, default=None)
     file_extension = serializers.SerializerMethodField()
     type_label = serializers.SerializerMethodField()
+    deleted_by_name = serializers.SerializerMethodField()
+
+    def get_deleted_by_name(self, obj):
+        user = obj.deleted_by
+        return (user.get_full_name() or user.email) if user else ''
 
     class Meta:
         model = ReplicaEntry
         fields = ['id', 'source', 'scope', 'relative_path', 'parent_path', 'name', 'is_directory',
                   'size_bytes', 'modified_at', 'status', 'error', 'current_version', 'version_number',
-                  'content_type', 'checksum', 'last_seen_at', 'file_extension', 'type_label']
+                  'content_type', 'checksum', 'last_seen_at', 'file_extension', 'type_label',
+                  'deleted_at', 'deleted_by_name', 'trashed_path']
         read_only_fields = fields
 
     def get_file_extension(self, obj):
@@ -167,3 +195,55 @@ class InventorySerializer(serializers.Serializer):
         if not attrs['is_directory'] and attrs['modified_at'] is None:
             raise serializers.ValidationError('File modification time is required.')
         return attrs
+
+
+def _person(user):
+    return {'id': user.pk, 'name': user.get_full_name() or user.email, 'email': user.email} if user else None
+
+
+class GrantSerializer(serializers.ModelSerializer):
+    user_detail = serializers.SerializerMethodField()
+    granted_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReplicaAccessGrant
+        fields = ['id', 'scope', 'user', 'user_detail', 'role', 'granted_by_name', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'scope', 'granted_by_name', 'created_at', 'updated_at']
+
+    def get_user_detail(self, obj):
+        return _person(obj.user)
+
+    def get_granted_by_name(self, obj):
+        person = _person(obj.granted_by)
+        return person['name'] if person else ''
+
+
+class ChangeSerializer(serializers.ModelSerializer):
+    actor_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReplicaChange
+        fields = ['id', 'scope', 'entry', 'actor_name', 'action', 'path', 'detail', 'created_at']
+
+    def get_actor_name(self, obj):
+        person = _person(obj.actor)
+        return person['name'] if person else 'RADAI'
+
+
+class JobSerializer(serializers.ModelSerializer):
+    requested_by_name = serializers.SerializerMethodField()
+    label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReplicaJob
+        fields = ['id', 'scope', 'kind', 'label', 'params', 'status', 'progress', 'result', 'error',
+                  'requested_by_name', 'origin', 'created_at', 'updated_at', 'completed_at']
+        read_only_fields = fields
+
+    def get_requested_by_name(self, obj):
+        person = _person(obj.requested_by)
+        return person['name'] if person else ''
+
+    def get_label(self, obj):
+        from .automation import kinds
+        return kinds().get(obj.kind, obj.kind)

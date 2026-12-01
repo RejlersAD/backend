@@ -36,9 +36,60 @@ def visible_scopes(user):
     scopes = scopes.filter(
         access_enabled=True, project__in=projects,
         source__enabled=True,
-    )
+    ).exclude(source__purpose='standard')
     visible_ids = [scope.pk for scope in scopes if included(scope.source, scope.relative_path)]
-    return scopes.filter(pk__in=visible_ids)
+    # An administrator's explicit grant opens a managed project folder to that person.
+    granted = ReplicaScope.objects.filter(grants__user=user, source__mode='managed', source__enabled=True,
+                                          source__purpose='projects')
+    visible_ids += list(granted.values_list('pk', flat=True))
+    return ReplicaScope.objects.select_related('project', 'source').filter(pk__in=visible_ids)
+
+
+# What a person may do in a RADAI-managed project folder, lowest to highest:
+#   viewer      - see and download
+#   contributor - also upload files (new versions included) and create folders
+#   editor      - also rename, move, delete, restore and see the change history
+# Administrators always have full control, including access and the setup standard.
+ROLE_RANK = {'': 0, 'viewer': 1, 'contributor': 2, 'editor': 3}
+
+
+def member_access():
+    """Soft-coded: what project owners and members get by default (setting FILE_REPLICA_MEMBER_ACCESS)."""
+    from django.conf import settings
+    value = getattr(settings, 'FILE_REPLICA_MEMBER_ACCESS', 'contributor')
+    return value if value in ROLE_RANK else 'viewer'
+
+
+def scope_role(user, scope):
+    """The person's effective role on a managed project folder ('' when none)."""
+    if scope.source.mode != 'managed' or not user or not user.is_authenticated:
+        return ''
+    if is_replica_admin(user):
+        return 'admin'
+    if scope.source.purpose != 'projects':
+        return ''
+    roles = list(scope.grants.filter(user=user).values_list('role', flat=True))
+    project = scope.project
+    if project and scope.access_enabled and not project.is_deleted and (
+        project.owner_id == user.pk or project.memberships.filter(user=user, is_active=True).exists()
+    ):
+        roles.append(member_access())
+    return max(roles, key=lambda role: ROLE_RANK.get(role, 0), default='')
+
+
+def _at_least(user, scope, role):
+    current = scope_role(user, scope)
+    return current == 'admin' or ROLE_RANK.get(current, 0) >= ROLE_RANK[role]
+
+
+def can_upload_scope(user, scope):
+    """Upload files and create folders."""
+    return _at_least(user, scope, 'contributor')
+
+
+def can_edit_scope(user, scope):
+    """Rename, move, delete, restore and see history: administrators everywhere, editors where granted."""
+    return _at_least(user, scope, 'editor')
 
 
 def visible_entries(user):
@@ -49,7 +100,8 @@ def visible_entries(user):
     sources = {scope.source_id: scope.source for scope in visible_scopes(user)}
     allowed = Q(pk__in=[])
     for source in sources.values():
-        allowed |= Q(source=source) & included_entries_query(source)
+        # Managed folders have no connector scope: their whole tree is in reach.
+        allowed |= Q(source=source) & (Q() if source.mode == 'managed' else included_entries_query(source))
     return qs.filter(allowed)
 
 

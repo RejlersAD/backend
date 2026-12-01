@@ -1,4 +1,6 @@
 """Member-authorized AI projects, private knowledge and grounded conversations."""
+import logging
+import time
 import csv
 import hashlib
 import io
@@ -33,11 +35,15 @@ from .ai_workspace_models import (AIWorkspace, AIWorkspaceMember, AIWorkspaceIns
                                   AIWorkspaceConversationShare, AIWorkspaceMessage,
                                   AIWorkspaceAttachment, AIWorkspaceGeneratedDocument)
 from .intelligence_knowledge import ALLOWED, MAX_BYTES, extract_pages
+from .ai_free_chat import engine_options, note_failure as note_free_failure, usage_provider as free_usage_provider
 
 
 INSTRUCTION_FIELDS = ('role_behavior', 'goals', 'response_format', 'terminology',
                       'standards', 'evidence_requirements', 'constraints')
 
+
+
+logger = logging.getLogger(__name__)
 
 def chat_models(user=None, with_restriction=False):
     route = AIRoute.objects.filter(task_id='radai-intelligence-chat', data_policy='onprem').first()
@@ -73,6 +79,23 @@ def chat_models(user=None, with_restriction=False):
 AUTO_MODEL = {'provider': 'auto', 'model_id': 'auto', 'label': 'Auto (RADAI picks)'}
 
 
+def offered_chat_models(user, real):
+    """Every ready provider's newest chat models (Claude Opus/Sonnet/Haiku, GPT, Gemini...), so people
+    can pick a platform and then a model. Self-hosted rows are kept; the organization's approved-model
+    policy still applies."""
+    from apps.enterprise.enforcement import filter_chat_models
+    from .ai_model_catalog import CLOUD_PROVIDERS, latest_chat_models
+    rows = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': row['label']}
+            for row in latest_chat_models(real)]
+    rows += [row for row in real if row['provider'] not in CLOUD_PROVIDERS]
+    return filter_chat_models(user, rows)[0]
+
+
+def merge_models(first, extra):
+    seen = {(row['provider'], row['model_id']) for row in first}
+    return list(first) + [row for row in extra if (row['provider'], row['model_id']) not in seen]
+
+
 def conversation_models(user, workspace=None):
     """(menu, pool, restricted) for one chat: the models offered and the ones RADAI may fall back to.
 
@@ -84,17 +107,23 @@ def conversation_models(user, workspace=None):
     base, restricted = chat_models(user, with_restriction=True)
     real = [row for row in base if row['provider'] != 'auto']
     if workspace is None:
+        # Gemini Flash (low cost) stays the default; every platform's newest models can be chosen.
+        # "Free" (when an administrator set up free sources) rotates across them before any paid model.
+        from .ai_free_chat import FREE_CHOICE, free_rows
+        free, _policy = filter_chat_models(user, free_rows(real))
+        lead = [dict(FREE_CHOICE)] if free else []
         gemini = next((row for row in real if row['provider'] == 'gemini'), None)
         flash, _policy = filter_chat_models(user, [general_chat_model(gemini)]) if gemini else ([], False)
         if flash:
-            return flash, flash + [row for row in real if row['provider'] != 'gemini'], restricted
-        return base, real, restricted
+            return (merge_models(lead + flash, offered_chat_models(user, real)),
+                    flash + [row for row in real if row['provider'] not in ('gemini', 'ollama')] + free, restricted)
+        return merge_models(lead + base, offered_chat_models(user, real)), real + free, restricted
     ready = {row['provider'] for row in real}
     chosen = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': model_label(row['provider'], row['model_id'])}
               for row in (workspace.chat_models or []) if isinstance(row, dict) and row.get('provider') in ready]
     chosen, policy = filter_chat_models(user, chosen)
     if not chosen:  # nothing the owner picked is usable right now: keep the organization's models
-        return base, real, restricted or policy
+        return merge_models(base, offered_chat_models(user, real)), real, restricted or policy
     chosen.sort(key=lambda row: row['model_id'] != workspace.default_chat_model)
     return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), chosen, restricted or policy
 # Provider id in the model list -> engine name in radai_chat.answer_question.
@@ -122,13 +151,108 @@ def chat_candidates(models, provider, model_id, web_search=False):
 
     Auto tries them in list order. Web search only runs on Claude, so it never falls back elsewhere.
     """
-    real = [row for row in models if row['provider'] != 'auto']
+    free = [row for row in models if row.get('free')]
+    real = [row for row in models if row['provider'] != 'auto' and not row.get('free')]
     if web_search:
         real = [row for row in real if row['provider'] == 'anthropic']
-    if provider == 'auto':
+    if provider == 'free' and not web_search:
+        # Free sources in rotation, then paid Gemini Flash only when every free one has failed.
+        from .ai_free_chat import rotated
+        return rotated(free) + [row for row in real if row['provider'] == 'gemini'][:1]
+    if provider in ('auto', 'free'):
         return real
     chosen = [row for row in real if row['provider'] == provider and row['model_id'] == model_id]
+    if not chosen and provider in CHAT_ENGINES and model_id:
+        # A newer model picked from the menu: try it first, then the configured models as fallback.
+        chosen = [{'provider': provider, 'model_id': model_id}]
     return chosen + [row for row in real if row not in chosen]
+
+
+# Provider availability (soft-coded): a provider that reports it is out of credit, or rate-limits, is skipped
+# for a while instead of being tried (and failing) on every message; the model menu says why.
+PROVIDER_COOLDOWN_SECONDS = {'credit': 30 * 60, 'limit': 2 * 60, 'credentials': 10 * 60}
+# One model (not its whole provider) that times out or is overloaded (503) is skipped for this long.
+MODEL_COOLDOWN_SECONDS = 5 * 60
+CREDIT_WORDS = ('credit balance', 'no credits', 'insufficient_quota', 'billing', 'credit_balance', 'purchase credits')
+UNAVAILABLE_LABELS = {'credit': 'Out of credit', 'limit': 'Busy (rate limit)', 'credentials': 'Key not accepted',
+                      'unavailable': 'Busy (high demand)'}
+
+
+def _model_cooldown_key(provider, model_id):
+    return f'radai:model-cooldown:{provider}:{model_id}'
+
+
+def model_cooldown(provider, model_id):
+    from django.core.cache import cache
+    return cache.get(_model_cooldown_key(provider, model_id)) if cooldown_enabled() else None
+
+
+def _cooldown_key(provider):
+    return f'radai:provider-cooldown:{provider}'
+
+
+def cooldown_enabled():
+    from django.conf import settings
+    return getattr(settings, 'RADAI_PROVIDER_COOLDOWN', True)
+
+
+def provider_cooldown(provider):
+    """{'reason', 'until'} while a provider is being skipped, else None."""
+    from django.core.cache import cache
+    return cache.get(_cooldown_key(provider)) if cooldown_enabled() else None
+
+
+def note_provider_failure(candidate, exc):
+    """Remember that a paid provider cannot answer right now (out of credit, rate limit, rejected key)."""
+    from django.core.cache import cache
+    if not cooldown_enabled() or candidate.get('free') or candidate.get('provider') in (None, 'auto', 'free', 'ollama'):
+        return
+    reason = failure_reason(exc)
+    if getattr(exc, 'out_of_credit', False) or any(word in str(exc).lower() for word in CREDIT_WORDS):
+        reason = 'credit'
+    # Remembered for a day (cleared by the next successful answer) so status panels can show the last problem.
+    cache.set(f'radai:provider-last-error:{candidate["provider"]}',
+              {'reason': reason, 'model': candidate.get('model_id', ''), 'at': int(time.time())}, 24 * 3600)
+    if reason == 'unavailable' and candidate.get('model_id'):
+        until = int(time.time()) + MODEL_COOLDOWN_SECONDS
+        cache.set(_model_cooldown_key(candidate['provider'], candidate['model_id']),
+                  {'reason': 'unavailable', 'until': until}, MODEL_COOLDOWN_SECONDS)
+        return
+    seconds = PROVIDER_COOLDOWN_SECONDS.get(reason)
+    if seconds:
+        until = int(time.time()) + seconds
+        cache.set(_cooldown_key(candidate['provider']), {'reason': reason, 'until': until}, seconds)
+
+
+def prefer_available(candidates, exempt=()):
+    """Providers in cool-down go last (still tried if nothing else answers)."""
+    ready = [row for row in candidates if row.get('free') or row.get('provider') in exempt or not (
+        provider_cooldown(row.get('provider')) or model_cooldown(row.get('provider'), row.get('model_id')))]
+    return ready + [row for row in candidates if row not in ready]
+
+
+def mark_availability(models):
+    """Annotate menu rows with availability so the picker can say which models cannot answer now."""
+    rows = []
+    for row in models:
+        state = None if row.get('free') or row.get('provider') in ('auto', 'free') else (
+            provider_cooldown(row.get('provider')) or model_cooldown(row.get('provider'), row.get('model_id')))
+        if state:
+            row = {**row, 'available': False, 'unavailable_reason': state['reason'],
+                   'unavailable_label': UNAVAILABLE_LABELS.get(state['reason'], 'Unavailable'), 'retry_at': state['until']}
+        rows.append(row)
+    return rows
+
+
+def backup_gemini_candidates(candidates, web_search=False):
+    """Soft-coded backup Gemini models (RADAI_GEMINI_BACKUP_CHAT_MODELS), tried last when the configured
+    Gemini model cannot answer (e.g. 503 high demand). Only when Gemini is set up and web search is off."""
+    from django.conf import settings
+    if web_search or not any(row.get('provider') == 'gemini' and not row.get('free') for row in candidates):
+        return []
+    have = {row.get('model_id') for row in candidates if row.get('provider') == 'gemini'}
+    return [{'provider': 'gemini', 'model_id': model, 'label': f'Gemini ({model})', 'backup': True}
+            for model in getattr(settings, 'RADAI_GEMINI_BACKUP_CHAT_MODELS', []) if model and model not in have]
 
 
 def failure_reason(exc):
@@ -155,6 +279,7 @@ class AIWorkspaceModelsView(APIView):
         if request.query_params.get('project'):
             workspace, _ = workspace_for(request.user, whole_number(request.query_params['project'], 'project'))
         models, pool, restricted = conversation_models(request.user, workspace)
+        models = mark_availability(models)
         return Response({'models': models, 'policy_restricted': restricted,
                          'default_model': models[0]['model_id'] if models else None,
                          'scope': 'project' if workspace else 'general',
@@ -1106,7 +1231,7 @@ def send_conversation(request, row, workspace=None, on_delta=None):
         selected_provider = request.data.get('provider') or (models[0]['provider'] if models else '')
         if not any(row['provider'] == selected_provider and row['model_id'] == selected_model for row in models):
             raise ValidationError({'model': 'Choose an available chat model.'})
-        if selected_provider == 'auto' and str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on'):
+        if selected_provider in ('auto', 'free') and str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on'):
             selected_provider = 'anthropic'  # web search runs on Claude only; chat_candidates keeps it there
         from .ai_skills import resolve_skill, skill_prompt
         skill = None
@@ -1169,6 +1294,13 @@ def send_conversation(request, row, workspace=None, on_delta=None):
             raise ValidationError({'attachment_ids': 'The attached files contain no matching extractable text. Scanned PDFs and images require OCR before analysis.'})
         history = list(row.messages.order_by('-created_at', '-pk')[:20])
         history.reverse()
+        project_file_sources = []
+        # AI budget (USD) of the enterprise project this chat belongs to; general and unlinked chats are 'unassigned'.
+        from apps.ai_budget import hooks as ai_budget
+        budget_project = workspace.enterprise_project if workspace and workspace.enterprise_project_id else None
+        ai_budget.gate(request.user, budget_project)
+        dedicated = ai_budget.dedicated_keys(budget_project)  # {provider: key} restricted to this project
+        ai_budget.suppress_request_charging()  # this chat charges its answer below; the AI client must not count it again
         try:
             context = {'page': 'radai_intelligence', 'max_output_tokens': 160 if broad_analysis else 256}
             if workspace or sources:
@@ -1183,10 +1315,48 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                                              'with one complete sentence in each section.')
                 if workspace:
                     context['project'] = {'id': workspace.pk, 'name': workspace.name}
+                    # Enterprise project link: live, permission-checked records of the linked RADAI project.
+                    from .ai_project_link import linked_project, project_snapshot, snapshot_text
+                    linked = linked_project(request.user, workspace)
+                    if linked:
+                        context['summary'] = snapshot_text(project_snapshot(request.user, linked))
+                        context['notes'] += (' The LINKED RADAI PROJECT records in "summary" are live, read-only facts this user '
+                                             'may see. Use them as evidence for schedule, cost, change, procurement and document '
+                                             'questions, cite them by their reference such as [P1] or [R2], and say when a section '
+                                             'is not shown because of access rights.')
+                    # Project folder (RADAI Project Files, S3): file index, text of the files asked about, actions.
+                    from .ai_project_files import project_file_context
+                    try:
+                        files_context = project_file_context(request.user, workspace, question)
+                    except Exception:  # noqa: BLE001 - chat still answers without the folder
+                        logger.exception('Project file context failed for AI project %s', workspace.pk)
+                        files_context = None
+                    if files_context:
+                        context['summary'] = '\n\n'.join(part for part in (context.get('summary'), files_context['text']) if part)
+                        context['cache_prefix'] = files_context['cache_prefix']  # CAG: stable, cacheable project context
+                        context['domain_prompt'] = files_context['domain_prompt']
+                        context['notes'] += files_context['notes']
+                        project_file_sources.extend(files_context['sources'])
             else:
                 context['notes'] = 'General chat. No project or document evidence is available. Do not claim access to project records.'
-            candidates = chat_candidates(pool, selected_provider, selected_model, use_web)
+            # RADAI engineering standard: dependency facts when the question is about deliverables (Doc IDs, sequence, impact).
+            from .ai_engineering_standard import dependency_context
+            dependency = dependency_context(question)
+            if dependency:
+                context['summary'] = '\n\n'.join(part for part in (context.get('summary'), dependency) if part)
+                context['notes'] = (context.get('notes') or '') + (
+                    ' The RADAI ENGINEERING DEPENDENCY MAP in "summary" is the company standard deliverable sequence '
+                    '(Needs / Feeds into). Use it for sequence and impact questions and say it is the standard, '
+                    "not this project's actual status.")
+            candidates = prefer_available(chat_candidates(pool, selected_provider, selected_model, use_web), exempt=set(dedicated))
+            candidates += backup_gemini_candidates(candidates, use_web)
             skipped = []  # providers that could not answer before the one that did
+            chosen_state = (provider_cooldown(selected_provider) or model_cooldown(selected_provider, selected_model)
+                            if selected_provider not in ('auto', 'free') else None)
+            if chosen_state and candidates and candidates[0].get('provider') != selected_provider:
+                # The chosen model is known to be unavailable: say so on the answer instead of switching silently.
+                skipped.append({'provider': selected_provider, 'model': selected_model, 'reason': chosen_state['reason'],
+                                'skipped': True})
             result = None
             for index, candidate in enumerate(candidates):
                 streamed = []
@@ -1195,13 +1365,19 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                     _streamed.append(True)
                     on_delta(text)
                 try:
-                    api_key = ''
-                    if candidate['provider'] == 'anthropic':
+                    api_key, base_url = '', None
+                    engine = CHAT_ENGINES.get(candidate['provider'])
+                    free_source = engine_options(candidate)
+                    if free_source:
+                        engine, api_key, base_url = free_source
+                    if candidate['provider'] in dedicated and not free_source:
+                        api_key = dedicated[candidate['provider']]  # the project's own key
+                    elif candidate['provider'] == 'anthropic':
                         api_key, _metadata = resolve_provider_credential('anthropic')
                         if not api_key or not get_provider_configuration('anthropic')['ready']:
                             raise ChatConfigurationError('The configured Claude credential is unavailable.')
                     result = answer_question(question=question, context=context,
-                        provider=CHAT_ENGINES[candidate['provider']],
+                        provider=engine, base_url=base_url,
                         model=candidate['model_id'], api_key=api_key,
                         history=[{'role': msg.role, 'content': msg.content} for msg in history],
                         project_instructions=preferences, general_chat=workspace is None and not sources and not use_web,
@@ -1212,6 +1388,9 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                     break
                 except Exception as exc:
                     # Once text has reached the reader, another model can't take over mid-answer.
+                    note_free_failure(candidate, failure_reason(exc))
+                    if candidate['provider'] not in dedicated:  # a project key's problem is not the platform's
+                        note_provider_failure(candidate, exc)
                     if streamed or index == len(candidates) - 1:
                         raise
                     skipped.append({'provider': candidate['provider'], 'model': candidate['model_id'],
@@ -1239,6 +1418,16 @@ def send_conversation(request, row, workspace=None, on_delta=None):
         if skipped:  # kept with the answer so the page can say which model stepped in and why
             usage = {**usage, 'fallback_from': skipped}
         usage_provider = {'ollama': 'local', 'gemini': 'google'}.get(result.get('provider'), result.get('provider', 'other'))
+        if candidate.get('free'):  # free allowance: no cost, and name the real source (e.g. groq)
+            usage = {**usage, 'cost_usd': '0', 'free_source': candidate['provider']}
+            usage_provider = free_usage_provider(candidate)
+            result = {**result, 'provider': candidate['provider'], 'model': candidate['model_id']}
+        from django.core.cache import cache as _cache
+        _cache.delete(f'radai:provider-last-error:{candidate["provider"]}')  # it answered: clear its last error
+        ai_budget.record(project=budget_project, user=request.user, provider=result.get('provider') or candidate['provider'],
+                         model=result.get('model') or candidate['model_id'], usage=usage, source='radai-chat',
+                         workspace_id=workspace.pk if workspace else None, request_id=str(request_id),
+                         dedicated=candidate['provider'] in dedicated and not candidate.get('free'))
         AIUsageLog.objects.create(
             user=request.user, provider=usage_provider,
             model_name=result.get('model') or 'unknown', application='radai-intelligence',
@@ -1252,11 +1441,11 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                        for index, item in enumerate(result.get('web_sources') or [], start=1)]
         AIWorkspaceMessage.objects.create(conversation=row, role='assistant', content=result['answer'],
             request_id=request_id, provider=result.get('provider', ''), model=result.get('model', ''),
-            sources=[{key: value for key, value in source.items() if key != 'excerpt'} for source in sources] + web_sources,
+            sources=[{key: value for key, value in source.items() if key != 'excerpt'} for source in sources + project_file_sources] + web_sources,
             token_usage=usage, instruction_version=instructions.version if instructions else 0)
         row.save(update_fields=['updated_at', 'title'])
         details = {'request_id': str(request_id),
-                   'source_ids': [source['source_id'] for source in sources],
+                   'source_ids': [source['source_id'] for source in sources + project_file_sources],
                    'attachment_ids': [ref['id'] for ref in attachment_refs],
                    'provider': result.get('provider'), 'model': result.get('model'),
                    'token_usage': usage}
@@ -1775,3 +1964,81 @@ class AIWorkspaceGeneratedDocumentDownloadView(APIView):
         audit_general(request.user, 'read', row.pk,
                       {'download_document_id': doc.pk, 'name': doc.name})
         return FileResponse(doc.file.open('rb'), as_attachment=True, filename=doc.name)
+
+
+# --------------------------------------------------------------------------- archived projects
+# Archive (DELETE on the project) is reversible. The owner, or a platform administrator, can restore an
+# archived project or delete it permanently. Permanent delete removes the AI project's chats, knowledge,
+# instructions and files; it never touches the linked enterprise project or its Project Files folder.
+
+def _platform_admin(user):
+    try:
+        from apps.file_replica.permissions import is_replica_admin
+    except ImportError:
+        return bool(user.is_superuser)
+    return is_replica_admin(user)
+
+
+def _archived_for(user, workspace_id):
+    workspace = AIWorkspace.objects.filter(pk=workspace_id, archived_at__isnull=False).select_related('owner').first()
+    if not workspace or not (workspace.owner_id == user.pk or _platform_admin(user)):
+        raise NotFound('Archived AI project not found.')
+    return workspace
+
+
+class AIWorkspaceArchivedListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        rows = AIWorkspace.objects.filter(archived_at__isnull=False).select_related('owner', 'enterprise_project')
+        if not _platform_admin(request.user):
+            rows = rows.filter(owner=request.user)
+        return Response({'results': [{
+            'id': row.pk, 'name': row.name, 'description': row.description, 'folder': row.folder,
+            'visibility': row.visibility, 'archived_at': row.archived_at, 'owner_email': row.owner.email,
+            'is_owner': row.owner_id == request.user.pk,
+            'enterprise_project': ({'id': row.enterprise_project_id, 'code': row.enterprise_project.code,
+                                    'name': row.enterprise_project.name} if row.enterprise_project_id else None),
+            'conversations': row.conversations.count(), 'documents': row.documents.count(),
+        } for row in rows.order_by('-archived_at')[:200]]})
+
+
+class AIWorkspaceRestoreView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, workspace_id):
+        with transaction.atomic():
+            workspace = _archived_for(request.user, workspace_id)
+            workspace = AIWorkspace.objects.select_for_update().get(pk=workspace.pk)
+            workspace.archived_at = None
+            workspace.save(update_fields=['archived_at', 'updated_at'])
+            audit(request.user, 'update', workspace, {'restored': True})
+        return Response(project_payload(workspace, request.user))
+
+
+class AIWorkspacePermanentDeleteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request, workspace_id):
+        workspace = _archived_for(request.user, workspace_id)
+        if str(request.data.get('confirm_name', '')).strip() != workspace.name:
+            raise ValidationError({'confirm_name': 'Type the project name exactly to delete it permanently.'})
+        with transaction.atomic():
+            workspace = AIWorkspace.objects.select_for_update().get(pk=workspace.pk)
+            stored = [doc.file for doc in workspace.documents.all()]
+            stored += [row.file for row in AIWorkspaceAttachment.objects.filter(conversation__workspace=workspace)]
+            stored += [row.file for row in AIWorkspaceGeneratedDocument.objects.filter(conversation__workspace=workspace)]
+            details = {'permanent': True, 'name': workspace.name, 'conversations': workspace.conversations.count(),
+                       'documents': workspace.documents.count(), 'enterprise_project_id': workspace.enterprise_project_id}
+            audit(request.user, 'delete', workspace, details)
+            workspace.delete()  # members, instructions, knowledge, chats, messages, shares, attachments, team access
+
+            def remove_bytes(files=stored):
+                for item in files:
+                    try:
+                        if item and item.name:
+                            item.storage.delete(item.name)
+                    except Exception:  # noqa: BLE001 - a missing object must not undo the delete
+                        logger.warning('Could not remove stored AI project file %s', getattr(item, 'name', ''))
+            transaction.on_commit(remove_bytes)
+        return Response(status=204)

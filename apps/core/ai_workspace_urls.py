@@ -1,5 +1,5 @@
 from django.urls import path
-from .ai_workspace_views import (AIWorkspaceListView, AIWorkspaceModelsView, AIChatModelCatalogView, AIWorkspaceInvitationListView, AIWorkspaceInvitationDecisionView, AIWorkspaceUsageView, AIWorkspaceDetailView, AIWorkspaceMembersView,
+from .ai_workspace_views import (AIWorkspaceArchivedListView, AIWorkspaceRestoreView, AIWorkspacePermanentDeleteView, AIWorkspaceListView, AIWorkspaceModelsView, AIChatModelCatalogView, AIWorkspaceInvitationListView, AIWorkspaceInvitationDecisionView, AIWorkspaceUsageView, AIWorkspaceDetailView, AIWorkspaceMembersView,
     AIWorkspaceMemberDetailView, AIWorkspaceInstructionsView, AIWorkspaceActivityView,
     AIWorkspaceKnowledgeView, AIWorkspaceKnowledgeDetailView, AIWorkspaceKnowledgeDownloadView,
     AIWorkspaceConversationView, AIWorkspaceConversationDetailView,
@@ -10,6 +10,9 @@ from .ai_workspace_views import (AIWorkspaceListView, AIWorkspaceModelsView, AIC
     AIWorkspaceDocumentGenerationView, AIWorkspaceGeneratedDocumentDownloadView,
     AIConnectorListView, AIConnectorSearchView, AIWorkspaceAttachmentConnectView, AIWorkspaceAddToProjectView,
     AISkillListView, AISkillDetailView, AIRecentConversationsView)
+from .ai_project_link_views import (AIEngineeringStandardView, AIWorkspaceProjectDocumentImportView,
+                                    AIWorkspaceProjectPulseView, AIWorkspaceRegisterImportView,
+                                    AIWorkspaceRegisterRowView, AIWorkspaceRegisterView)
 
 urlpatterns = [
     path('models/', AIWorkspaceModelsView.as_view()),
@@ -18,6 +21,7 @@ urlpatterns = [
     path('invitations/', AIWorkspaceInvitationListView.as_view()),
     path('invitations/<int:invitation_id>/<str:decision>/', AIWorkspaceInvitationDecisionView.as_view()),
     path('conversations/recent/', AIRecentConversationsView.as_view()),
+    path('engineering-standard/', AIEngineeringStandardView.as_view()),
     path('skills/', AISkillListView.as_view()),
     path('skills/<str:skill_id>/', AISkillDetailView.as_view()),
     path('connectors/', AIConnectorListView.as_view()),
@@ -34,10 +38,18 @@ urlpatterns = [
     path('general/conversations/<int:conversation_id>/documents/<int:doc_id>/download/',
          AIWorkspaceGeneratedDocumentDownloadView.as_view()),
     path('', AIWorkspaceListView.as_view()),
+    path('archived/', AIWorkspaceArchivedListView.as_view()),
+    path('<int:workspace_id>/restore/', AIWorkspaceRestoreView.as_view()),
+    path('<int:workspace_id>/permanent/', AIWorkspacePermanentDeleteView.as_view()),
     path('<int:workspace_id>/', AIWorkspaceDetailView.as_view()),
     path('<int:workspace_id>/members/', AIWorkspaceMembersView.as_view()),
     path('<int:workspace_id>/members/<int:user_id>/', AIWorkspaceMemberDetailView.as_view()),
     path('<int:workspace_id>/instructions/', AIWorkspaceInstructionsView.as_view()),
+    path('<int:workspace_id>/project-pulse/', AIWorkspaceProjectPulseView.as_view()),
+    path('<int:workspace_id>/project-pulse/documents/', AIWorkspaceProjectDocumentImportView.as_view()),
+    path('<int:workspace_id>/register/', AIWorkspaceRegisterView.as_view()),
+    path('<int:workspace_id>/register/import/', AIWorkspaceRegisterImportView.as_view()),
+    path('<int:workspace_id>/register/<str:doc_id>/', AIWorkspaceRegisterRowView.as_view()),
     path('<int:workspace_id>/activity/', AIWorkspaceActivityView.as_view()),
     path('<int:workspace_id>/knowledge/', AIWorkspaceKnowledgeView.as_view()),
     path('<int:workspace_id>/knowledge/<int:document_id>/', AIWorkspaceKnowledgeDetailView.as_view()),

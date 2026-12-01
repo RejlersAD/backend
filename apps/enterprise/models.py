@@ -66,7 +66,7 @@ class OrganizationPolicy(models.Model):
     allow_external_guests = models.BooleanField(default=False)
     guest_max_days = models.PositiveSmallIntegerField(default=30)
     ai_outputs_require_approval = models.BooleanField(
-        default=True, help_text='AI findings stay draft until a named engineer approves them.')
+        default=False, help_text='AI findings stay draft until a named engineer approves them. Off by default.')
     allowed_chat_models = models.JSONField(default=list, blank=True,
                                            help_text='Approved model ids. Empty = any configured model.')
     allow_web_search = models.BooleanField(

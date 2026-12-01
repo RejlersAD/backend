@@ -7,6 +7,7 @@ router.register('sources', views.SourceViewSet, basename='replica-source')
 router.register('scopes', views.ScopeViewSet, basename='replica-scope')
 router.register('entries', views.EntryViewSet, basename='replica-entry')
 router.register('extractions', views.ExtractionViewSet, basename='replica-extraction')
+router.register('jobs', views.JobViewSet, basename='replica-job')
 
 urlpatterns = [
     path('agent/config/', views.agent_config),
@@ -15,5 +16,7 @@ urlpatterns = [
     path('agent/scans/<uuid:scan_id>/heartbeat/', views.agent_heartbeat),
     path('agent/scans/<uuid:scan_id>/complete/', views.agent_complete),
     path('agent/entries/<uuid:entry_id>/content/', views.agent_content),
+    path('managed/overview/', views.managed_overview),
+    path('managed/projects/<int:project_id>/setup/', views.managed_setup_project),
     path('', include(router.urls)),
 ]
