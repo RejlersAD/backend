@@ -12,6 +12,7 @@ Proposal ("2. Technical Proposal") is the folder root.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import tempfile
 import uuid
@@ -50,14 +51,18 @@ def technical_proposal_files(deal):
     uploads = current_uploads(OpportunityWorkspaceUpload.objects.filter(
         workspace__opportunity=deal, provider='radai', folder_key=PROPOSAL_FOLDER, status='ready',
     )).select_related('subfolder__parent__parent__parent__parent', 'document')
+    from .proposal_engine_service import config
+
+    # The generated proposal PDF is filed in the folder too; it is an output, not a template.
+    deliverable = config()['deliverable']['name'].format(quote_ref=deal.deal_code)
     rows = []
     for upload in uploads.order_by('pk')[:MAX_FILES + 1]:
         path = _path(upload)
-        if path.startswith(EVIDENCE_PREFIX):
+        if path.startswith(EVIDENCE_PREFIX) or (upload.source_path or '').startswith((EVIDENCE_PREFIX, PDF_MARK)):
             continue
         parts = PurePosixPath(path).parts
         index = next((i for i, part in enumerate(parts[:-1]) if ROOT_SEGMENT.search(part)), None)
-        if index is None:
+        if index is None or parts[index + 1:] == (deliverable,):
             continue
         rows.append((upload, '/'.join(parts[index + 1:]), parts[index]))
     if len(rows) > MAX_FILES:
@@ -69,20 +74,84 @@ def technical_proposal_files(deal):
     return rows
 
 
+# Source path of the PDF copy stored next to each generated Word document; it is an output, not a
+# template the folder update edits.
+PDF_MARK = 'RADAI PDF/'
+
+
+def _store_pdf_copies(quote, actor, documents, request_id):
+    """A PDF copy of each Word document the update wrote, in the same folder (new version each time)."""
+    from django.conf import settings
+    from proposal_engine.convert import Converter
+
+    from .models import OpportunityWorkspaceUpload
+    from .private_attachments import upload_private_file
+
+    stored = []
+    if not documents:
+        return stored
+    with tempfile.TemporaryDirectory(prefix='proposal_pdf_') as work:
+        converter = Converter(Path(work) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
+        try:
+            for upload, rel, path in documents:
+                if not upload.subfolder_id:   # an archive-path file: no folder to put the copy in
+                    continue
+                try:
+                    pdf = converter.to_pdf(path, update_fields=True)
+                except Exception:   # the Word document stands; the PDF follows with the next update
+                    continue
+                name = PurePosixPath(rel).with_suffix('.pdf').name
+                data = Path(pdf).read_bytes()
+                result, _ = upload_private_file(
+                    quote.deal, actor, PROPOSAL_FOLDER, ContentFile(data, name=name),
+                    uuid.uuid5(request_id, f'pdf:{upload.pk}:{hashlib.sha256(data).hexdigest()}'),
+                    subfolder_id=_subfolder_ref(upload))
+                OpportunityWorkspaceUpload.objects.filter(pk=result['id'][len('radai-'):]).update(
+                    source_path=PDF_MARK + str(PurePosixPath(rel).with_suffix('.pdf')))
+                stored.append({'path': str(PurePosixPath(rel).with_suffix('.pdf')), 'file_id': result['id'],
+                               'version': result.get('version'), 'name': name})
+        finally:
+            converter.close()
+    return stored
+
+
+def _has_pdf_copy(upload):
+    from .models import OpportunityWorkspaceUpload
+    return OpportunityWorkspaceUpload.objects.filter(
+        workspace_id=upload.workspace_id, folder_key=PROPOSAL_FOLDER, subfolder_id=upload.subfolder_id, status='ready',
+        name__iexact=PurePosixPath(upload.name).with_suffix('.pdf').name).exists()
+
+
+def _subfolder_ref(upload):
+    from .private_attachments import SUBFOLDER_PREFIX
+    return SUBFOLDER_PREFIX + str(upload.subfolder_id) if upload.subfolder_id else None
+
+
 def new_identification(quote, actor):
-    """This bid's identification, from the opportunity and the tender (latest bulletin first)."""
+    """This bid's identification: the facts the latest proposal version was drafted with.
+
+    The version records each fact with its tender source, so the folder says exactly what the
+    proposal says, independent of later changes to the document selection. Without a version
+    the tender is read live. The client is replaced only by the name the tender uses for it
+    (never by the CRM client record, which may be an internal code); a value that is not known
+    from the tender is not replaced.
+    """
     from .proposal_engine_service import _selection, _tender, config
     from .technical_proposal_authoring import proposal_facts
 
-    try:
-        selection, _, _ = _selection(quote, actor)
-        _, _, pool, _, _ = _tender(quote, actor, selection)
-    except ValidationError:
-        pool = []   # no tender selection (e.g. the approver): the opportunity record only
-    facts, provenance = proposal_facts(quote, pool, config(), quote.technical_proposal_versions.count() + 1)
-    new = {'quote_ref': quote.deal.deal_code, 'rft_title': facts.get('tender_title') or quote.deal.deal_name,
-           'client': facts.get('client'), 'rft_number': facts.get('rft_number'),
-           'validity_days': facts.get('validity_days')}
+    latest = quote.technical_proposal_versions.order_by('-version').first()
+    provenance = ((latest.content.get('build_meta') or {}).get('facts') or {}) if latest else {}
+    values = {name: entry.get('value') for name, entry in provenance.items() if isinstance(entry, dict)}
+    if not provenance:
+        try:
+            selection, _, _ = _selection(quote, actor)
+            _, _, pool, _, _ = _tender(quote, actor, selection)
+        except ValidationError:
+            pool = []   # no tender selection (e.g. the approver): only the quote reference is known
+        values, provenance = proposal_facts(quote, pool, config(), quote.technical_proposal_versions.count() + 1)
+    new = {'quote_ref': quote.deal.deal_code, 'rft_title': values.get('tender_title') or quote.deal.deal_name,
+           'client': values.get('company_name'), 'rft_number': values.get('rft_number'),
+           'validity_days': values.get('validity_days')}
     return {key: str(value) for key, value in new.items() if value}, provenance
 
 
@@ -99,6 +168,21 @@ def drafted_deliverables(quote):
     return deliverable_packages(blocks) or None
 
 
+def drafted_sections(quote, work):
+    """Sections of the latest proposal version, figure blocks carrying their local image, or None."""
+    from .models import QuoteTechnicalProposalVersion
+    from .proposal_figures import figure_images
+
+    latest = QuoteTechnicalProposalVersion.objects.filter(quote=quote).order_by('-version').first()
+    if latest is None:
+        return None
+    sections = latest.content.get('sections') or []
+    images = figure_images(quote.deal, [section.get('blocks') for section in sections], work)
+    return [dict(section, blocks=[dict(block, image_path=str(images[block['figure_id']]))
+                                  if block.get('type') == 'figure' and block.get('figure_id') in images else block
+                                  for block in section.get('blocks') or []]) for section in sections]
+
+
 def _note(quote):
     return f'Updated for {quote.deal.deal_code} from the Technical Proposal template (DEC-TP-001).'
 
@@ -113,6 +197,7 @@ def update_technical_proposal_folder(actor, quote_id, *, apply=False, request_id
 
     from .document_versions import head_token
     from .private_attachments import download_private_file, upload_private_version
+    from .proposal_folder_copy import placed_by_radai
     from .proposal_workspace_service import _quote
 
     quote = _quote(actor, quote_id, write=apply)
@@ -137,19 +222,27 @@ def update_technical_proposal_folder(actor, quote_id, *, apply=False, request_id
                 target.write_bytes(handle.read())
             by_path[rel] = upload
         deliverables = drafted_deliverables(quote)
-        report = update_proposal_folder(source, Path(work) / 'out', new, deliverables=deliverables)
+        sections = drafted_sections(quote, Path(work))
+        report = update_proposal_folder(source, Path(work) / 'out', new, deliverables=deliverables,
+                                        sections=sections)
+        if sections is None:
+            report['findings'].append({'severity': 'WARN', 'code': 'SECTIONS_NOT_DRAFTED',
+                                       'message': 'Generate the technical proposal first: its drafted sections are '
+                                                  'written into the Technical Proposal folder documents.'})
         if deliverables is None:
             report['findings'].append({'severity': 'WARN', 'code': 'REGISTER_NOT_DRAFTED',
                                        'message': 'Generate the technical proposal first: the Deliverables Register '
                                                   'and the Schedule of Fees are filled from its drafted '
                                                   'Appendix II deliverables.'})
         out_root = Path(work) / 'out' / root_name
-        stored = []
+        stored, written = [], []
         for item in report['files']:
             upload = by_path.get(item['path'])
             item['file_id'] = f'radai-{upload.pk}' if upload else None
             if upload and (upload.revision_note or '').startswith('Updated for '):
                 item['stored_version'] = upload.version_number   # updated by an earlier apply
+            if apply and upload and item['status'] == 'retained' and item['path'].casefold().endswith('.docx')                     and placed_by_radai(upload) and not _has_pdf_copy(upload):
+                written.append((upload, item['path'], source / item['path']))   # unchanged, but no PDF yet
             if not (apply and upload and item['status'] == 'updated'):
                 continue
             data = (out_root / item['output']).read_bytes()
@@ -159,16 +252,19 @@ def update_technical_proposal_folder(actor, quote_id, *, apply=False, request_id
                 uuid.uuid5(request_id, str(upload.pk)), head_token(upload), _note(quote))
             stored.append({'path': item['path'], 'file_id': item['file_id'], 'version_file_id': result.get('id'),
                            'version': result.get('version'), 'name': result.get('name')})
+            if item['output'].casefold().endswith('.docx') and placed_by_radai(upload):
+                written.append((upload, item['path'], out_root / item['output']))
+        pdfs = _store_pdf_copies(quote, actor, written, request_id) if apply else []
     skipped = [rel for upload, rel, _ in rows if upload.size > MAX_FILE_BYTES]
     report['findings'] += [{'severity': 'WARN', 'code': 'TEMPLATE_FILE_TOO_LARGE',
                             'message': f'{rel}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB; update it by hand.'}
                            for rel in skipped]
-    report.update(applied=bool(apply), stored=stored, folder=root_name, facts=provenance)
+    report.update(applied=bool(apply), stored=stored, pdfs=pdfs, folder=root_name, facts=provenance)
     return report
 
 
 BLOCKING_FOLDER_CODES = {'SOF_CONTAINS_PRICING', 'LEGACY_REFERENCE_REMAINS', 'IDENTIFICATION_INCONSISTENT',
-                         'TEMPLATE_UPDATE_FAILED', 'VALIDITY_MISMATCH'}
+                         'TEMPLATE_UPDATE_FAILED', 'VALIDITY_MISMATCH', 'TEMPLATE_ANCHOR_MISSING'}
 
 
 def folder_blockers(actor, quote):

@@ -60,6 +60,17 @@ def refresh_opportunity_analysis(sender, instance, signal=None, raw=False, creat
             from .opportunity_analysis import authority, mark_dirty, request_analysis
             from .opportunity_workspace import _actor
             try:
+                if sender is OpportunityWorkspaceUpload:
+                    # The Technical Proposal folder's templates and write-back output are not sources;
+                    # section evidence filed there is. Its path is set in the upload's transaction,
+                    # after this signal, so the stored row decides.
+                    from .proposal_engine_service import in_technical_proposal_folder
+                    from .proposal_evidence import is_company_evidence
+                    stored = OpportunityWorkspaceUpload.objects.filter(pk=instance.pk).select_related(
+                        'subfolder__parent__parent').first() or instance
+                    if (stored.folder_key == 'proposal' and not is_company_evidence(stored.folder_key, stored.source_path)
+                            and in_technical_proposal_folder(stored)):
+                        return
                 mark_dirty(opportunity_id)
                 if sender is OpportunityWorkspaceUpload and instance.actor_id:
                     upload = OpportunityWorkspaceUpload.objects.filter(pk=instance.pk, status='ready').filter(

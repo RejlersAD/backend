@@ -299,9 +299,11 @@ def operation_action(request, view):
                              'technical_proposal_workspace_plan': 'read',
                              'technical_proposal_workspace_job': 'read',
                              'technical_proposal_workspace_evidence_remove': 'update',
+                             'technical_proposal_workspace_evidence_include': 'update',
                              'technical_proposal_workspace_section_content': 'update',
                              'technical_proposal_workspace_layout': 'update'}
-        if operation in ('technical_proposal_workspace_evidence', 'technical_proposal_workspace_folder_update'):
+        if operation in ('technical_proposal_workspace_evidence', 'technical_proposal_workspace_folder_update',
+                         'technical_proposal_workspace_folder_source'):
             # Listing evidence / previewing the folder update reads the proposal; uploading or
             # storing updated template files changes it (and the opportunity documents).
             return 'read' if method in ('GET', 'HEAD') else 'update'

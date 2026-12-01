@@ -3,20 +3,23 @@
 At generation the selected tender documents are searched for COMPANY-issued figures
 (proposal_engine.figures). Each chosen figure is rendered once, exactly as issued, and kept as a
 private PNG in the opportunity's Internal folder under ``Proposal figures/``, so reviewer edits
-re-render the proposal without tender access. A version stores only references (file id,
-tender file, page, caption); removing a figure is a normal reviewer edit.
+re-render the proposal without tender access. The PNGs are kept in private storage outside the
+opportunity folders (like the proposal's Word master), so no extracted image appears among the
+bid's documents. A version stores only references (file id, tender file, page, caption);
+removing a figure is a normal reviewer edit. Figures stored by earlier builds as Internal files
+(``radai-`` ids) still render.
 """
 from __future__ import annotations
 
 import hashlib
 import tempfile
-import uuid
 from pathlib import Path, PurePosixPath
 
 from django.core.files.base import ContentFile
 
-FIGURE_FOLDER = 'internal'
+FIGURE_FOLDER = 'internal'          # earlier builds only
 FIGURE_PREFIX = 'Proposal figures/'
+STORE_ID = 'figure:'
 MAX_TENDER_FILE_BYTES = 80 * 1024 * 1024
 MAX_SCANNED_FILES = 200
 
@@ -92,44 +95,53 @@ def tender_figures(quote, actor, sources, packages):
     return stored, findings
 
 
-def _store(quote, actor, figure, data):
-    """The figure's PNG as a private Internal file, reused when the same figure is stored."""
-    from .document_versions import current_uploads
-    from .models import OpportunityWorkspaceUpload
-    from .private_attachments import upload_private_file
+def _store_dir(deal):
+    return f'proposal-figures/{deal.pk}/'
 
-    path = f"{FIGURE_PREFIX}{figure['id']}.png"
+
+def _store(quote, actor, figure, data):
+    """The figure's PNG in private storage (not an opportunity document); reused when unchanged."""
+    from .private_attachments import _storage
+
+    storage, _ = _storage()
     digest = hashlib.sha256(data).hexdigest()
-    existing = current_uploads(OpportunityWorkspaceUpload.objects.filter(
-        workspace__opportunity=quote.deal, provider='radai', folder_key=FIGURE_FOLDER, status='ready',
-        source_path=path)).first()
-    if existing and existing.sha256 == digest:
-        return f'radai-{existing.pk}'
-    request_id = uuid.uuid5(uuid.NAMESPACE_URL, f'radai-figure:{quote.deal.pk}:{figure["id"]}:{digest}')
-    result, _ = upload_private_file(quote.deal, actor, FIGURE_FOLDER,
-                                    ContentFile(data, name=f"{figure['id']}.png"), request_id)
-    OpportunityWorkspaceUpload.objects.filter(pk=result['id'].removeprefix('radai-')).update(source_path=path)
-    return result['id']
+    name = f"{_store_dir(quote.deal)}{figure['id']}-{digest[:16]}.png"
+    if not storage.exists(name):
+        name = storage.save(name, ContentFile(data))
+    return STORE_ID + name
 
 
 def figure_images(deal, blocks_by_section, directory):
     """{figure_id: local PNG path} for the figure blocks of a render (no tender access)."""
     from .models import OpportunityWorkspaceUpload
+    from .private_attachments import _storage
     from .proposal_evidence import materialize
 
-    wanted = {}
+    wanted, stored = {}, {}
     for blocks in blocks_by_section:
         for block in blocks or []:
-            if block.get('type') == 'figure' and str(block.get('file_id') or '').startswith('radai-'):
-                wanted[block['file_id'].removeprefix('radai-')] = block['figure_id']
-    if not wanted:
-        return {}
-    uploads = OpportunityWorkspaceUpload.objects.filter(
-        pk__in=list(wanted), workspace__opportunity=deal, folder_key=FIGURE_FOLDER, provider='radai', status='ready',
-        source_path__startswith=FIGURE_PREFIX)
+            file_id = str(block.get('file_id') or '') if block.get('type') == 'figure' else ''
+            if file_id.startswith('radai-'):
+                wanted[file_id.removeprefix('radai-')] = block['figure_id']
+            elif file_id.startswith(STORE_ID + _store_dir(deal)):   # only this opportunity's figures
+                stored[file_id.removeprefix(STORE_ID)] = block['figure_id']
     paths = {}
-    for upload in uploads:
-        paths[wanted[str(upload.pk)]] = materialize([upload], Path(directory) / 'figures' / str(upload.pk))[0]
+    if stored:
+        storage, _ = _storage()
+        for name, figure_id in stored.items():
+            if '..' in name or not storage.exists(name):
+                continue
+            target = Path(directory) / 'figures' / PurePosixPath(name).name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with storage.open(name, 'rb') as source:
+                target.write_bytes(source.read())
+            paths[figure_id] = target
+    if wanted:
+        uploads = OpportunityWorkspaceUpload.objects.filter(
+            pk__in=list(wanted), workspace__opportunity=deal, folder_key=FIGURE_FOLDER, provider='radai',
+            status='ready', source_path__startswith=FIGURE_PREFIX)
+        for upload in uploads:
+            paths[wanted[str(upload.pk)]] = materialize([upload], Path(directory) / 'figures' / str(upload.pk))[0]
     return paths
 
 

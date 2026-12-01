@@ -34,6 +34,8 @@ def main(argv=None):
     update.add_argument('--rft-title', help='tender title of the bid being produced')
     update.add_argument('--client', help='client as named in the tender')
     update.add_argument('--validity-days', help='offer validity required by the tender (latest bulletin)')
+    update.add_argument('--draft', help='JSON of a proposal version (content with sections) whose drafted '
+                                        'parts are written back at the configured anchors')
     update.add_argument('--deliverables', help='JSON file of drafted deliverable packages '
                                                '([{"title", "rows": [{"kind", "title", "remarks"}]}])')
     args = parser.parse_args(argv)
@@ -51,8 +53,17 @@ def main(argv=None):
             import json
             with open(args.deliverables, encoding='utf-8') as handle:
                 deliverables = json.load(handle)
+        sections = None
+        if args.draft:
+            import json
+            with open(args.draft, encoding='utf-8') as handle:
+                draft = json.load(handle)
+            sections = draft.get('sections') if isinstance(draft, dict) else draft
+            if deliverables is None:
+                from .registers import deliverable_packages
+                deliverables = deliverable_packages([b for s in sections for b in s.get('blocks') or []]) or None
         report = update_proposal_folder(args.source, args.out, {k: v for k, v in new.items() if v},
-                                        config_path=args.config, deliverables=deliverables)
+                                        config_path=args.config, deliverables=deliverables, sections=sections)
         statuses = {}
         for item in report['files']:
             statuses[item['status']] = statuses.get(item['status'], 0) + 1

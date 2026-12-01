@@ -562,3 +562,73 @@ class OpportunityAnalysisTests(TestCase):
         self.assertEqual(self.api.post(self.url, {'sources': ['foreign-upload']}, format='json').status_code, 400)
         self.assertEqual(self.api.get(self.url + 'sources/?offset=-2').status_code, 400)
         self.assertFalse(Report.objects.exists())
+
+
+class ProposalEvidenceAnalysisTests(TestCase):
+    """DEC-TP-001: company evidence enclosed in a proposal section is analysed and joins the saved
+    document selection automatically; the Technical Proposal folder's templates are not sources."""
+
+    def setUp(self):
+        self.actor = get_user_model().objects.create_user(username='evidence-owner', email='evidence-owner@example.test')
+        grant_sales_actions(self.actor, 'sales', 'sales_opportunities', 'sales_clients')
+        client = Client.objects.create(client_code='EVIDENCE', company_name='Example Energy', account_manager=self.actor)
+        self.deal = Deal.objects.create(deal_code='Q-EVIDENCE', deal_name='Inspection tender', client=client,
+                                        owner=self.actor, stage='qualified')
+        self.workspace = OpportunityWorkspace.objects.create(opportunity=self.deal)
+
+    def upload(self, name, sha, **fields):
+        fields = {'folder_key': 'tender', **fields}
+        return OpportunityWorkspaceUpload.objects.create(workspace=self.workspace, request_id=uuid4(),
+            actor=self.actor, name=name, size=10, sha256=sha, provider='radai', status='ready', **fields)
+
+    def technical_proposal_folder(self, topic):
+        from apps.sales.workspace_models import OpportunityFolder
+        root = OpportunityFolder.objects.create(workspace=self.workspace, folder_key='proposal',
+                                                name='2. Technical Proposal', normalized_name='2. technical proposal')
+        return OpportunityFolder.objects.create(workspace=self.workspace, folder_key='proposal', parent=root,
+                                                name=topic, normalized_name=topic.lower())
+
+    def test_templates_are_not_sources_but_section_evidence_is(self):
+        from django.db import transaction
+
+        with self.captureOnCommitCallbacks(execute=True):
+            tender = self.upload('scope.txt', 'a' * 64)
+        Report.objects.filter(opportunity=self.deal).update(dirty=False, status='ready')
+        folder = self.technical_proposal_folder('Relevant Project References')
+        with self.captureOnCommitCallbacks(execute=True):   # a template the folder update writes into
+            self.upload('Relevant Project References.docx', 'b' * 64, folder_key='proposal', subfolder=folder)
+        self.assertFalse(Report.objects.get(opportunity=self.deal).dirty)
+        with self.captureOnCommitCallbacks(execute=True):
+            with transaction.atomic():   # as add_evidence: the path is set after the upload is saved
+                evidence = self.upload('Project references.pdf', 'c' * 64, folder_key='proposal', subfolder=folder)
+                OpportunityWorkspaceUpload.objects.filter(pk=evidence.pk).update(
+                    source_path='Proposal evidence/experience/Project references.pdf')
+        self.assertTrue(Report.objects.get(opportunity=self.deal).dirty)
+        keys = [item['key'] for item in inventory(self.deal, self.actor)]
+        self.assertEqual(keys, ['upload:' + str(tender.pk), 'upload:' + str(evidence.pk)])
+
+    def test_saved_selection_follows_new_versions_and_adds_evidence(self):
+        from apps.sales.proposal_workspace_models import OpportunityProposalSourceSelection
+        from apps.sales.proposal_workspace_service import carry_selection
+
+        old = self.upload('scope.txt', 'a' * 64)
+        skipped = self.upload('old letter.txt', 'b' * 64, folder_key='correspondence')
+        selection = OpportunityProposalSourceSelection.objects.create(
+            opportunity=self.deal, actor=self.actor, source_keys=['upload:' + str(old.pk)], expected_snapshot='before')
+        new = self.upload('scope.txt', 'c' * 64, version_number=2)
+        document = OpportunityDocument.objects.create(id=uuid4(), workspace=self.workspace, folder_key='tender',
+                                                      name='scope.txt', normalized_name='scope.txt',
+                                                      root_upload=old, head_upload=new)
+        OpportunityWorkspaceUpload.objects.filter(pk__in=[old.pk, new.pk]).update(document=document)
+        evidence = self.upload('Project references.pdf', 'd' * 64, folder_key='proposal',
+                               source_path='Proposal evidence/experience/Project references.pdf')
+        report = Report.objects.create(opportunity=self.deal, requested_by=self.actor, snapshot='after')
+        for row in (new, skipped, evidence):
+            Source.objects.create(report=report, source_key='upload:' + str(row.pk), identity=str(row.pk),
+                                  metadata={'folder': row.folder_key, 'source_path': row.source_path or row.name})
+        self.assertTrue(carry_selection(selection, report))
+        selection.refresh_from_db()
+        self.assertEqual(selection.expected_snapshot, 'after')
+        self.assertIn('upload:' + str(evidence.pk), selection.source_keys)
+        self.assertNotIn('upload:' + str(skipped.pk), selection.source_keys)   # left unselected
+        self.assertIn('upload:' + str(new.pk), selection.source_keys)   # the selected file's new version

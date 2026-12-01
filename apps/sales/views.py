@@ -1601,9 +1601,11 @@ class QuoteViewSet(viewsets.ModelViewSet):
         from .proposal_engine_service import engine_enabled, request_build
         from .proposal_workspace_service import generate_workspace
         if engine_enabled():
-            if request.data not in ({}, None):
-                raise ValidationError({'detail': 'Generate the proposal from the explicit saved source selection.'})
-            job, _ = request_build(request.user, pk)
+            data = request.data if isinstance(request.data, dict) else {}
+            if request.data not in ({}, None) and (set(data) != {'author'} or data['author'] not in ('ai', 'deterministic')):
+                raise ValidationError({'detail': 'Generate from the saved source selection; author may be "ai" or '
+                                                 '"deterministic" (no AI).'})
+            job, _ = request_build(request.user, pk, author=data.get('author') or '')
             return Response({'job': job}, status=status.HTTP_202_ACCEPTED,
                             headers={'Cache-Control': 'no-store, private'})
         return Response(
@@ -1663,11 +1665,48 @@ class QuoteViewSet(viewsets.ModelViewSet):
         result, created = add_evidence(request.user, pk, section_key, request.FILES['file'], request_id)
         return Response(result, status=201 if created else 200, headers=headers)
 
+    @action(detail=True, methods=['post'], url_path=r'workspace/evidence-include/(?P<section_key>[a-z_]+)')
+    def technical_proposal_workspace_evidence_include(self, request, pk=None, section_key=None):
+        """File the section's evidence in its Technical Proposal topic folder and refresh the analysis
+        so it joins the tender document selection (DEC-TP-001)."""
+        from .proposal_evidence import include_evidence
+        if set(request.data) - {'request_id'}:
+            raise ValidationError({'detail': 'Only request_id is accepted.'})
+        request_id = serializers.UUIDField().run_validation(request.data.get('request_id'))
+        return Response(include_evidence(request.user, pk, section_key, request_id),
+                        headers={'Cache-Control': 'no-store, private'})
+
     @action(detail=True, methods=['delete'], url_path=r'workspace/evidence/(?P<section_key>[a-z_]+)/(?P<file_id>[^/]+)')
     def technical_proposal_workspace_evidence_remove(self, request, pk=None, section_key=None, file_id=None):
         from .proposal_evidence import remove_evidence
         return Response(remove_evidence(request.user, pk, section_key, file_id),
                         headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['get', 'post'], url_path='workspace/folder-source')
+    def technical_proposal_workspace_folder_source(self, request, pk=None):
+        """Start this bid's Technical Proposal folder from a past bid (Thomas layout): GET lists, POST copies."""
+        from .proposal_folder_copy import copy_from_bid, copy_from_zip, folder_source
+        headers = {'Cache-Control': 'no-store, private'}
+        if request.method == 'GET':
+            return Response(folder_source(request.user, pk), headers=headers)
+        request_id = serializers.UUIDField().run_validation(request.data.get('request_id'))
+        if request.FILES:   # a past bid's folder uploaded as a ZIP
+            if set(request.data) - {'file', 'request_id'} or len(request.FILES.getlist('file')) != 1:
+                raise ValidationError({'detail': 'Upload one ZIP file and its request_id.'})
+            return Response(copy_from_zip(request.user, pk, request.FILES['file'], request_id), status=201,
+                            headers=headers)
+        if set(request.data) == {'template', 'request_id'} and request.data.get('template') == 'rejlers':
+            from .proposal_folder_copy import create_default_folder
+            from .proposal_workspace_service import _quote
+            quote = _quote(request.user, pk, write=True)
+            created = create_default_folder(request.user, quote, request_id)
+            if created is None:
+                raise ValidationError({'folder': 'This bid already has a Technical Proposal folder.'})
+            return Response(created, status=201, headers=headers)
+        if set(request.data) != {'source_deal_id', 'request_id'}:
+            raise ValidationError({'detail': 'Provide source_deal_id, template "rejlers" or a ZIP file, and request_id.'})
+        source = serializers.UUIDField().run_validation(request.data.get('source_deal_id'))
+        return Response(copy_from_bid(request.user, pk, source, request_id), status=201, headers=headers)
 
     @action(detail=True, methods=['get', 'post'], url_path='workspace/folder-update')
     def technical_proposal_workspace_folder_update(self, request, pk=None):
