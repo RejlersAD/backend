@@ -37,9 +37,11 @@ def refresh_opportunity_analysis(sender, instance, signal=None, raw=False, creat
         return
     if sender is OpportunityWorkspaceUpload and signal is post_delete and instance.status != 'ready':
         return
-    if sender is OpportunityWorkspaceUpload:
+    if sender is OpportunityWorkspaceUpload and signal is post_delete:
         from .proposal_engine_service import is_generated_output
-        if is_generated_output(instance.folder_key, instance.name):
+        from .proposal_evidence import is_company_evidence
+        if (is_generated_output(instance.folder_key, instance.name, instance)
+                and not is_company_evidence(instance.folder_key, instance.source_path)):
             return  # generated proposal outputs never change the analysed sources
     if sender is OpportunityWorkspaceUpload and signal is post_save:
         previous = getattr(instance, '_analysis_previous', None)
@@ -60,6 +62,7 @@ def refresh_opportunity_analysis(sender, instance, signal=None, raw=False, creat
             from .opportunity_analysis import authority, mark_dirty, request_analysis
             from .opportunity_workspace import _actor
             try:
+                company_evidence = False
                 if sender is OpportunityWorkspaceUpload:
                     # The Technical Proposal folder's templates and write-back output are not sources;
                     # section evidence filed there is. Its path is set in the upload's transaction,
@@ -68,10 +71,15 @@ def refresh_opportunity_analysis(sender, instance, signal=None, raw=False, creat
                     from .proposal_evidence import is_company_evidence
                     stored = OpportunityWorkspaceUpload.objects.filter(pk=instance.pk).select_related(
                         'subfolder__parent__parent').first() or instance
-                    if (stored.folder_key == 'proposal' and not is_company_evidence(stored.folder_key, stored.source_path)
-                            and in_technical_proposal_folder(stored)):
-                        return
+                    company_evidence = is_company_evidence(stored.folder_key, stored.source_path)
+                    if stored.folder_key == 'proposal' and in_technical_proposal_folder(stored):
+                        if not company_evidence:
+                            return
                 mark_dirty(opportunity_id)
+                # Evidence becomes an analysis source only when the reviewer explicitly uses
+                # "Add evidence to the PDF"; that command requests the analysis after upload.
+                if company_evidence:
+                    return
                 if sender is OpportunityWorkspaceUpload and instance.actor_id:
                     upload = OpportunityWorkspaceUpload.objects.filter(pk=instance.pk, status='ready').filter(
                         Q(document__isnull=True) | Q(document__head_upload_id=F('pk'))).first()
