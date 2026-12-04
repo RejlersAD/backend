@@ -41,10 +41,43 @@ class ScanContractTests(TestCase):
         chunk = source.chunks.get()
         chunk.claims = oa._chunk_evidence(chunk, source)
         chunk.save()
-        self.assertEqual(chunk.claims['v'], oa.VERSION)
+        self.assertEqual(chunk.claims['v'], oa.CHUNK_RULES)
+        self.assertTrue(chunk.claims['clauses'])
         with patch.object(oa, 'extract_opportunity_evidence', side_effect=AssertionError('rules ran twice')):
             compiled = oa._compile(self.report)
         self.assertEqual(compiled['evidence_debug'][0]['evidence_extracted'], len(chunk.claims['extracted']))
+
+    def test_report_groups_carry_the_document_role(self):
+        self.source('Q-ENGINE-eoi.pdf', [('Page 1', SCOPE)], folder='correspondence')
+        self.source('Scope of Work.pdf', [('Page 1', SCOPE)], folder='tender')
+        roles = [(group['role'], group['role_rule']) for group in
+                 load_evidence_debug(oa._compile(self.report), chunk_text=False)]
+        self.assertEqual(roles, [('own_document', 'role.own_reference_in_name'), ('scope', 'role.name.scope')])
+
+    def test_deadline_fields_are_sourced_and_own_documents_ignored(self):
+        due = 'Submission is due by 29.11.2026 at 10 PM GST.'
+        tender = self.source('Instructions to Bidders.pdf', [('Page 4', f'Bid preparation\n{due}')], folder='tender')
+        self.source('Q-ENGINE-eoi.pdf', [('Page 1', 'Submission due 01.12.2026.')], folder='correspondence')
+        self.source('forward.msg', [('Message 2 of 2', f'Dear Bidder,\n{due}')],
+                    ingest={'messages': [{'location': 'Message 2 of 2'}]})
+        field = oa._compile(self.report)['engine']['fields']['submission_deadline']
+        self.assertEqual((field['status'], field['selected']),
+                         ('agreed', {'date': '2026-11-29', 'time': '22:00', 'zone': 'Asia/Dubai'}))
+        self.assertEqual(field['candidates_total'], 2)
+        source = field['candidates'][0]['source']
+        self.assertEqual((source['source_id'], source['location'], source['role']),
+                         (tender.pk, 'Page 4', 'instructions'))
+        chunk = Chunk.objects.get(pk=source['chunk_id'])
+        self.assertEqual(chunk.text[source['start']:source['end']], '29.11.2026 at 10 PM GST')
+        self.assertIn('deadline.submission', field['candidates'][0]['rule_ids'])
+
+    def test_differing_deadlines_are_a_conflict_not_a_choice(self):
+        self.source('ITB.pdf', [('Page 1', 'Offers are due on 29.11.2026.')], folder='tender')
+        self.source('Addendum 1.pdf', [('Page 1', 'The closing date is extended; offers are due on 06.12.2026.')],
+                    folder='tender')
+        field = oa._compile(self.report)['engine']['fields']['submission_deadline']
+        self.assertEqual((field['status'], field['selected']), ('conflict', None))
+        self.assertEqual([value['date'] for value in field['values']], ['2026-11-29', '2026-12-06'])
 
     def test_stale_or_missing_cache_is_recomputed(self):
         source = self.source('scope.pdf', [('Page 1', SCOPE)])
@@ -57,10 +90,11 @@ class ScanContractTests(TestCase):
         source = self.source('scope.pdf', [('Page 1', SCOPE), ('Page 2', 'Second page')])
         compiled = oa._compile(self.report)
         stored = compiled['evidence_debug'][0]['chunks']
-        self.assertEqual([set(item) for item in stored], [{'id', 'location', 'chars'}] * 2)
+        self.assertEqual([set(item) for item in stored], [{'id', 'chars'}] * 2)
         self.assertEqual(stored[0]['chars'], len(SCOPE))
         loaded = load_evidence_debug(compiled)
-        self.assertEqual([item['text'] for item in loaded[0]['chunks']], [SCOPE, 'Second page'])
+        self.assertEqual([(item['location'], item['text']) for item in loaded[0]['chunks']],
+                         [('Page 1', SCOPE), ('Page 2', 'Second page')])
         self.assertNotIn('text', compiled['evidence_debug'][0]['chunks'][0])  # stored result is not modified
         self.assertEqual(source.chunks.count(), 2)
 
@@ -75,19 +109,47 @@ class ScanContractTests(TestCase):
         stored = compiled['evidence_debug'][0]['extracted']
         self.assertTrue(stored)
         for claim in stored:
-            self.assertFalse({'excerpt', 'name', 'source_name', 'source_id', 'file_id', 'reason'} & set(claim))
+            self.assertFalse({'text', 'excerpt', 'name', 'source_name', 'source_id', 'file_id', 'reason', 'status'}
+                             & set(claim))
+            self.assertTrue(compiled['evidence_values']['text'][claim['text_ref']].strip())
+        group = compiled['evidence_debug'][0]
+        self.assertNotIn('document_discovered', group)  # defaults are not stored
+        self.assertTrue(load_evidence_debug(compiled, chunk_text=False)[0]['document_discovered'])
         loaded = load_evidence_debug(compiled, chunk_text=False)[0]['extracted'][0]
         self.assertEqual(loaded['excerpt'], loaded['text'])
         self.assertEqual((loaded['name'], loaded['source_id'], loaded['file_id'], loaded['folder']),
                          ('scope.pdf', source.pk, 'f-1', 'tender'))
         self.assertEqual(loaded['source_location'], 'Page 1')
         self.assertTrue(loaded['reason'])
+        self.assertEqual(loaded['status'], 'likely')
+
+    def test_stored_form_restores_every_field(self):
+        from apps.sales.evidence.stored_evidence import StoredForm
+
+        group = {'source_id': 7, 'source_key': 'upload:7', 'source_name': 'scope.pdf', 'provider': 'radai',
+                 'document_discovered': True, 'document_parsed': True, 'sections_identified': [],
+                 'evidence_extracted': 2, 'evidence_rejected': 0, 'evidence_unresolved': 2, 'evidence_verified': 0,
+                 'rejected': [], 'parse_status': 'ready', 'parse_reason': '', 'chunks': [{'id': 1, 'chars': 9}],
+                 'file_id': 'f-7', 'folder': 'tender'}
+        claims = [{'kind': 'deadline', 'text': 'Submit by 29/11/2026', 'excerpt': 'Submit by 29/11/2026',
+                   'date': '2026-11-29', 'status': 'likely', 'confidence': 86.0, 'reason': 'Date rule',
+                   'location': 'Page 1', 'source_location': 'Page 1', 'source_id': 7, 'name': 'scope.pdf',
+                   'source_name': 'scope.pdf', 'file_id': 'f-7', 'folder': 'tender', 'evidence_type': 'deadline'},
+                  {'kind': 'risk', 'text': 'Liquidated damages apply', 'excerpt': 'Clause 13: Liquidated damages apply',
+                   'date': '', 'status': 'conflict', 'confidence': 70.0, 'reason': 'Date rule',
+                   'location': 'Page 2', 'source_location': 'Annex', 'source_id': 7, 'name': 'scope.pdf',
+                   'source_name': 'scope.pdf', 'file_id': 'f-7', 'folder': 'tender'}]
+        form = StoredForm()
+        stored = form.group({**group, 'extracted': [form.claim(claim, group) for claim in claims]})
+        self.assertEqual(form.values['reason'], ['Date rule'])
+        loaded = load_evidence_debug({'evidence_debug': [stored], 'evidence_values': form.values}, chunk_text=False)[0]
+        self.assertEqual(loaded, {**group, 'extracted': claims})
 
     def test_rejected_candidates_are_capped_but_counted(self):
         source = self.source('scope.pdf', [('Page 1', SCOPE)])
         chunk = source.chunks.get()
         rejected = [{'text': f'candidate {index}'} for index in range(oa.REJECTED_KEPT * 3)]  # 150 found
-        chunk.claims = {'v': oa.VERSION, 'extracted': [], 'rejected': rejected[:oa.REJECTED_KEPT],
+        chunk.claims = {'v': oa.CHUNK_RULES, 'extracted': [], 'rejected': rejected[:oa.REJECTED_KEPT],
                         'rejected_total': len(rejected), 'sections': []}
         chunk.save()
         diagnostics = oa._compile(self.report)['evidence_debug'][0]

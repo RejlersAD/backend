@@ -18,12 +18,14 @@ from rest_framework.exceptions import PermissionDenied
 from apps.rbac.action_policy import module_action_allowed
 from .analysis_content import CHUNK_CHARS, document_references, extract_analysis_chunks
 from .analysis_engine.ingest import read_document
+from .analysis_engine.fields import deadline_fields
+from .analysis_engine.segment import document_role, segment
 from .analysis_models import OpportunityAnalysis as Report, OpportunityAnalysisSource as Source, OpportunityAnalysisChunk as Chunk
 from .email_permissions import visible_email_intakes
 from .evidence.evidence_engine import (build_unified_evidence, document_evidence_records,
                                        email_evidence_records, resolved_value)
 from .evidence.revision_detector import revision_metadata
-from .evidence.stored_evidence import compact_claim, load_evidence_debug
+from .evidence.stored_evidence import StoredForm, load_evidence_debug
 from .evidence.opportunity_evidence import extract_opportunity_evidence
 from .evidence.tender_evaluator import build_tender_evaluation
 from .models import Deal, OpportunityWorkspaceUpload
@@ -352,13 +354,13 @@ def analysis_projection(deal, actor, offset=None):
             'rationale': evaluation['decision']['decision_rationale'],
             'tender_evaluation': evaluation,
         }}
-    if admin_diagnostics and isinstance(projected_result, dict) and 'evidence_reasons' in projected_result:
+    if admin_diagnostics and isinstance(projected_result, dict) and 'evidence_values' in projected_result:
         # Administrators see the full claim rows, as before the stored form was compacted.
         projected_result = {**projected_result,
                             'evidence_debug': load_evidence_debug(projected_result, chunk_text=False)}
     if not admin_diagnostics and isinstance(projected_result, dict):
         projected_result = {key: value for key, value in projected_result.items()
-                            if key not in {'evidence_debug', 'unified_evidence', 'evidence_reasons'}}
+                            if key not in {'evidence_debug', 'unified_evidence', 'evidence_values'}}
         review = projected_result.get('manager_review')
         if isinstance(review, dict):
             review = {key: value for key, value in review.items() if key not in {'coverage', 'review_note'}}
@@ -471,22 +473,56 @@ def _extract_source(source, deal, actor):
 
 
 REJECTED_KEPT = 50  # rejected candidates kept per chunk; totals are always counted
-REPORT_REJECTED_KEPT = 10  # per source in the stored report (diagnostics only)
+REPORT_REJECTED_KEPT = 3  # examples per source in the stored report (administrator diagnostics only)
+# Key of the per-chunk rules cache: a rules change re-runs the rules without re-reading the files.
+CHUNK_RULES = f'{VERSION}+segment-1+fields-1'
 
 
 def _chunk_evidence(chunk, source):
     """Rules output for one chunk: cached in chunk.claims by the chunk step, computed when absent."""
     cached = chunk.claims if isinstance(chunk.claims, dict) else {}
-    if cached.get('v') == VERSION:
+    if cached.get('v') == CHUNK_RULES:
         return cached
     text = chunk.text
     if not text:
-        return {'v': VERSION, 'extracted': [], 'rejected': [], 'rejected_total': 0, 'sections': []}
+        return {'v': CHUNK_RULES, 'extracted': [], 'rejected': [], 'rejected_total': 0, 'sections': [], 'clauses': [], 'fields': []}
     parsed = extract_opportunity_evidence(text, source_id=source.pk,
                                           source_name=source.metadata.get('name', 'Unknown source'),
                                           source_location=chunk.location)
-    return {'v': VERSION, 'extracted': parsed['extracted'], 'rejected': parsed['rejected'][:REJECTED_KEPT],
-            'rejected_total': len(parsed['rejected']), 'sections': parsed['sections_identified']}
+    return {'v': CHUNK_RULES, 'extracted': parsed['extracted'], 'rejected': parsed['rejected'][:REJECTED_KEPT],
+            'rejected_total': len(parsed['rejected']), 'sections': parsed['sections_identified'],
+            'clauses': segment(chunk.location, text),  # spans of this chunk's text, with categories
+            'fields': deadline_fields(text)}
+
+
+# Roles whose dates are not tender facts: the bidder's own documents and internal notes.
+NOT_TENDER_EVIDENCE = {'own_document', 'internal'}
+FIELD_CANDIDATES_KEPT = 10
+
+
+def _field_candidate(found, source, chunk, group):
+    """One located value: what was found, where (source reference) and by which rules."""
+    return {'date': found['date'], 'time': found['time'], 'zone': found['zone'],
+            'day_first_assumed': found['day_first_assumed'],
+            'rule_ids': [found['rule_id'], found['field_rule']] + ([found['time_rule']] if found['time_rule'] else []),
+            'source': {'source_id': source.pk, 'name': group['source_name'], 'location': chunk.location,
+                       'chunk_id': chunk.pk, 'start': found['start'], 'end': found['end'],
+                       'excerpt': found['context'][:300], 'role': group['role']}}
+
+
+def _field_summary(candidates):
+    """All located values of one field; `selected` only when every candidate agrees."""
+    values = sorted({(item['date'], item['time']) for item in candidates})
+    timed = {value for value in values if value[1]}
+    dates = {value[0] for value in values}
+    # One date, given with and without a time, is one value: keep the timed reading.
+    agreed = len(dates) == 1 and len(timed) <= 1
+    selected = (max(values, key=lambda value: bool(value[1])) if agreed else None)
+    return {'status': 'agreed' if agreed else 'conflict', 'rule_id': 'field.all_candidates_agree' if agreed else 'field.candidates_differ',
+            'selected': {'date': selected[0], 'time': selected[1],
+                         'zone': next((item['zone'] for item in candidates if item['zone']), '')} if selected else None,
+            'values': [{'date': date, 'time': time} for date, time in values],
+            'candidates': candidates[:FIELD_CANDIDATES_KEPT], 'candidates_total': len(candidates)}
 
 
 def _is_email_source(source):
@@ -527,14 +563,15 @@ def _compile(report):
     deadline_order = lambda item: (0 if item['date'] and item['date'] >= today else 1 if item['date'] else 2, item['date'])
     sources = report.sources.order_by('id')
     seen = set()
-    source_diagnostics, reasons = [], []
+    source_diagnostics, stored, field_candidates = [], StoredForm(), defaultdict(list)
+    own_reference = Deal.objects.filter(pk=report.opportunity_id).values_list('deal_code', flat=True).first() or ''
     for source in sources:
         label = {'source_id': source.pk, 'name': source.metadata['name']}
         if source.metadata.get('sha256'):
             identical[source.metadata['sha256']].append(label)
         for ref in source.references:
             refs[ref.upper()].append(label)
-        # Text stays in the chunk rows: the report stores references ({id, location, chars}).
+        # Text stays in the chunk rows: the report stores references ({id, chars}).
         chunks = list(source.chunks.order_by('ordinal').annotate(chars=Length('text')).defer('text'))
         diagnostics = {'source_id': source.pk, 'source_key': source.source_key,
                        'source_name': source.metadata.get('name', 'Unknown source'),
@@ -544,18 +581,24 @@ def _compile(report):
                        'evidence_unresolved': 0, 'evidence_verified': 0, 'extracted': [], 'rejected': [],
                        'parse_status': source.status, 'parse_reason': source.diagnostic or '', 'chunks': [],
                        'file_id': source.metadata.get('file_id'), 'folder': source.metadata.get('folder')}
+        diagnostics['role'], diagnostics['role_rule'] = document_role(
+            source.metadata.get('name', ''), source.metadata.get('folder', ''), own_reference,
+            has_messages=bool((source.metadata.get('ingest') or {}).get('messages')))
         for chunk in chunks:
-            diagnostics['chunks'].append({'id': chunk.pk, 'location': chunk.location, 'chars': chunk.chars or 0})
+            diagnostics['chunks'].append({'id': chunk.pk, 'chars': chunk.chars or 0})
             parsed = _chunk_evidence(chunk, source)
             diagnostics['sections_identified'].extend(parsed['sections'])
             room = REPORT_REJECTED_KEPT - len(diagnostics['rejected'])
             diagnostics['rejected'].extend(parsed['rejected'][:max(0, room)])
             diagnostics['evidence_rejected'] += parsed.get('rejected_total', len(parsed['rejected']))
+            if diagnostics['role'] not in NOT_TENDER_EVIDENCE:
+                for found in parsed.get('fields', []):
+                    field_candidates[found['field']].append(_field_candidate(found, source, chunk, diagnostics))
             for claim in parsed['extracted']:
                 claim = {**claim, 'excerpt': claim['excerpt'], 'location': chunk.location,
                          'source_id': source.pk, 'name': source.metadata.get('name', 'Unknown source'),
                          'file_id': source.metadata.get('file_id'), 'folder': source.metadata.get('folder')}
-                diagnostics['extracted'].append(compact_claim(claim, diagnostics, reasons))
+                diagnostics['extracted'].append(stored.claim(claim, diagnostics))
                 diagnostics['evidence_extracted'] += 1
                 diagnostics['evidence_unresolved'] += 1
                 key = digest((claim['kind'], claim['text'], claim.get('date', '')))
@@ -569,8 +612,10 @@ def _compile(report):
                 if len(sections[kind]) < 12 or kind == 'deadline':
                     sections[kind].append(claim)
         diagnostics['sections_identified'] = list(dict.fromkeys(diagnostics['sections_identified']))
-        source_diagnostics.append(diagnostics)
+        source_diagnostics.append(stored.group(diagnostics))
     sections['deadline'].sort(key=deadline_order)
+    engine = {'fields': {field: _field_summary(values) for field, values in field_candidates.items()},
+              'roles': dict(Counter(group.get('role', 'other') for group in source_diagnostics))}
     relationships = [{'kind': 'shared_reference', 'reference': key, 'sources': values}
                      for key, values in refs.items() if len(values) > 1]
     relationships.extend({'kind': 'identical_content', 'reference': 'Same file content', 'sources': values}
@@ -616,7 +661,7 @@ def _compile(report):
             'item_counts': item_counts,
             'relationships': relationships[:50], 'deadline_dates': dates,
             'unified_evidence': unified_evidence,
-            'evidence_debug': source_diagnostics, 'evidence_reasons': reasons,
+            'evidence_debug': source_diagnostics, 'evidence_values': stored.values, 'engine': engine,
             'review_note': 'Rules-based findings and recommendations require management review. Source excerpts support traceability, '
                            'not legal interpretation or approval. Multiple dates may refer to different milestones.'}
 
