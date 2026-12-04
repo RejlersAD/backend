@@ -172,6 +172,8 @@ def carry_selection(selection, report):
     from .proposal_evidence import EVIDENCE_PREFIX
 
     available = {source.source_key: source.metadata or {} for source in report.sources.all()}
+    # Files that cannot be (fully) read would block generation, so they are never added automatically.
+    unusable = set(report.sources.filter(status__in=('failed', 'partial')).values_list('source_key', flat=True))
     upload_ids = {key[len('upload:'):] for key in [*selection.source_keys, *available] if key.startswith('upload:')}
     uploads = {str(row.pk): row for row in OpportunityWorkspaceUpload.objects.filter(pk__in=upload_ids)
                .select_related('document')}
@@ -185,7 +187,7 @@ def carry_selection(selection, report):
             carried.append(key)
     for key, metadata in available.items():
         row = uploads.get(key[len('upload:'):]) if key.startswith('upload:') else None
-        if row is None or key in carried:
+        if row is None or key in carried or key in unusable:
             continue
         evidence = str(metadata.get('source_path') or '').startswith(EVIDENCE_PREFIX)
         new_upload = (metadata.get('folder') in AUTO_SELECTED_FOLDERS and row.version_number == 1
