@@ -86,7 +86,10 @@ def dispatch_opportunity_analyses():
 
 
 @shared_task(ignore_result=True, acks_late=True, reject_on_worker_lost=True,
-             soft_time_limit=180, time_limit=210)
+             # The final compile step reads every chunk: a ~1,450-file tender takes ~4 minutes,
+             # which the former 180 s limit cut off as analysis_unavailable on every retry.
+             # Keep below the step lease (ANALYSIS_LEASE in opportunity_analysis).
+             soft_time_limit=600, time_limit=660)
 def analyze_opportunity_step(report_id):
     from .opportunity_analysis import run_analysis_step, Report
     processed = run_analysis_step(report_id)
