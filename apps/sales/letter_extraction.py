@@ -25,7 +25,13 @@ FIELD_LABELS = (
     r'Telephone|Phone|Mobile|Fax|Website|Client\s+(?:Reference|Ref(?:\.?\s*No\.?)?)|'
     r'Customer\s+(?:Reference|Ref(?:\.?\s*No\.?)?)|Date|Sent|Subject|From|To|Cc|Message[ -]?ID|Sender'
 )
-EMAIL_HEADERS = r'(?:(?:From|To|Cc|Subject|Date|Sent|Message[ -]?ID|Sender):[^\n]*(?:\n|$))+'
+_HEADER_NAMES = r'(?:From|To|Cc|Subject|Date|Sent|Message[ -]?ID|Sender)'
+# Outlook .msg bodies project forwarded header blocks with blank lines between the header
+# lines; a blank line only continues the block when another header line follows it.
+EMAIL_HEADERS = (r'(?:' + _HEADER_NAMES + r':[^\n]*(?:\n|$)'
+                 r'(?:[ \t]*\n(?=[ \t]*' + _HEADER_NAMES + r':))*)+')
+# Exchange legacy directory address (/O=EXCHANGELABS/...): an internal mailbox, never deliverable.
+EXCHANGE_DN = re.compile(r'^\s*/O=', re.I)
 
 
 def recipient_present(fields):
@@ -90,10 +96,15 @@ def extract_letter_fields(text, *, sender_name='', sender_email='', date=None, m
         sender_name = name or (sender if '@' not in sender else '')
         sender_email = address if '@' in address else sender_email
     sender_email = sender_email or _label(headers, r'Sender')
+    # An Exchange directory sender is one of our own mailboxes (an internal forward); it is
+    # never a client address.
+    exchange_sender = bool(EXCHANGE_DN.match(sender_email))
+    if exchange_sender or '@' not in sender_email:
+        sender_email = ''
     from .letter_defaults import get_letterhead_defaults
     internal_domain = parseaddr(get_letterhead_defaults()['email'])[1].rpartition('@')[2].casefold()
     sender_domain = sender_email.rpartition('@')[2].casefold()
-    if internal_domain and sender_domain == internal_domain:
+    if internal_domain and (exchange_sender or sender_domain == internal_domain):
         for forwarded in re.finditer(r'(?im)^[ \t]*From:', text[len(headers):]):
             candidate = text[len(headers) + forwarded.start():].lstrip()
             block = re.match(EMAIL_HEADERS, candidate, re.I)

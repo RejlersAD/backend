@@ -508,3 +508,7 @@ ai/legend_models/data/_router/
 !docs/SALES_CLIENT_CRUD.md
 !docs/S3D_LOCAL_EXTRACTION.md
 !docs/RELEASE_20261026.md
+
+# Analysis engine v2: real tender documents stay on the developer machine (never committed)
+tests/corpus_local/
+tests/holdout_local/

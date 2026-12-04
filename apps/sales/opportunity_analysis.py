@@ -296,6 +296,10 @@ def analysis_projection(deal, actor, offset=None):
         counts = {'total': len(unique_sources(current_sources, report.suppressed_sources)[0]),
                   'queued': 0, 'extracted': 0, 'ready': 0, 'partial': 0, 'failed': 0,
                   'chunks_total': 0, 'chunks_done': 0, 'chunks_failed': 0}
+    # Scan progress for every viewer: files read, then text chunks analysed.
+    progress = {'files_total': counts['total'], 'files_done': max(0, counts['total'] - counts['queued']),
+                'chunks_total': counts['chunks_total'],
+                'chunks_done': counts['chunks_done'] + counts['chunks_failed']}
     page = []
     if offset is not None and not stale:
         for row in rows[offset:offset + 25].prefetch_related(Prefetch('chunks', queryset=Chunk.objects.defer('text'))):
@@ -365,7 +369,7 @@ def analysis_projection(deal, actor, offset=None):
                     for row in rows if row.status in {'partial', 'failed', 'blocked'}]
                    if not stale else [])
     return {**base, 'id': str(report.pk), 'status': 'queued' if stale else report.status,
-            'stale': stale, 'updated_at': report.updated_at.isoformat(), 'counts': counts,
+            'stale': stale, 'updated_at': report.updated_at.isoformat(), 'counts': counts, 'progress': progress,
             'result': projected_result, 'error_code': report.error_code,
             'source_gaps': source_gaps,
             'sources': page, 'next_offset': offset + 25 if offset is not None and not stale and rows.count() > offset + 25 else None}
@@ -640,6 +644,11 @@ def storable_text(value):
     return str(value or '').replace('\x00', '')
 
 
+# Longer than the step task's hard time limit (analyze_opportunity_step), so a running step is never
+# taken over by a second worker; a lost worker's report is recovered once the lease expires.
+ANALYSIS_LEASE = timedelta(minutes=12)
+
+
 def run_analysis_step(report_id):
     """One durable extraction/provider unit per task; leases recover worker loss."""
     token, now = uuid4(), timezone.now()
@@ -648,7 +657,7 @@ def run_analysis_step(report_id):
         if (not report or (report.lease_until and report.lease_until > now)
                 or (report.next_attempt_at and report.next_attempt_at > now)):
             return False
-        report.lease_token, report.lease_until, report.status = token, now + timedelta(minutes=5), 'running'
+        report.lease_token, report.lease_until, report.status = token, now + ANALYSIS_LEASE, 'running'
         report.save()
     try:
         actor = _actor(report.requested_by_id)
@@ -761,6 +770,8 @@ def run_analysis_step(report_id):
         return True
     except Exception as error:
         code = 'access_changed' if isinstance(error, PermissionDenied) else 'analysis_unavailable'
+        if code == 'analysis_unavailable':  # previously silent; ids only, no document text
+            logger.exception('Opportunity analysis step failed for report %s', report.pk)
         Report.objects.filter(pk=report.pk, lease_token=token).update(
             status='blocked' if code == 'access_changed' else 'failed', error_code=code,
             result={}, lease_token=None, lease_until=None, updated_at=timezone.now())

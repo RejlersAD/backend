@@ -1,5 +1,6 @@
 """Durable tender ZIP import: extract archive entries into private uploads and queue classification."""
 import hashlib
+import logging
 import os
 import zipfile
 from datetime import timedelta
@@ -8,7 +9,7 @@ from time import monotonic
 from uuid import uuid4
 
 from django.core.files import File
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
@@ -18,6 +19,8 @@ from .document_versions import materialize_document
 from .models import OpportunityWorkspace, OpportunityWorkspaceUpload, OpportunityZipImport
 from .opportunity_workspace import _actor, require_access, WorkspaceAPIError
 from .private_attachments import _name, _read, _storage
+
+logger = logging.getLogger(__name__)
 
 # Longer than the task's hard time limit: a second worker must never start while one is extracting
 # (a short lease let concurrent runs collide on already-stored entries and fail large tender imports).
@@ -63,24 +66,63 @@ def _safe_path(name):
     return not (name.startswith('/') or os.path.isabs(name) or '..' in parts)
 
 
+def _same_name(workspace, job, normalized_name):
+    """Files already in the import's folder under this name (any version)."""
+    return OpportunityWorkspaceUpload.objects.filter(
+        workspace=workspace, folder_key=job.folder_key, subfolder__isnull=True,
+        provider='radai', normalized_name=normalized_name,
+    ).exclude(status__in=('failed', 'deleted'))
+
+
 def _store_entry(storage, fingerprint, workspace, actor, job, entry_name, source_path, data, stats):
+    """Store one entry. A file already in the folder with the same name is skipped when its content
+    is identical (packages repeat attachments) and recorded as a failed entry otherwise; neither
+    stops the rest of the import."""
     size = len(data)
     digest = hashlib.sha256(data).hexdigest()
-    upload = OpportunityWorkspaceUpload.objects.create(
-        workspace=workspace, request_id=uuid4(), actor=actor,
-        folder_key=job.folder_key, name=entry_name, size=size, sha256=digest,
-        provider='radai', storage_encoding='identity', stored_size=size,
-        stored_sha256=digest, storage_fingerprint=fingerprint,
-        normalized_name=hashlib.sha256(entry_name.casefold().encode('utf-8')).hexdigest(),
-        mime_type='', status='ready', version_number=1,
-        zip_import=job, source_path=source_path,
-    )
-    upload.storage_name = _name(upload)
-    upload.save(update_fields=['storage_name'])
-    storage.save(upload.storage_name, File(BytesIO(data)))
-    materialize_document(upload)
-    queue_classification(upload, actor)
+    normalized_name = hashlib.sha256(entry_name.casefold().encode('utf-8')).hexdigest()
+    existing = _same_name(workspace, job, normalized_name)
+    if existing.filter(sha256=digest).exists():
+        stats['skipped'] += 1
+        stats['duplicates'] += 1
+        return
+    if existing.exists():
+        _entry_failed(job, stats, 'name_conflict', source_path)
+        return
+    try:
+        with transaction.atomic():
+            upload = OpportunityWorkspaceUpload.objects.create(
+                workspace=workspace, request_id=uuid4(), actor=actor,
+                folder_key=job.folder_key, name=entry_name, size=size, sha256=digest,
+                provider='radai', storage_encoding='identity', stored_size=size,
+                stored_sha256=digest, storage_fingerprint=fingerprint,
+                normalized_name=normalized_name,
+                mime_type='', status='ready', version_number=1,
+                zip_import=job, source_path=source_path,
+            )
+            upload.storage_name = _name(upload)
+            upload.save(update_fields=['storage_name'])
+            storage.save(upload.storage_name, File(BytesIO(data)))
+            materialize_document(upload)
+            queue_classification(upload, actor)
+    except IntegrityError:
+        # Another upload took the name meanwhile.
+        if _same_name(workspace, job, normalized_name).filter(sha256=digest).exists():
+            stats['skipped'] += 1
+            stats['duplicates'] += 1
+        else:
+            _entry_failed(job, stats, 'name_conflict', source_path)
+        return
+    except Exception:
+        logger.exception('ZIP import %s could not store an entry', job.pk)
+        _entry_failed(job, stats, 'entry_store_failed', source_path)
+        return
     stats['processed'] += 1
+
+
+def _entry_failed(job, stats, code, path):
+    stats['failed'] += 1
+    job.errors.append({'code': code, 'path': path})
 
 
 def _archive_error(job, stats, code, path):
@@ -130,7 +172,10 @@ def _extract(archive, job, workspace, actor, prefix, stats, storage, fingerprint
         if mode and mode & 0o170000 == 0o120000:
             _archive_error(job, stats, 'symbolic_link_entry', full)
             continue
-        if info.file_size < 0 or info.file_size > max_entry_bytes():
+        # A nested ZIP is a container: its files get the per-entry limit when opened, so the
+        # archive itself is bounded by the package total (and the ratio check) instead.
+        limit = max_total_bytes() if name.lower().endswith('.zip') else max_entry_bytes()
+        if info.file_size < 0 or info.file_size > limit:
             _archive_error(job, stats, 'entry_size_limit', full)
             continue
         if info.compress_size and info.file_size > info.compress_size * MAX_COMPRESSION_RATIO:
@@ -170,6 +215,7 @@ def run_zip_import(zip_import_id):
         job.lease_token = token
         job.lease_until = now + timedelta(seconds=LEASE_SECONDS)
         job.status = 'running'
+        job.error_code = ''
         job.errors = []
         job.save()
     try:
@@ -179,42 +225,54 @@ def run_zip_import(zip_import_id):
         workspace, _ = OpportunityWorkspace.objects.get_or_create(opportunity=opportunity)
     except PermissionDenied:
         job.status = 'failed'
-        job.error_code = 'source_or_access_unavailable'
+        job.error_code = 'access_denied'
         job.lease_token = job.lease_until = None
         job.save()
         return {'processed': True, 'status': 'failed'}
-    stats = {'processed': 0, 'skipped': 0, 'failed': 0, 'seen': 0, 'bytes_read': 0, 'found': 0}
+    stats = {'processed': 0, 'skipped': 0, 'failed': 0, 'duplicates': 0, 'seen': 0, 'bytes_read': 0, 'found': 0}
+    stage = 'source_unavailable'
     try:
         storage, fingerprint = _storage()
         source = job.source_upload
         if source is None:
-            raise WorkspaceAPIError('source_or_access_unavailable')
+            raise WorkspaceAPIError('source_unavailable')
         output = _read(source, storage)
         try:
+            stage = 'invalid_archive'
             with zipfile.ZipFile(output) as archive:
+                stage = 'zip_extraction_failed'
                 _extract(archive, job, workspace, actor, '', stats, storage, fingerprint)
         finally:
             output.close()
     except Exception:
+        # Keep what was extracted; record the stage that failed instead of a generic code.
+        logger.exception('ZIP import %s failed (%s)', job.pk, stage)
         job.status = 'failed'
-        job.error_code = 'source_or_access_unavailable'
+        job.error_code = stage
+        job.entries_total = max(stats['found'], stats['processed'] + stats['skipped'] + stats['failed'])
+        job.processed, job.skipped, job.failed = stats['processed'], stats['skipped'], stats['failed']
         job.lease_token = job.lease_until = None
         job.save()
+        if stats['processed']:
+            _start_analysis(opportunity, actor)
         return {'processed': True, 'status': 'failed'}
     processed = stats['processed']
-    skipped = stats['skipped']
+    skipped = stats['skipped'] - stats['duplicates']  # identical repeats are not a problem
     failed = stats['failed']
-    if failed:
+    if failed and not processed:
         status, error_code = 'failed', 'zip_extraction_failed'
-    elif processed and not skipped:
-        status, error_code = 'completed', ''
+    elif failed:
+        status, error_code = 'partial', 'entries_failed'
+    elif (processed or stats['duplicates']) and not skipped:
+        status, error_code = 'completed', ''  # also a re-import whose files are all present
     elif processed:
         status, error_code = 'partial', ''
     else:
         status, error_code = 'failed', 'zip_extraction_failed'
     job.status = status
     job.error_code = error_code
-    job.entries_total = max(stats['found'], processed + skipped + failed)
+    # Repeated identical files are left out of the counts, so the totals add up.
+    job.entries_total = max(stats['found'] - stats['duplicates'], processed + skipped + failed)
     job.processed = processed
     job.skipped = skipped
     job.failed = failed

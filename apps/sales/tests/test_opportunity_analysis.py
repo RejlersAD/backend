@@ -632,3 +632,19 @@ class ProposalEvidenceAnalysisTests(TestCase):
         self.assertIn('upload:' + str(evidence.pk), selection.source_keys)
         self.assertNotIn('upload:' + str(skipped.pk), selection.source_keys)   # left unselected
         self.assertIn('upload:' + str(new.pk), selection.source_keys)   # the selected file's new version
+
+    def test_new_files_that_cannot_be_read_are_not_added_to_the_selection(self):
+        from apps.sales.proposal_workspace_models import OpportunityProposalSourceSelection
+        from apps.sales.proposal_workspace_service import carry_selection
+
+        selection = OpportunityProposalSourceSelection.objects.create(
+            opportunity=self.deal, actor=self.actor, source_keys=[], expected_snapshot='before')
+        readable = self.upload('scope.txt', 'e' * 64)
+        scanned = self.upload('scanned drawing.pdf', 'f' * 64)
+        report = Report.objects.create(opportunity=self.deal, requested_by=self.actor, snapshot='after')
+        for row, status in ((readable, 'extracted'), (scanned, 'failed')):
+            Source.objects.create(report=report, source_key='upload:' + str(row.pk), identity=str(row.pk),
+                                  status=status, metadata={'folder': row.folder_key, 'source_path': row.name})
+        self.assertTrue(carry_selection(selection, report))
+        selection.refresh_from_db()
+        self.assertEqual(selection.source_keys, ['upload:' + str(readable.pk)])
