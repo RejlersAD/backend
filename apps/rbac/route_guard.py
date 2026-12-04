@@ -54,6 +54,11 @@ class ModuleActionGuardMixin:
         # The invoice preview handler authenticates its legacy iframe token and
         # calls HasModuleAccess itself after authentication.
         independent |= identity == ('apps.finance.views', 'InvoiceViewSet') and operation == 'preview'
+        # A view may waive module-wide grants for one request it authorizes itself at record level (Project Files:
+        # a project's team in its own managed folder). The view's permissions and object checks still run.
+        waiver = getattr(self, 'module_grant_waived', None)
+        if not independent and callable(waiver) and request.user and request.user.is_authenticated:
+            independent = bool(waiver(request))
         module = request_module(request, self)
         action = operation_action(request, self)
         scoped = operation in RECORD_SCOPED_ACTIONS.get(identity, set())

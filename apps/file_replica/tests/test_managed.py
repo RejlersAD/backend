@@ -672,3 +672,44 @@ class ProjectListingTests(ManagedFilesBase):
         from apps.core.project_models import Project
         synced = Project.objects.create(name='From QHSE', code='5900773', status='active', owner=self.owner, tags=['qhse-sync'])
         self.assertIsNone(managed.project_scope(synced))
+
+
+class TeamFolderWithoutModuleGrantsTests(ManagedFilesBase):
+    """A project's team uses its own managed folder without module-wide grants (File Storage, Project Control)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.plain_role = Role.objects.create(name='No modules', code='managed-plain', level=5)
+        cls.member = cls.make_user('managed-plain-member', cls.plain_role)
+        cls.stranger = cls.make_user('managed-plain-stranger', cls.plain_role)
+
+    def test_member_browses_downloads_and_uploads_only_in_their_own_project(self):
+        project = self.make_project()
+        other = self.make_project(code='7300998', name='Other project')
+        ProjectMember.objects.create(project=project, user=self.member, role='engineer', is_active=True)
+        scope, other_scope = managed.project_scope(project), managed.project_scope(other)
+        client = self.client_for(self.member)
+        found = client.get(BASE + 'scopes/', {'purpose': 'projects', 'project': project.pk})
+        rows = found.data['results'] if isinstance(found.data, dict) else found.data
+        self.assertEqual((found.status_code, len(rows)), (200, 1))
+        mine = client.get(BASE + f'scopes/{scope.pk}/').data
+        self.assertEqual((mine['can_upload'], mine['can_edit']), (True, False))
+        listed = client.get(BASE + 'entries/', {'scope': str(scope.pk), 'parent_path': scope.relative_path})
+        self.assertEqual(listed.status_code, 200)
+        upload = client.post(BASE + 'entries/upload/', {'scope': str(scope.pk), 'parent_path': f'{scope.relative_path}/4. Client Input Data',
+                                                        'file': SimpleUploadedFile('Spec.pdf', b'%PDF-1.4')}, format='multipart')
+        self.assertEqual(upload.status_code, 201, upload.data)
+        self.assertEqual(client.get(BASE + f"entries/{upload.data[0]['id']}/download/").status_code, 200)
+        # Still closed: other projects, the full project list, folder administration.
+        self.assertIn(client.get(BASE + f'scopes/{other_scope.pk}/').status_code, (403, 404))
+        self.assertEqual(client.get(BASE + 'scopes/', {'purpose': 'projects'}).status_code, 403)
+        self.assertEqual(client.get(BASE + f'scopes/{scope.pk}/audit/').status_code, 403)
+        self.assertEqual(self.client_for(self.stranger).get(BASE + f'scopes/{scope.pk}/').status_code, 403)
+
+    @override_settings(FILE_REPLICA_TEAM_ACCESS_WITHOUT_MODULE=False)
+    def test_switching_team_access_off_restores_the_module_grant(self):
+        project = self.make_project()
+        ProjectMember.objects.create(project=project, user=self.member, role='engineer', is_active=True)
+        scope = managed.project_scope(project)
+        self.assertEqual(self.client_for(self.member).get(BASE + f'scopes/{scope.pk}/').status_code, 403)

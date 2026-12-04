@@ -1,6 +1,6 @@
 from django.urls import path
 from .ai_workspace_views import (AIWorkspaceArchivedListView, AIWorkspaceRestoreView, AIWorkspacePermanentDeleteView, AIWorkspaceListView, AIWorkspaceModelsView, AIChatModelCatalogView, AIWorkspaceInvitationListView, AIWorkspaceInvitationDecisionView, AIWorkspaceUsageView, AIWorkspaceDetailView, AIWorkspaceMembersView,
-    AIWorkspaceMemberDetailView, AIWorkspaceInstructionsView, AIWorkspaceActivityView,
+    AIWorkspaceMemberDetailView, AIWorkspaceMemberProjectTeamView, AIWorkspaceInstructionsView, AIWorkspaceActivityView,
     AIWorkspaceKnowledgeView, AIWorkspaceKnowledgeDetailView, AIWorkspaceKnowledgeDownloadView,
     AIWorkspaceConversationView, AIWorkspaceConversationDetailView,
     AIWorkspaceConversationShareView, AIWorkspaceConversationSendView,
@@ -45,6 +45,7 @@ urlpatterns = [
     path('<int:workspace_id>/', AIWorkspaceDetailView.as_view()),
     path('<int:workspace_id>/members/', AIWorkspaceMembersView.as_view()),
     path('<int:workspace_id>/members/<int:user_id>/', AIWorkspaceMemberDetailView.as_view()),
+    path('<int:workspace_id>/members/<int:user_id>/project-team/', AIWorkspaceMemberProjectTeamView.as_view()),
     path('<int:workspace_id>/instructions/', AIWorkspaceInstructionsView.as_view()),
     path('<int:workspace_id>/project-pulse/', AIWorkspaceProjectPulseView.as_view()),
     path('<int:workspace_id>/project-pulse/documents/', AIWorkspaceProjectDocumentImportView.as_view()),

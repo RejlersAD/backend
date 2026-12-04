@@ -96,6 +96,20 @@ def merge_models(first, extra):
     return list(first) + [row for row in extra if (row['provider'], row['model_id']) not in seen]
 
 
+def free_fallback_rows(user, real):
+    """Free sources (Groq, OpenRouter, Gemini free tier, local Ollama) every chat may fall back to after its paid
+    models fail, so people keep getting answers. Soft-coded: setting RADAI_FREE_FALLBACK (default on);
+    RADAI_FREE_FALLBACK_PROJECTS (default on) covers project chats, which send project document extracts.
+    The organization's approved-model policy still applies."""
+    from django.conf import settings
+    from apps.enterprise.enforcement import filter_chat_models
+    from .ai_free_chat import free_rows
+    if not getattr(settings, 'RADAI_FREE_FALLBACK', True):
+        return []
+    rows, _policy = filter_chat_models(user, free_rows(real))
+    return rows
+
+
 def conversation_models(user, workspace=None):
     """(menu, pool, restricted) for one chat: the models offered and the ones RADAI may fall back to.
 
@@ -122,10 +136,13 @@ def conversation_models(user, workspace=None):
     chosen = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': model_label(row['provider'], row['model_id'])}
               for row in (workspace.chat_models or []) if isinstance(row, dict) and row.get('provider') in ready]
     chosen, policy = filter_chat_models(user, chosen)
+    from django.conf import settings
+    # Last resort after the project's models: the free sources (not in the menu; see free_fallback_rows).
+    spare = free_fallback_rows(user, real) if getattr(settings, 'RADAI_FREE_FALLBACK_PROJECTS', True) else []
     if not chosen:  # nothing the owner picked is usable right now: keep the organization's models
-        return merge_models(base, offered_chat_models(user, real)), real, restricted or policy
+        return merge_models(base, offered_chat_models(user, real)), merge_models(real, spare), restricted or policy
     chosen.sort(key=lambda row: row['model_id'] != workspace.default_chat_model)
-    return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), chosen, restricted or policy
+    return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), merge_models(chosen, spare), restricted or policy
 # Provider id in the model list -> engine name in radai_chat.answer_question.
 CHAT_ENGINES = {'anthropic': 'claude', 'openai': 'openai', 'gemini': 'gemini', 'ollama': 'ollama'}
 
@@ -159,13 +176,16 @@ def chat_candidates(models, provider, model_id, web_search=False):
         # Free sources in rotation, then paid Gemini Flash only when every free one has failed.
         from .ai_free_chat import rotated
         return rotated(free) + [row for row in real if row['provider'] == 'gemini'][:1]
+    # Free sources in the pool come last, after every paid model (never with web search, which needs Claude).
+    from .ai_free_chat import rotated
+    spare = [] if web_search else rotated(free)
     if provider in ('auto', 'free'):
-        return real
+        return real + spare
     chosen = [row for row in real if row['provider'] == provider and row['model_id'] == model_id]
     if not chosen and provider in CHAT_ENGINES and model_id:
         # A newer model picked from the menu: try it first, then the configured models as fallback.
         chosen = [{'provider': provider, 'model_id': model_id}]
-    return chosen + [row for row in real if row not in chosen]
+    return chosen + [row for row in real if row not in chosen] + spare
 
 
 # Provider availability (soft-coded): a provider that reports it is out of credit, or rate-limits, is skipped
@@ -546,8 +566,17 @@ class AIWorkspaceMembersView(APIView):
             members = members.filter(status='active')
         rows.extend({'user_id': row.user_id, 'email': row.user.email, 'role': row.role, 'status': row.status,
                      'invited_at': row.invited_at.isoformat() if row.invited_at else None,
-                     'rbac_access': module_allowed(row.user)} for row in members)
-        return Response({'results': rows})
+                     'rbac_access': module_allowed(row.user), '_user': row.user} for row in members)
+        # Linked project: what each person can open there (Files, Register). The owner sees it for everyone,
+        # others only for themselves. Nothing is granted here.
+        from .ai_project_link import can_manage_team, project_access
+        mine = project_access(request.user, workspace)
+        for row in rows:
+            person = row.pop('_user', None) or workspace.owner
+            if role == 'owner' or person.pk == request.user.pk:
+                row['project_access'] = project_access(person, workspace)
+        return Response({'results': rows, 'project_access': mine,
+                         'can_add_to_team': role == 'owner' and can_manage_team(request.user, workspace)})
 
     def post(self, request, workspace_id):
         workspace, _ = workspace_for(request.user, workspace_id, minimum='owner')
@@ -589,6 +618,66 @@ class AIWorkspaceMembersView(APIView):
                          'warning': '' if rbac else (f'{user.email} has no RADAI Intelligence access in RBAC yet. They can '
                                                      'accept the invitation once an administrator grants it in Roles & Access.')},
                         status=201 if created else 200)
+
+
+def join_project_team(workspace, member, actor):
+    """Add an AI project member to the linked enterprise project's team, so its Project Files (read and upload) and
+    register open for them. Only when `actor` may change that team (owner, project manager, authorized administrator):
+    otherwise nothing happens and the Members tab offers it to someone who may. Editors join as Engineer, viewers as
+    Viewer. Returns the team role, or '' when nothing was added."""
+    from rest_framework.exceptions import PermissionDenied as Denied
+    from .project_assignment_policy import require_membership_change
+    from .project_models import ProjectMember
+    project = workspace.enterprise_project if workspace.enterprise_project_id else None
+    if not project or project.is_deleted or not actor:
+        return ''
+    if project.owner_id == member.user_id:
+        return 'owner'
+    current = ProjectMember.objects.select_for_update().filter(project=project, user=member.user).first()
+    if current and current.is_active:
+        return current.role
+    role = 'engineer' if member.role == 'editor' else 'viewer'
+    try:
+        require_membership_change(actor, project, member.user, role, current)
+    except Denied:
+        return ''
+    if current:
+        current.role, current.is_active = role, True
+        current.save(update_fields=['role', 'is_active'])
+    else:
+        ProjectMember.objects.create(project=project, user=member.user, role=role)
+    audit(actor, 'update', workspace, {'project_team_added': member.user_id, 'enterprise_project_id': project.pk,
+                                       'team_role': role})
+    return role
+
+
+class AIWorkspaceMemberProjectTeamView(APIView):
+    """Owner: add an AI project member to the linked enterprise project's team, so Project Files and the register
+    open for them. Allowed only to people who may change that project's team anyway (owner, project manager,
+    authorized administrator); editors join as Engineer, viewers as Viewer. Module rights stay in Roles & Access."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, workspace_id, user_id):
+        from .ai_project_link import project_access
+        from .project_assignment_policy import require_membership_change
+        from .project_models import ProjectMember
+        workspace, _ = workspace_for(request.user, workspace_id, minimum='owner')
+        project = workspace.enterprise_project if workspace.enterprise_project_id else None
+        if not project or project.is_deleted:
+            raise ValidationError({'detail': 'Link this AI project to a RADAI project first (Connections).'})
+        member = workspace.members.select_related('user').filter(user_id=user_id, status__in=('active', 'invited')).first()
+        if not member:
+            raise ValidationError({'detail': 'Only people on this AI project can be added to its project team.'})
+        role = 'engineer' if member.role == 'editor' else 'viewer'
+        with transaction.atomic():
+            current = ProjectMember.objects.select_for_update().filter(project=project, user=member.user).first()
+            if current and current.is_active:
+                return Response({'user_id': member.user_id, 'team_role': current.role,
+                                 'project_access': project_access(member.user, workspace)})
+            require_membership_change(request.user, project, member.user, role, current)  # says why when refused
+            role = join_project_team(workspace, member, request.user)
+        return Response({'user_id': member.user_id, 'team_role': role, 'project_access': project_access(member.user, workspace)},
+                        status=201)
 
 
 class AIWorkspaceMemberDetailView(APIView):
@@ -713,6 +802,9 @@ class AIWorkspaceInvitationDecisionView(APIView):
                 member.status, member.responded_at = 'active', timezone.now()
                 member.save(update_fields=['status', 'responded_at'])
                 audit(request.user, 'update', workspace, {'member_user_id': request.user.pk, 'invitation': 'accepted'})
+                # By default new members get the linked project's Files (read and upload): join its team on the
+                # inviter's authority, when the inviter may change that team.
+                join_project_team(workspace, member, member.added_by or workspace.owner)
                 message = f'{person_name(request.user)} accepted your invitation to "{workspace.name}" as {member.role}.'
             else:
                 reason = str(request.data.get('reason') or request.data.get('note') or '').strip()[:500]
@@ -1576,7 +1668,8 @@ class ChatUnavailable(APIException):
     default_detail = 'The assistant is unavailable. The message was not saved.'
 
 
-PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini'}
+PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini', 'groq': 'Groq', 'openrouter': 'OpenRouter',
+                  'gemini-free': 'Gemini free tier', 'ollama': 'Local model'}
 REASON_TEXT = {'limit': 'out of credit or over its usage limit', 'credentials': 'its API key was rejected',
                'not_configured': 'no working API key is set up', 'unavailable': 'busy or not answering'}
 
@@ -1592,7 +1685,7 @@ def unavailable_detail(failures):
     reasons = '; '.join(f'{name}: {why}' for name, why in seen.items())
     fix = (' An administrator can add credit or check the keys in AI Keys & Budgets.'
            if any(why != REASON_TEXT['unavailable'] for why in seen.values()) else ' Try again in a few minutes.')
-    return f'No AI model could answer ({reasons}). The message was not saved.{fix}'
+    return f'No AI model could answer ({reasons}). Your message is kept in the box: send it again in a moment.{fix}'
 
 
 ATTACHMENT_ALLOWED = {'.pdf', '.docx', '.xlsx', '.csv', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}

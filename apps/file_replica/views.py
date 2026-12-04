@@ -55,7 +55,9 @@ def valid_project_id(value):
         raise ValidationError('A valid project ID is required.')
 
 
-def require_action(user, action_name):
+def require_action(user, action_name, request=None):
+    if request is not None and getattr(request, 'replica_team_access', False):
+        return  # a project team member in their own project's managed folder (see TeamFolderMixin)
     if not action_allowed(user, action_name):
         raise PermissionDenied(f'Project Control {action_name} permission is required.')
 
@@ -102,15 +104,61 @@ class SourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cre
         return Response(list(source.scans.values('id', 'status', 'started_at', 'completed_at', 'error')[:30]))
 
 
-class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.UpdateModelMixin, viewsets.GenericViewSet):
+class TeamFolderMixin:
+    """Project team members use their own project's RADAI-managed folder (browse, download, upload, and the changes
+    their folder role allows) without module-wide RBAC grants. Only for the actions in team_actions, and only when
+    every folder the request touches is a managed project folder they reach as owner or active team member; the
+    folder-role checks in each action still apply. Everything else keeps the module grants."""
+    team_actions = frozenset()
+
+    def _team_scopes(self, request):
+        return []
+
+    def module_grant_waived(self, request):
+        from .permissions import reaches_as_team_member
+        waived = False
+        if getattr(self, 'action', None) in self.team_actions:
+            try:
+                scopes = self._team_scopes(request)
+            except (ValidationError, ValueError):
+                scopes = []
+            waived = bool(scopes) and all(reaches_as_team_member(request.user, scope) for scope in scopes)
+        request.replica_team_access = waived
+        return waived
+
+    def check_permissions(self, request):
+        # Decide team access here too, so the view's own grant checks agree whether or not the RBAC route guard
+        # (which asks module_grant_waived first) wraps this view.
+        if not hasattr(request, 'replica_team_access'):
+            self.module_grant_waived(request)
+        super().check_permissions(request)
+
+
+def _scope_by_id(value):
+    from .models import ReplicaScope
+    return list(ReplicaScope.objects.select_related('source', 'project').filter(pk=valid_uuid(value))) if value else []
+
+
+class ScopeViewSet(TeamFolderMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.UpdateModelMixin, viewsets.GenericViewSet):
     permission_classes = [IsAuthenticated]
     serializer_class = ScopeSerializer
     pagination_class = ReplicaPagination
     http_method_names = ['get', 'patch', 'post', 'delete', 'head', 'options']  # post/delete: access, setup actions only
     permission_action = None  # set per @action where the RBAC route guard needs it (e.g. placement = read)
+    team_actions = frozenset({'list', 'retrieve', 'placement'})
+
+    def _team_scopes(self, request):
+        from .models import ReplicaScope
+        if self.kwargs.get('pk'):
+            return _scope_by_id(self.kwargs['pk'])
+        if request.query_params.get('purpose') == 'projects' and request.query_params.get('project'):
+            return list(ReplicaScope.objects.select_related('source', 'project').filter(
+                project_id=valid_project_id(request.query_params['project']), source__mode='managed',
+                source__purpose='projects'))
+        return []
 
     def get_queryset(self):
-        require_action(self.request.user, 'read')
+        require_action(self.request.user, 'read', self.request)
         qs = visible_scopes(self.request.user)
         purpose = self.request.query_params.get('purpose')
         if purpose in ('projects', 'standard'):
@@ -199,14 +247,26 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
         return Response(result, status=200 if result['status'] == 'completed' else 409)
 
 
-class EntryViewSet(viewsets.ReadOnlyModelViewSet):
+class EntryViewSet(TeamFolderMixin, viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
     permission_action = None  # set per @action where the RBAC route guard needs it (e.g. chat = update)
     serializer_class = EntrySerializer
     pagination_class = ReplicaPagination
+    team_actions = frozenset({'list', 'retrieve', 'folder', 'upload', 'rename', 'move', 'trash', 'restore',
+                              'restore_version', 'versions', 'download', 'chat'})
+
+    def _team_scopes(self, request):
+        from .models import ReplicaEntry
+        if self.kwargs.get('pk'):
+            entry = ReplicaEntry.objects.select_related('scope__source', 'scope__project').filter(
+                pk=valid_uuid(self.kwargs['pk'])).first()
+            return [entry.scope] if entry else []
+        if request.method == 'POST':
+            return _scope_by_id(request.data.get('scope'))
+        return _scope_by_id(request.query_params.get('scope'))
 
     def get_queryset(self):
-        require_action(self.request.user, 'read')
+        require_action(self.request.user, 'read', self.request)
         qs = visible_entries(self.request.user)
         if self.request.query_params.get('trash') == '1' or self.action == 'restore':
             qs = qs.filter(deleted_at__isnull=False)
@@ -327,7 +387,7 @@ class EntryViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['get'])
     def download(self, request, pk=None):
-        require_action(request.user, 'export')
+        require_action(request.user, 'export', request)
         entry = self.get_object()
         if entry.is_directory:
             raise ValidationError('Select a file to download.')
