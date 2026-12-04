@@ -39,6 +39,22 @@ class ContactParsingTests(SimpleTestCase):
         self.assertEqual(fields['recipient_company'], 'Example Oil Company')
         self.assertEqual(fields['your_ref'], 'SAP Ariba email notifications dated: 01,07,2026 ,Message ID :MSG123456')
 
+    def test_outlook_msg_internal_forward_with_exchange_sender_uses_client_email(self):
+        # Outlook .msg projection: the sender is an Exchange directory ID and forwarded header
+        # lines are separated by blank lines. The original client email must be used.
+        fields = extract_letter_fields(
+            'Subject: Fw: EOI - Q-1 / Doc1\nFrom: Sales UAE\n'
+            'Sender: /O=EXCHANGELABS/OU=EXCHANGE ADMINISTRATIVE GROUP (FYDIBOHF23SPDLT)/CN=RECIPIENTS/CN=AB-SALES UAE\n'
+            'To: Proposal Engineer\nDate: Fri, 4 Dec 2026 04:40:47 +0000\nBody:\n'
+            'From: Sales UAE <sales@rejlers.ae>\n\nSent: Tuesday, November 24, 2026 4:03 PM\n\n'
+            'To: Engineer <engineer@rejlers.ae>\n\nSubject: EOI - Q-1 / Doc1\n\nPlease prepare.\n\n'
+            'From: Sumaya Buyer <buyer.relay@smtp.mn1.ariba.com>\n\n'
+            'Sent: Tuesday, November 24, 2026 2:58 PM\n\nTo: Sales UAE <sales@rejlers.ae>\n\n'
+            'Subject: Doc1 - EOI\n\nExample Oil Company has invited you to participate in this event.\n')
+        self.assertEqual(fields['recipient_name'], 'Sumaya Buyer')
+        self.assertEqual(fields['recipient_email'], 'buyer.relay@smtp.mn1.ariba.com')
+        self.assertNotIn('EXCHANGELABS', str(fields))
+
     def test_vertical_contact_labels_from_readable_documents(self):
         fields = extract_letter_fields(
             'Contact Person:\nLayla Ahmed\nPosition:\nProcurement Manager\n'
