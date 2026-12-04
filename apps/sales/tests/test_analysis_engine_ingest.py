@@ -30,6 +30,18 @@ class SpreadsheetReaderTests(SimpleTestCase):
         self.assertEqual(result.meta['skipped_sheets'], [{'sheet': 'Lists', 'reason': 'validation_list'},
                                                          {'sheet': 'Calc', 'reason': 'hidden'}])
 
+    def test_drop_down_source_found_from_either_validation_form(self):
+        for form in ('standard', 'extension'):
+            with self.subTest(form=form):
+                result = read(fx.questionnaire_xlsx(hidden_sheet=False, validation=form, wide_list=True),
+                              'questionnaire.xlsx')
+                self.assertEqual(result.meta['skipped_sheets'], [{'sheet': 'Lists', 'reason': 'validation_list'}])
+                self.assertNotIn('structure_checked', result.meta)
+
+    def test_wide_sheet_without_validation_is_content(self):
+        result = read(fx.questionnaire_xlsx(hidden_sheet=False, validation='none', wide_list=True), 'q.xlsx')
+        self.assertEqual([location for location, _ in result.pieces], ['Sheet Questions', 'Sheet Lists'])
+
     def test_list_sheet_is_recognised_by_shape_when_no_validation_is_recorded(self):
         # .xls files expose no validation records: the neutral model decides by shape.
         book = Workbook(sheets=[
@@ -57,6 +69,12 @@ class PdfReaderTests(SimpleTestCase):
         self.assertIn('Report findings within ten working days 3.2', text)  # trailing clause number kept
         self.assertIn('quality assurance records', text.replace('\n', ' '))  # hyphenation repaired
         self.assertEqual(result.pieces[0][0], 'Page 1')
+
+    def test_ruled_table_read_as_labelled_rows_and_not_repeated_in_page_text(self):
+        result = read(fx.table_pdf(), 'rates.pdf')
+        located = dict(result.pieces)
+        self.assertEqual(located['Page 1, table 1'], 'Role: Engineer · Day rate: 100\nRole: Inspector · Day rate: 80')
+        self.assertEqual(located['Page 1'], 'Schedule of rates for inspection personnel.')
 
     def test_short_document_keeps_its_first_line(self):
         result = read(fx.running_header_pdf(pages=2), 'scope.pdf')

@@ -12,7 +12,8 @@ import re
 MAX_ROWS = 20_000
 MAX_COLUMNS = 128
 MAX_CELL = 4_000
-_XLSX_FULL_READ_BYTES = 8 * 1024 * 1024  # validations and sheet states need a full (non-streaming) read
+MAX_CHARS = 2_000_000  # same as the document text limit: later rows would be cut anyway
+_XLSX_STRUCTURE_BYTES = 64 * 1024 * 1024  # sheet XML scanned for drop-down validations
 _NUMBER_HEADER = re.compile(
     r'^(?:s\.?\s*/?\s*no\.?|s\s*/\s*n|sr\.?\s*no\.?|no\.?|#|number|item(?:\s+no\.?)?|ref\.?\s*no\.?|'
     r'serial(?:\s+no\.?)?|line)$', re.I)
@@ -50,42 +51,84 @@ def _cell(value):
     return ' '.join(str(value).split())[:MAX_CELL]
 
 
+_MAIN = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+_RELATION = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+# Both validation kinds: <formula1>Lists!$A:$A</formula1> and <x14:formula1><xm:f>Lists!$A:$A</xm:f>.
+_FORMULA1 = re.compile(rb'<(?:\w+:)?formula1>\s*(?:<(?:\w+:)?f>)?([^<]{1,500})')
+
+
+def _sheet_of(reference):
+    match = _SHEET_REF.match(reference or '')
+    return (match.group(1) or match.group(2)).replace("''", "'").casefold() if match else ''
+
+
+def _workbook_structure(stream):
+    """({sheet name: hidden}, {drop-down source sheet names}) read from the workbook XML.
+
+    openpyxl drops validation extensions and needs a slow full load for sheet states; the XML
+    holds both and is read without evaluating anything.
+    """
+    from html import unescape
+    from xml.etree import ElementTree
+    import zipfile
+
+    stream.seek(0)
+    archive = zipfile.ZipFile(stream)
+    workbook = ElementTree.fromstring(archive.read('xl/workbook.xml'))
+    relations = ElementTree.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+    targets_by_id = {item.get('Id'): item.get('Target', '') for item in relations}
+    names = {item.get('name', '').casefold(): item.text or '' for item in workbook.iter(f'{_MAIN}definedName')}
+    hidden, sources = {}, set()
+    for sheet in workbook.iter(f'{_MAIN}sheet'):
+        name = sheet.get('name', '')
+        hidden[name] = sheet.get('state', 'visible') != 'visible'
+        target = targets_by_id.get(sheet.get(_RELATION), '')
+        path = target.lstrip('/') if target.startswith('/') else f'xl/{target}'
+        try:
+            info = archive.getinfo(path)
+        except KeyError:
+            continue
+        if info.file_size > _XLSX_STRUCTURE_BYTES:
+            continue
+        for match in _FORMULA1.finditer(archive.read(info)):
+            formula = unescape(match.group(1).decode('utf-8', 'replace')).strip().lstrip('=').strip()
+            source = _sheet_of(formula) or _sheet_of(names.get(formula.casefold(), ''))
+            if source:
+                sources.add(source)
+    return hidden, sources
+
+
 def read_xlsx(stream, size):
     from openpyxl import load_workbook
 
-    full = size <= _XLSX_FULL_READ_BYTES
-    stream.seek(0)
-    book = load_workbook(stream, read_only=not full, data_only=True, keep_links=False)
     result = Workbook()
     try:
-        targets = set()
-        if full:
-            for sheet in book.worksheets:
-                for rule in getattr(sheet.data_validations, 'dataValidation', []) or []:
-                    match = _SHEET_REF.match(str(rule.formula1 or ''))
-                    if match:
-                        targets.add((match.group(1) or match.group(2)).replace("''", "'").casefold())
-            for name in getattr(book, 'defined_names', {}) or {}:
-                # Named ranges used by validations: resolve to their sheet.
-                defined = book.defined_names[name]
-                for title, _ in getattr(defined, 'destinations', []) or []:
-                    if any(str(rule.formula1 or '').strip('= ').casefold() == name.casefold()
-                           for sheet in book.worksheets
-                           for rule in getattr(sheet.data_validations, 'dataValidation', []) or []):
-                        targets.add(title.casefold())
-        else:
-            result.diagnostic = 'spreadsheet_structure_not_checked'
+        hidden, sources = _workbook_structure(stream)
+    except Exception:  # unusual packaging: values are still read, helper sheets judged by shape
+        hidden, sources = {}, set()
+        result.diagnostic = 'spreadsheet_structure_not_checked'
+    stream.seek(0)
+    book = load_workbook(stream, read_only=True, data_only=True, keep_links=False)
+    chars = 0
+    try:
         for sheet in book.worksheets:
             rows = []
-            for row in sheet.iter_rows(max_row=min(sheet.max_row or 1, MAX_ROWS),
-                                       max_col=min(sheet.max_column or 1, MAX_COLUMNS), values_only=True):
-                rows.append([_cell(value) for value in row])
-            if (sheet.max_row or 0) > MAX_ROWS or (sheet.max_column or 0) > MAX_COLUMNS:
-                result.diagnostic = 'spreadsheet_structure_budget'
-            result.sheets.append(Sheet(
-                name=sheet.title, rows=rows,
-                hidden=getattr(sheet, 'sheet_state', 'visible') != 'visible',
-                validation_source=sheet.title.casefold() in targets))
+            if chars > MAX_CHARS:
+                break
+            for index, row in enumerate(sheet.iter_rows(values_only=True)):
+                if index >= MAX_ROWS:
+                    result.diagnostic = 'spreadsheet_structure_budget'
+                    break
+                if chars > MAX_CHARS:  # the document text limit is reached: stop reading
+                    result.diagnostic = 'text_limit'
+                    break
+                if len(row) > MAX_COLUMNS:
+                    result.diagnostic = 'spreadsheet_structure_budget'
+                values = [_cell(value) for value in row[:MAX_COLUMNS]]
+                chars += sum(len(value) for value in values)
+                rows.append(values)
+            result.sheets.append(Sheet(name=sheet.title, rows=rows, hidden=hidden.get(sheet.title, False),
+                                       validation_source=sheet.title.casefold() in sources))
     finally:
         book.close()
     return result
@@ -96,11 +139,15 @@ def read_xls(data):
 
     book = xlrd.open_workbook(file_contents=data, on_demand=True, formatting_info=False)
     result = Workbook()
+    chars = 0
     try:
         for index in range(book.nsheets):
             sheet = book.sheet_by_index(index)
             rows = []
             for number in range(min(sheet.nrows, MAX_ROWS)):
+                if chars > MAX_CHARS:
+                    result.diagnostic = 'text_limit'
+                    break
                 values = []
                 for column in range(min(sheet.ncols, MAX_COLUMNS)):
                     cell = sheet.cell(number, column)
@@ -112,6 +159,7 @@ def read_xls(data):
                             pass
                     values.append('' if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR)
                                   else _cell(cell.value))
+                chars += sum(len(value) for value in values)
                 rows.append(values)
             if sheet.nrows > MAX_ROWS or sheet.ncols > MAX_COLUMNS:
                 result.diagnostic = 'spreadsheet_structure_budget'

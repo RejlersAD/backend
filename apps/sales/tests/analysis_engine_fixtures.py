@@ -17,8 +17,22 @@ REFERENCE = 'NBU-RFX-7731'
 FIXTURE_TERMS = (CLIENT, CLIENT_DOMAIN, REFERENCE, 'Lagoon Pumping Station', 'Harbour Ring Main')
 
 
-def questionnaire_xlsx(hidden_sheet=True):
-    """A portal questionnaire: numbered questions, an empty answer column, a Yes/No list sheet."""
+_EXTENSION_VALIDATION = (
+    '<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" '
+    'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
+    '<x14:dataValidations count="1" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">'
+    '<x14:dataValidation type="list"><x14:formula1><xm:f>Lists!$A$1:$A$2</xm:f></x14:formula1>'
+    '<xm:sqref>C6:C7</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>')
+
+
+def questionnaire_xlsx(hidden_sheet=True, validation='standard', wide_list=False):
+    """A portal questionnaire: numbered questions, an empty answer column, a Yes/No list sheet.
+
+    validation='extension' writes the drop-down as a validation extension (as some portals
+    do); wide_list=True gives the list sheet extra columns, so only the validation marks it.
+    """
+    import re
+
     from openpyxl import Workbook
     from openpyxl.worksheet.datavalidation import DataValidation
 
@@ -33,18 +47,31 @@ def questionnaire_xlsx(hidden_sheet=True):
     sheet.append(['1.1', 'Do you intend to submit a proposal?', ''])
     sheet.append(['1.2', 'Confirm the name of your contact person', ''])
     lists = book.create_sheet('Lists')
-    lists.append(['Yes'])
-    lists.append(['No'])
-    validation = DataValidation(type='list', formula1='=Lists!$A$1:$A$2')
-    sheet.add_data_validation(validation)
-    validation.add('C6:C7')
+    lists.append(['Yes', 'Y', 'Selected when the bidder will take part'] if wide_list else ['Yes'])
+    lists.append(['No', 'N', 'Selected when the bidder declines'] if wide_list else ['No'])
+    if wide_list:
+        lists.append(['Code', 'Short', 'Meaning'])
+    if validation == 'standard':
+        rule = DataValidation(type='list', formula1='=Lists!$A$1:$A$2')
+        sheet.add_data_validation(rule)
+        rule.add('C6:C7')
     if hidden_sheet:
         calc = book.create_sheet('Calc')
         calc.append(['Internal score', 0])
         calc.sheet_state = 'hidden'
     buffer = BytesIO()
     book.save(buffer)
-    return buffer.getvalue()
+    if validation != 'extension':
+        return buffer.getvalue()
+    source, rebuilt = zipfile.ZipFile(BytesIO(buffer.getvalue())), BytesIO()
+    with zipfile.ZipFile(rebuilt, 'w') as archive:
+        for item in source.infolist():
+            content = source.read(item)
+            if item.filename == 'xl/worksheets/sheet1.xml':
+                content = re.sub(r'</worksheet>\s*$', _EXTENSION_VALIDATION + '</worksheet>',
+                                 content.decode('utf-8')).encode('utf-8')
+            archive.writestr(item, content)
+    return rebuilt.getvalue()
 
 
 def running_header_pdf(pages=4):
@@ -63,6 +90,25 @@ def running_header_pdf(pages=4):
         for line, text in enumerate(body):
             page.insert_text((72, 100 + line * 18), text, fontsize=11)
         page.insert_text((72, 800), f'Document {REFERENCE} Rev 2', fontsize=8)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
+def table_pdf():
+    """One page with a ruled rate table under a paragraph."""
+    import pymupdf
+
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((72, 80), 'Schedule of rates for inspection personnel.', fontsize=11)
+    rows = (('Role', 'Day rate'), ('Engineer', '100'), ('Inspector', '80'))
+    left, top, width, height = 72, 120, 160, 24
+    for row, values in enumerate(rows):
+        for column, value in enumerate(values):
+            x, y = left + column * width, top + row * height
+            page.draw_rect((x, y, x + width, y + height), color=(0, 0, 0), width=0.8)
+            page.insert_text((x + 6, y + 16), value, fontsize=10)
     data = document.tobytes()
     document.close()
     return data

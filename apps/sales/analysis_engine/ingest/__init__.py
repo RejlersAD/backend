@@ -160,10 +160,15 @@ def _spreadsheet(data, suffix):
 
 def _docx(data):
     from docx import Document
-    from docx.table import Table
+    from docx.oxml.ns import qn
     from docx.text.paragraph import Paragraph
 
     from .spreadsheet import Sheet, render_sheet
+
+    def cell_text(cell):
+        paragraphs = (''.join(node.text or '' for node in paragraph.iter(qn('w:t')))
+                      for paragraph in cell.iter(qn('w:p')))
+        return ' '.join(' '.join(paragraphs).split())
 
     document = Document(BytesIO(data))
     lines, tables = [], 0
@@ -174,14 +179,10 @@ def _docx(data):
             if text:
                 lines.append(text)
         elif tag == 'tbl':
-            rows = []
-            for row in Table(child, document).rows:
-                cells = []
-                for cell in row.cells:
-                    value = ' '.join(cell.text.split())
-                    if not cells or cells[-1] != value:  # merged cells repeat their text
-                        cells.append(value)
-                rows.append(cells)
+            # Cells read from the XML: python-docx's row.cells rebuilds the grid per row (slow on
+            # large tables). A merged cell appears once; continuation cells are empty.
+            rows = [[cell_text(cell) for cell in row.iterchildren(qn('w:tc'))]
+                    for row in child.iterchildren(qn('w:tr'))]
             rendered = render_sheet(Sheet(name='', rows=rows))
             if rendered.strip():
                 tables += 1

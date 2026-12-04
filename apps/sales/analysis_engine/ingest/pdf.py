@@ -13,7 +13,8 @@ from .text import normalise, repair_hyphenation
 MAX_TEXT = 2_000_000
 EDGE_LINES = 3
 MARGIN = 0.1  # share of the page height at the top and bottom where running headers sit
-TABLE_SECONDS = 45  # table detection budget per document; text is always read in full
+TABLE_SECONDS = 15  # table detection budget per document; text is always read in full
+MIN_RULING, MAX_RULING = 4, 3000  # line and rectangle count of a page worth checking for tables
 
 
 def _signature(line):
@@ -26,6 +27,19 @@ def _inside(block, box):
     return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
 
+def _may_hold_table(page):
+    """Table detection needs ruling lines; pages without them, or full of vector art, are skipped.
+
+    Detection is the slow part of reading a PDF, and on a page with no lines or rectangles it
+    finds nothing anyway. Pages with thousands of paths are drawings, not tables.
+    """
+    try:
+        ruling = sum(1 for path in page.get_cdrawings() for item in path.get('items', ()) if item[0] in {'l', 're', 'qu'})
+    except Exception:
+        return False
+    return MIN_RULING <= ruling <= MAX_RULING
+
+
 def read_pdf(data):
     """Return ([(location, text)], diagnostic)."""
     import pymupdf
@@ -36,7 +50,7 @@ def read_pdf(data):
     try:
         for number, page in enumerate(doc, 1):
             boxes = []
-            if time.monotonic() - started < TABLE_SECONDS:
+            if time.monotonic() - started < TABLE_SECONDS and _may_hold_table(page):
                 try:
                     found = page.find_tables()
                 except Exception:  # malformed drawings: keep the page text
