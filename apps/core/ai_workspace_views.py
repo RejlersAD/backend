@@ -1404,14 +1404,18 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                     note_free_failure(candidate, failure_reason(exc))
                     if candidate['provider'] not in dedicated:  # a project key's problem is not the platform's
                         note_provider_failure(candidate, exc)
-                    if streamed or index == len(candidates) - 1:
+                    if streamed:
                         raise
                     skipped.append({'provider': candidate['provider'], 'model': candidate['model_id'],
                                     'reason': failure_reason(exc)})
+                    if index == len(candidates) - 1:
+                        raise ChatUnavailable(unavailable_detail(skipped)) from exc
             if result is None:
                 raise ChatUnavailable()
         except ChatConfigurationError as exc:
             raise ValidationError({'provider': str(exc)})
+        except ChatUnavailable:
+            raise
         except Exception:
             raise ChatUnavailable()
         attachment_refs = []
@@ -1570,6 +1574,25 @@ class Conflict(APIException):
 class ChatUnavailable(APIException):
     status_code = 502
     default_detail = 'The assistant is unavailable. The message was not saved.'
+
+
+PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini'}
+REASON_TEXT = {'limit': 'out of credit or over its usage limit', 'credentials': 'its API key was rejected',
+               'not_configured': 'no working API key is set up', 'unavailable': 'busy or not answering'}
+
+
+def unavailable_detail(failures):
+    """Say which AI providers could not answer and why (no key material), so people know what to fix."""
+    seen = {}
+    for row in failures:
+        name = PROVIDER_NAMES.get(row.get('provider'), str(row.get('provider') or 'AI').title())
+        seen.setdefault(name, REASON_TEXT.get(row.get('reason'), 'not answering'))
+    if not seen:
+        return ChatUnavailable.default_detail
+    reasons = '; '.join(f'{name}: {why}' for name, why in seen.items())
+    fix = (' An administrator can add credit or check the keys in AI Keys & Budgets.'
+           if any(why != REASON_TEXT['unavailable'] for why in seen.values()) else ' Try again in a few minutes.')
+    return f'No AI model could answer ({reasons}). The message was not saved.{fix}'
 
 
 ATTACHMENT_ALLOWED = {'.pdf', '.docx', '.xlsx', '.csv', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}

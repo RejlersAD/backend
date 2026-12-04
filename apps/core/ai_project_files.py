@@ -221,7 +221,10 @@ def cached_folder_index(scope):
     return text, refs
 
 
-KNOWLEDGE_FOLDER = '4. Client Input Data/Reference'  # where Knowledge uploads land in the project folder
+# Where Knowledge uploads land in the project folder: a folder of the company folder standard (client and reference
+# data), so no folder outside the standard is created. Soft-coded: setting AI_KNOWLEDGE_FOLDER.
+from django.conf import settings as _settings  # noqa: E402
+KNOWLEDGE_FOLDER = getattr(_settings, 'AI_KNOWLEDGE_FOLDER', '4. Client Input Data')
 
 
 def knowledge_folder(user, workspace):

@@ -332,12 +332,17 @@ class ProjectAutomationTests(ManagedFilesBase):
                                                      'REFER TO 30-99-00-0103-1'))
         self.upload_pid(scope, 'B-0021.pdf', pid_pdf('10"-SG-AC3N-8133 TO V-806', '16"-PG-5140-031440-X-N'))
         owner = self.client_for(self.owner)  # project owner = contributor by default
+        # No AI key answers here: the drawing text is kept and the run says it was not AI-checked.
+        from unittest.mock import patch as mock_patch
+        no_key = mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=RuntimeError('no key'))
+        no_key.start()
+        self.addCleanup(no_key.stop)
         started = owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
         self.assertEqual(started.status_code, 201, started.data)
         job = ReplicaJob.objects.get(pk=started.data['id'])
         self.assertEqual(job.status, 'completed', job.error)
         self.assertEqual((job.result['revision'], job.result['lines']), ('A', 3))
-        self.assertEqual({p['method'] for p in job.result['pids']}, {'embedded text'})
+        self.assertEqual({p['method'] for p in job.result['pids']}, {'embedded text (no AI check: no AI model answered)'})
         out = f'{root}/5. Engineering/5.1 Process/PRO-010 Line List'
         book = load_workbook(io.BytesIO(managed.read_bytes(managed.get_entry(scope, f'{out}/5900738-PRO-010-A_Line List (DRAFT).xlsx'))))
         rows = list(book['Line List'].iter_rows(min_row=2, values_only=True))
@@ -391,6 +396,27 @@ class ProjectAutomationTests(ManagedFilesBase):
         rows = {row[3]: row for row in book['Line List'].iter_rows(min_row=2, values_only=True)}
         self.assertEqual((rows['10"-SG-AC3N-8133'][15], rows['10"-SG-AC3N-8133'][17]), ('Confirmed twice', 'drawing text + claude-opus-test'))
         self.assertEqual(rows['2"-FL-AC6N-8726'][15], 'Verify')
+
+    def test_auto_cross_checks_drawing_text_with_an_ai_model(self):
+        from unittest.mock import patch as mock_patch
+        from apps.file_replica.models import ReplicaJob
+        project = self.make_project(code='5900742', name='Auto check')
+        scope = managed.project_scope(project)
+        managed.ensure_folder(scope, f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-006 P&IDs')
+        self.upload_pid(scope, 'D-0001.pdf', pid_pdf('10"-SG-AC3N-8133 TO V-806'))
+        calls = []
+
+        def fake_vision(data, provider, key, model=None):
+            calls.append(provider)
+            if provider == 'claude':
+                raise RuntimeError('no key')
+            return {'model': 'gpt-vision', 'tags': [{'tag': '10"-SG-AC3N-8133'}], 'token_usage': {}}
+        with mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=fake_vision):
+            started = self.client_for(self.owner).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
+        job = ReplicaJob.objects.get(pk=started.data['id'])
+        self.assertEqual(job.status, 'completed', job.error)
+        self.assertEqual(calls, ['claude', 'openai'])  # the next provider's key is used when one is missing
+        self.assertEqual(job.result['pids'][0]['method'], 'drawing text + AI vision (gpt-vision)')
 
     def test_line_list_without_pids_is_refused_clearly(self):
         scope = managed.project_scope(self.make_project(code='5900739', name='Empty'))
@@ -513,7 +539,7 @@ class ChatKnowledgeTests(ManagedFilesBase):
         from apps.core.ai_workspace_models import AIWorkspace
         project = self.make_project(code='5900750', name='Knowledge')
         scope = managed.project_scope(project)
-        entry, _ = managed.put_file(scope, f'{scope.relative_path}/4. Client Input Data/Reference/Design Basis.txt',
+        entry, _ = managed.put_file(scope, f'{scope.relative_path}/4. Client Input Data/Design Basis.txt',
                                     b'Design pressure 49 barg. Ambient 50 degC. Client standard DEP 31.38.')
         owner = self.client_for(self.owner)
         url = BASE + f'entries/{entry.pk}/chat/'
@@ -528,7 +554,7 @@ class ChatKnowledgeTests(ManagedFilesBase):
         self.assertIn('PROJECT KNOWLEDGE', context['cache_prefix'])                  # pinned text is always there
         self.assertIn('Design pressure 49 barg', context['cache_prefix'])
         self.assertTrue(any(source.get('pinned') for source in context['sources']))
-        self.assertEqual(knowledge_folder(self.owner, workspace)['folder'], '4. Client Input Data/Reference')
+        self.assertEqual(knowledge_folder(self.owner, workspace)['folder'], '4. Client Input Data')
         with override_settings(AI_KNOWLEDGE_USE_PROJECT_FILES=False):
             self.assertIsNone(knowledge_folder(self.owner, workspace))
         owner.post(url, {'use_in_chat': False}, format='json')
@@ -550,9 +576,9 @@ class ChatKnowledgeTests(ManagedFilesBase):
         out = io.StringIO()
         call_command('move_knowledge_to_project_files', stdout=out)            # dry run
         self.assertIn('1 file(s) would move', out.getvalue())
-        self.assertIsNone(managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Reference/Basis.txt'))
+        self.assertIsNone(managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Basis.txt'))
         call_command('move_knowledge_to_project_files', '--apply', stdout=io.StringIO())
-        entry = managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Reference/Basis.txt')
+        entry = managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Basis.txt')
         self.assertTrue(entry.use_in_chat)
         self.assertEqual(managed.read_bytes(entry), b'new basis')               # the latest Knowledge version
         self.assertFalse(AIWorkspaceDocument.objects.filter(workspace=linked, archived_at__isnull=True).exists())

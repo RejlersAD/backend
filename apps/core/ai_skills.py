@@ -34,6 +34,25 @@ SKILLS = [
         'starter': 'Cross-check the attached line list against P&ID [drawing numbers] and list every missing or mismatched line.',
     },
     {
+        # Runs in the chat: the model proposes the project-folder action (see ai_project_files ACTIONS rules) and the
+        # person starts it under the answer; the AI model chosen in the chat reads every drawing as a second check.
+        'id': 'line_list_build', 'name': 'Build draft line list', 'category': 'Engineering', 'icon': 'list-checks',
+        'description': "Read the project's P&IDs and save a draft line list (next revision) in the project folder, "
+                       'with every line checked by the drawing text and an AI model.',
+        'needs': ['A linked project folder with P&IDs in 5. Engineering/5.1 Process/PRO-006 P&IDs, or P&IDs attached to the chat'],
+        'output': 'Draft line list and summary (Excel) in 5. Engineering/5.1 Process/PRO-010 Line List',
+        'instructions': [
+            'Use the project file index to see which P&IDs are in the P&ID folder; name them, and say if the folder is empty '
+            'or a P&ID the user means is missing (then say where to upload it).',
+            'Propose the line_list action block exactly as the ACTIONS rules describe (all P&IDs unless the user names some; '
+            'attachments for P&IDs attached to this chat). Never claim it has run.',
+            'Explain in two short lines: the run reads each drawing twice (drawing text and the AI model chosen in this chat, '
+            'or the first available one on Auto); "Confirmed twice" lines are reliable, "Verify" lines need an engineer check.',
+            'If there is an earlier line list revision in the output folder, say the new one becomes the next revision and the old one moves to the archive.',
+        ],
+        'starter': 'Build a draft line list from all P&IDs in the project folder and check every line against the drawings.',
+    },
+    {
         'id': 'revision_compare', 'name': 'Compare revisions', 'category': 'Documents', 'icon': 'git-compare',
         'description': 'Explain what changed between two revisions of a document and what it affects.',
         'needs': ['Both revisions attached or in project knowledge'],

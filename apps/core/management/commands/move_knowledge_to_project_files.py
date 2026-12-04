@@ -4,7 +4,7 @@
     python manage.py move_knowledge_to_project_files --apply    # do it
 
 Only AI projects linked to an enterprise project that has a RADAI-managed project folder are moved; the latest
-version of each Knowledge file is copied to '<project>/4. Client Input Data/Reference/' (an existing file of the
+version of each Knowledge file is copied to '<project>/4. Client Input Data/' (setting AI_KNOWLEDGE_FOLDER) (an existing file of the
 same name gets it as a new version), pinned for chat, and the Knowledge copy is archived. Nothing is deleted: the
 archived Knowledge rows and their stored files stay, and every move is recorded in the folder's change history
 (action 'knowledge_move', with the Knowledge document id). Running it again moves only what is left.

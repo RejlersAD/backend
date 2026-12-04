@@ -42,6 +42,9 @@ DEFAULTS = {
         # Outlined/scanned drawings with no readable text: AI vision first (providers tried in order), then OCR.
         'vision_providers': ['claude', 'openai', 'gemini'],
         'use_vision': True,
+        # Auto also has the first available AI model (the organization's API keys) read every drawing that has
+        # text, so each line is checked by two independent readings ("Confirmed twice" / "Verify").
+        'auto_verify': True,
         'use_ocr': True,
     },
 }
@@ -212,7 +215,8 @@ def _extract(data, cfg, job=None):
     With a model chosen in the chat for this request, that model always reads the drawing too (alongside the
     embedded text), so lines found by both are confirmed twice and the rest are marked to verify. If the chosen
     model cannot answer, no other paid model is used instead: the drawing text / OCR result is kept and noted.
-    Without a choice ("Auto"): embedded text first, then AI vision (providers in order), then OCR.
+    Without a choice ("Auto"): embedded text, cross-checked by the first AI model that answers (providers in order,
+    via the organization's API keys) when auto_verify is on; then OCR for drawings nobody could read.
     """
     import pdfplumber
     chosen = ((job.params or {}).get('model') if job is not None else None) or None
@@ -222,7 +226,7 @@ def _extract(data, cfg, job=None):
         for number, page in enumerate(pdf.pages, start=1):
             for tag, row in parse_line_numbers(page.extract_text() or '', cfg['pattern']).items():
                 rows.setdefault(tag, {**row, 'pages': [], 'found_by': ['drawing text']})['pages'].append(number)
-    if rows and not chosen:
+    if rows and not chosen and not cfg.get('auto_verify'):
         return list(rows.values()), 'embedded text', pages
     note = ''
     if cfg.get('use_vision') or chosen:
@@ -236,8 +240,8 @@ def _extract(data, cfg, job=None):
                 result = extract_line_tags_via_vision(data, provider, '', model=model)
             except Exception as exc:  # noqa: BLE001 - no key, limit or outage: try the next way
                 logger.info('Line list vision (%s) unavailable: %s', provider, exc)
-                if chosen:
-                    note = f' ({model} could not read it: {type(exc).__name__})'
+                note = (f' ({model} could not read it: {type(exc).__name__})' if chosen
+                        else ' (no AI check: no AI model answered)')
                 continue
             if job is not None:  # AI vision costs are charged to the project's AI budget
                 from apps.ai_budget import hooks as ai_budget
@@ -346,7 +350,7 @@ def build_line_list(job):
         ['Rules'],
         ['AI model', ((job.params or {}).get('model') or {}).get('model_id') or 'Auto (RADAI picks)'],
         ['Line numbers are copied as printed on the drawings (spaces removed): embedded drawing text first; for outlined or scanned drawings AI vision, then OCR. Unreadable text is not guessed.'],
-        ['When a model is chosen in the chat, it reads every drawing as well. "Confirmed twice" = found by the drawing text and the AI model; "Verify" = found by one reading only.'],
+        ['An AI model (the one chosen in the chat, or on Auto the first available via the organization API keys) reads every drawing as well. "Confirmed twice" = found by the drawing text and the AI model; "Verify" = found by one reading only.'],
         ['Any project line-number format is recognised (size, inch mark, service code, then the class/sequence/other groups). Service descriptions need the project legend and are not filled in.'],
         ['A line that appears on several P&IDs is listed once with all P&IDs named.'],
         ['From/To, design pressure and temperature are left blank: they need the P&ID routing and the project legend, HMB or datasheets, and must be filled in by the engineer.'],
