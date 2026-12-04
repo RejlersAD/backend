@@ -18,7 +18,10 @@ from rest_framework.exceptions import PermissionDenied
 from apps.rbac.action_policy import module_action_allowed
 from .analysis_content import CHUNK_CHARS, document_references, extract_analysis_chunks
 from .analysis_engine.ingest import read_document
+from .analysis_engine.assessment import REQUIREMENT_ROLES, build_scorecard, find_requirements
 from .analysis_engine.fields import deadline_fields
+from .analysis_engine.knowledge import load_profile
+from .evidence.rejlers_review import WEIGHTS
 from .analysis_engine.segment import document_role, segment
 from .analysis_models import OpportunityAnalysis as Report, OpportunityAnalysisSource as Source, OpportunityAnalysisChunk as Chunk
 from .email_permissions import visible_email_intakes
@@ -475,7 +478,7 @@ def _extract_source(source, deal, actor):
 REJECTED_KEPT = 50  # rejected candidates kept per chunk; totals are always counted
 REPORT_REJECTED_KEPT = 3  # examples per source in the stored report (administrator diagnostics only)
 # Key of the per-chunk rules cache: a rules change re-runs the rules without re-reading the files.
-CHUNK_RULES = f'{VERSION}+segment-1+fields-1'
+CHUNK_RULES = f'{VERSION}+segment-1+fields-1+requirements-1'
 
 
 def _chunk_evidence(chunk, source):
@@ -485,14 +488,15 @@ def _chunk_evidence(chunk, source):
         return cached
     text = chunk.text
     if not text:
-        return {'v': CHUNK_RULES, 'extracted': [], 'rejected': [], 'rejected_total': 0, 'sections': [], 'clauses': [], 'fields': []}
+        return {'v': CHUNK_RULES, 'extracted': [], 'rejected': [], 'rejected_total': 0, 'sections': [], 'clauses': [],
+                'fields': [], 'requirements': []}
     parsed = extract_opportunity_evidence(text, source_id=source.pk,
                                           source_name=source.metadata.get('name', 'Unknown source'),
                                           source_location=chunk.location)
     return {'v': CHUNK_RULES, 'extracted': parsed['extracted'], 'rejected': parsed['rejected'][:REJECTED_KEPT],
             'rejected_total': len(parsed['rejected']), 'sections': parsed['sections_identified'],
             'clauses': segment(chunk.location, text),  # spans of this chunk's text, with categories
-            'fields': deadline_fields(text)}
+            'fields': deadline_fields(text), 'requirements': find_requirements(text)}
 
 
 # Roles whose dates are not tender facts: the bidder's own documents and internal notes.
@@ -563,7 +567,7 @@ def _compile(report):
     deadline_order = lambda item: (0 if item['date'] and item['date'] >= today else 1 if item['date'] else 2, item['date'])
     sources = report.sources.order_by('id')
     seen = set()
-    source_diagnostics, stored, field_candidates = [], StoredForm(), defaultdict(list)
+    source_diagnostics, stored, field_candidates, requirements = [], StoredForm(), defaultdict(list), defaultdict(list)
     own_reference = Deal.objects.filter(pk=report.opportunity_id).values_list('deal_code', flat=True).first() or ''
     for source in sources:
         label = {'source_id': source.pk, 'name': source.metadata['name']}
@@ -594,6 +598,12 @@ def _compile(report):
             if diagnostics['role'] not in NOT_TENDER_EVIDENCE:
                 for found in parsed.get('fields', []):
                     field_candidates[found['field']].append(_field_candidate(found, source, chunk, diagnostics))
+            if diagnostics['role'] in REQUIREMENT_ROLES:
+                for found in parsed.get('requirements', []):
+                    requirements[(found['kind'], found['key'])].append(
+                        {'source_id': source.pk, 'name': diagnostics['source_name'], 'location': chunk.location,
+                         'chunk_id': chunk.pk, 'start': found['start'], 'end': found['end'],
+                         'excerpt': found['excerpt'], 'role': diagnostics['role'], 'rule_id': found['rule_id']})
             for claim in parsed['extracted']:
                 claim = {**claim, 'excerpt': claim['excerpt'], 'location': chunk.location,
                          'source_id': source.pk, 'name': source.metadata.get('name', 'Unknown source'),
@@ -615,7 +625,9 @@ def _compile(report):
         source_diagnostics.append(stored.group(diagnostics))
     sections['deadline'].sort(key=deadline_order)
     engine = {'fields': {field: _field_summary(values) for field, values in field_candidates.items()},
-              'roles': dict(Counter(group.get('role', 'other') for group in source_diagnostics))}
+              'roles': dict(Counter(group.get('role', 'other') for group in source_diagnostics)),
+              # No thresholds are approved: the scorecard shows workings and what Sales must confirm.
+              'scorecard': build_scorecard(requirements, load_profile(), WEIGHTS)}
     relationships = [{'kind': 'shared_reference', 'reference': key, 'sources': values}
                      for key, values in refs.items() if len(values) > 1]
     relationships.extend({'kind': 'identical_content', 'reference': 'Same file content', 'sources': values}
