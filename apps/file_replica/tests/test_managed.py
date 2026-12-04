@@ -561,3 +561,88 @@ class ChatKnowledgeTests(ManagedFilesBase):
         self.assertTrue(scope.changes.filter(action='knowledge_move').exists())
         call_command('move_knowledge_to_project_files', '--apply', stdout=io.StringIO())  # nothing left to move
         self.assertEqual(scope.changes.filter(action='knowledge_move').count(), 1)
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class GovernanceAlignmentTests(ManagedFilesBase):
+    """Project file work shows in the organization audit log; Auto drawing readers follow the approved models."""
+
+    def test_file_changes_reach_the_organization_audit_log(self):
+        from apps.rbac.models import AuditLog
+        project = self.make_project(code='5900760', name='Audit')
+        scope = managed.project_scope(project)
+        entry, _ = managed.put_file(scope, f'{scope.relative_path}/3. Correspondence/Incoming/Letter.pdf', b'%PDF-1.4 x',
+                                    actor=self.owner)
+        row = AuditLog.objects.filter(resource_type='ProjectFile', resource_id=entry.pk).first()
+        self.assertIsNotNone(row)
+        self.assertEqual((row.action, row.user_id, row.metadata['project_files_action']), ('file_upload', self.owner.pk, 'upload'))
+        self.client_for(self.owner).post(BASE + f'entries/{entry.pk}/chat/', {'use_in_chat': True}, format='json')
+        self.assertTrue(AuditLog.objects.filter(resource_id=entry.pk, metadata__project_files_action='chat_pin',
+                                                action='update').exists())
+        with override_settings(FILE_REPLICA_AUDIT_TO_ORG_LOG=False):
+            managed.put_file(scope, f'{scope.relative_path}/3. Correspondence/Incoming/Other.pdf', b'%PDF-1.4 y', actor=self.owner)
+        self.assertFalse(AuditLog.objects.filter(resource_repr__endswith='Other.pdf').exists())
+
+    def test_auto_readers_follow_the_approved_model_list(self):
+        from types import SimpleNamespace
+        from apps.file_replica.automation import auto_attempts, config
+        cfg = config('line_list')
+        job = SimpleNamespace(requested_by=self.owner)
+        with patch('apps.enterprise.enforcement.active_policy', return_value=None):
+            self.assertEqual(auto_attempts(cfg, job), [('claude', None), ('openai', None), ('gemini', None)])
+        approved = [{'provider': 'gemini', 'model_id': 'gemini-approved', 'label': 'Gemini'}]
+        with patch('apps.enterprise.enforcement.active_policy', return_value={'allowed_chat_models': ['gemini-approved']}), \
+                patch('apps.core.ai_workspace_views.chat_models', return_value=approved):
+            self.assertEqual(auto_attempts(cfg, job), [('gemini', 'gemini-approved')])  # Claude/OpenAI not approved: skipped
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class ProjectListingTests(ManagedFilesBase):
+    """Project Files lists projects created in RADAI only; synced records and placeholders stay out unless shown."""
+
+    def test_synced_and_placeholder_projects_are_not_listed(self):
+        real = self.make_project(code='5900770', name='Real project')
+        synced = self.make_project(code='5900771', name='Synced')
+        synced.tags = ['qhse-sync']
+        synced.save()
+        placeholder = self.make_project(code='AGR-1', name='Agreement project')
+        placeholder.custom_fields = {'agreement_setup': 'True'}
+        placeholder.save()
+        admin = self.client_for(self.admin)
+        overview = admin.get(BASE + 'managed/overview/').data
+        codes = {row['code'] for row in overview['projects']}
+        self.assertIn('5900770', codes)
+        self.assertFalse({'5900771', 'AGR-1'} & codes)
+        self.assertEqual(overview['hidden_count'], 2)
+        everything = admin.get(BASE + 'managed/overview/', {'include_hidden': '1'}).data['projects']
+        reasons = {row['code']: row['hidden_reason'] for row in everything}
+        self.assertEqual((reasons['5900771'], reasons['AGR-1'], reasons['5900770']),
+                         ('synced from QHSE', 'automatic placeholder', ''))
+        # The project list members see follows the same rule; a linked AI project still finds its folder by id.
+        managed.setup_project(synced, self.admin)
+        listed = admin.get(BASE + 'scopes/', {'purpose': 'projects'}).data['results']
+        self.assertNotIn(synced.pk, {row['project'] for row in listed})
+        by_id = admin.get(BASE + 'scopes/', {'purpose': 'projects', 'project': synced.pk}).data['results']
+        self.assertEqual([row['project'] for row in by_id], [synced.pk])
+        self.assertTrue(real.pk)
+
+    def test_admin_hides_and_shows_projects(self):
+        test_project = self.make_project(code='001', name='Test Project_1')
+        synced = self.make_project(code='5900772', name='Real but synced')
+        synced.tags = ['qhse-sync']
+        synced.save()
+        admin = self.client_for(self.admin)
+        self.assertEqual(self.client_for(self.owner).post(BASE + f'managed/projects/{test_project.pk}/visibility/',
+                                                          {'hidden': True}, format='json').status_code, 403)
+        hidden = admin.post(BASE + f'managed/projects/{test_project.pk}/visibility/', {'hidden': True}, format='json')
+        self.assertEqual((hidden.status_code, hidden.data['hidden_reason']), (200, 'hidden by an administrator'))
+        shown = admin.post(BASE + f'managed/projects/{synced.pk}/visibility/', {'hidden': False}, format='json')
+        self.assertFalse(shown.data['hidden'])  # an administrator's choice wins over the sync rule
+        codes = {row['code'] for row in admin.get(BASE + 'managed/overview/').data['projects']}
+        self.assertNotIn('001', codes)
+        self.assertIn('5900772', codes)
+
+    def test_synced_projects_get_no_automatic_folder(self):
+        from apps.core.project_models import Project
+        synced = Project.objects.create(name='From QHSE', code='5900773', status='active', owner=self.owner, tags=['qhse-sync'])
+        self.assertIsNone(managed.project_scope(synced))

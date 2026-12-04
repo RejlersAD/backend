@@ -20,5 +20,6 @@ urlpatterns = [
     path('managed/standard/import/', views.managed_import_standard),
     path('managed/setup-all/', views.managed_setup_all),
     path('managed/projects/<int:project_id>/setup/', views.managed_setup_project),
+    path('managed/projects/<int:project_id>/visibility/', views.managed_project_visibility),
     path('', include(router.urls)),
 ]

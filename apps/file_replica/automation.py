@@ -182,6 +182,30 @@ def parse_line_numbers(text, pattern=None):
 VISION_PROVIDER = {'anthropic': 'claude', 'claude': 'claude', 'openai': 'openai', 'gemini': 'gemini'}
 
 
+def auto_attempts(cfg, job=None):
+    """"Auto" AI readers for drawings, in order, honouring the organization's approved-model list.
+
+    With no approved list every configured provider may read (its default vision model). With a list, a provider
+    reads only with a model on it (the person's own chat menu is already filtered by the policy); a provider
+    with no approved model is skipped rather than used against the policy."""
+    providers = cfg.get('vision_providers') or []
+    user = getattr(job, 'requested_by', None) if job is not None else None
+    if user is None:
+        return [(provider, None) for provider in providers]
+    from apps.enterprise.enforcement import active_policy
+    if not (active_policy(user) or {}).get('allowed_chat_models'):
+        return [(provider, None) for provider in providers]
+    from apps.core.ai_workspace_views import chat_models
+    menu = [row for row in chat_models(user) if row['provider'] in ('anthropic', 'openai', 'gemini')]
+    chat_id = {'claude': 'anthropic'}
+    attempts = []
+    for provider in providers:
+        row = next((row for row in menu if row['provider'] == chat_id.get(provider, provider)), None)
+        if row:
+            attempts.append((provider, row['model_id']))
+    return attempts
+
+
 def _extract(data, cfg, job=None):
     """Line numbers from one P&ID. Returns (rows, method, pages); each row says which reading found it.
 
@@ -204,7 +228,9 @@ def _extract(data, cfg, job=None):
     if cfg.get('use_vision') or chosen:
         from apps.pid_checker_v2.services.vision_extractor import extract_line_tags_via_vision
         attempts = ([(VISION_PROVIDER.get(chosen['provider']), chosen['model_id'])] if chosen
-                    else [(provider, None) for provider in cfg.get('vision_providers') or []])
+                    else auto_attempts(cfg, job))
+        if not attempts and not chosen:
+            note = ' (no AI model on the approved list can read drawings)'
         for provider, model in attempts:
             try:
                 result = extract_line_tags_via_vision(data, provider, '', model=model)

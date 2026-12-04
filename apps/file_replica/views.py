@@ -121,6 +121,12 @@ class ScopeViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
             if self.request.query_params.get(key):
                 validator = valid_project_id if key == 'project' else valid_uuid
                 qs = qs.filter(**{key + '_id': validator(self.request.query_params[key])})
+        if self.action == 'list' and purpose == 'projects' and not self.request.query_params.get('project'):
+            # Project Files lists only projects created in RADAI (see listing.py); asking for one project by id
+            # (a linked RAD Intelligence project) still finds its folder.
+            from .listing import is_listed
+            hidden = [scope.pk for scope in qs.select_related('project') if scope.project and not is_listed(scope.project)]
+            qs = qs.exclude(pk__in=hidden)
         return qs
 
     def perform_update(self, serializer):
@@ -672,10 +678,18 @@ def managed_overview(request):
               .exclude(project=None)}
     grant_counts = {row['scope']: row['n'] for row in ReplicaAccessGrant.objects.filter(scope__in=list(scopes.values()))
                     .values('scope').annotate(n=models.Count('id'))}
-    rows = []
+    from .listing import hidden_reason
+    include_hidden = request.query_params.get('include_hidden') == '1'
+    rows, hidden_count = [], 0
     for project in Project.objects.filter(is_deleted=False).order_by('code'):
+        reason = hidden_reason(project)
+        if reason:
+            hidden_count += 1
+            if not include_hidden:
+                continue
         scope = scopes.get(project.pk)
         rows.append({
+            'hidden': bool(reason), 'hidden_reason': reason,
             'project': project.pk, 'code': project.code, 'name': project.name, 'status': project.status,
             'scope': str(scope.pk) if scope else None, 'folder': scope.relative_path if scope else '',
             'setup_status': scope.setup_status if scope else '', 'setup_detail': scope.setup_detail if scope else {},
@@ -685,8 +699,25 @@ def managed_overview(request):
     return Response({
         'standard': {'scope': str(std.pk) if std else None, 'folder_count': len(folders or []),
                      'ready': bool(folders), 'root': std.relative_path if std else ''},
-        'projects': rows,
+        'projects': rows, 'hidden_count': hidden_count,
     })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated, ReplicaAdminPermission])
+def managed_project_visibility(request, project_id):
+    """Administrators: hide a project from Project Files, or show one (POST {hidden: true|false}). Nothing is deleted."""
+    from .listing import set_hidden
+    project = get_object_or_404(Project, pk=project_id, is_deleted=False)
+    hidden = request.data.get('hidden')
+    if not isinstance(hidden, bool):
+        raise ValidationError({'hidden': 'true or false.'})
+    reason = set_hidden(project, hidden)
+    scope = managed.project_scope(project)
+    if scope:
+        ReplicaChange.objects.create(scope=scope, actor=request.user, action='hide' if hidden else 'show',
+                                     path=scope.relative_path, detail={'project': project.pk})
+    return Response({'project': project.pk, 'hidden': bool(reason), 'hidden_reason': reason})
 
 
 @api_view(['POST'])
@@ -831,7 +862,8 @@ def managed_setup_all(request):
     from django.db import close_old_connections
     completed = set(ReplicaScope.objects.filter(source__mode='managed', source__purpose='projects',
                                                 setup_status='completed').values_list('project_id', flat=True))
-    pending = list(Project.objects.filter(is_deleted=False).exclude(pk__in=completed).values_list('pk', flat=True))
+    from .listing import is_listed
+    pending = [project.pk for project in Project.objects.filter(is_deleted=False).exclude(pk__in=completed) if is_listed(project)]
     if not pending:
         return Response({'queued': 0})
     if not managed.ensure_standard(request.user):
