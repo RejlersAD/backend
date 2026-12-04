@@ -341,6 +341,7 @@ def analysis_projection(deal, actor, offset=None):
                          for dimension in evaluation['rejlers_review']['dimensions']
                          for check in dimension['items'] for item in check['evidence']
                          if item.get('source_id') is not None)
+        cited_ids.update(_engine_source_ids(projected_result.get('engine')))
         evaluation['source_documents'] = {
             str(source.pk): {
                 'name': source.metadata.get('name', ''),
@@ -379,6 +380,19 @@ def analysis_projection(deal, actor, offset=None):
             'result': projected_result, 'error_code': report.error_code,
             'source_gaps': source_gaps,
             'sources': page, 'next_offset': offset + 25 if offset is not None and not stale and rows.count() > offset + 25 else None}
+
+
+def _engine_source_ids(engine):
+    """Source ids cited by the engine findings (fields, scorecard workings, clauses, next steps)."""
+    if not isinstance(engine, dict):
+        return set()
+    refs = [item.get('source') or {} for field in (engine.get('fields') or {}).values()
+            for item in field.get('candidates', [])]
+    refs += [ref for dimension in (engine.get('scorecard') or {}).get('dimensions', [])
+             for row in dimension.get('workings', []) for ref in row.get('sources', [])]
+    refs += [ref for found in (engine.get('clauses') or {}).values() for ref in found.get('sources', [])]
+    refs += [ref for step in engine.get('next_steps', []) for ref in step.get('sources', [])]
+    return {str(ref['source_id']) for ref in refs if ref.get('source_id') is not None}
 
 
 def due_analysis_ids():

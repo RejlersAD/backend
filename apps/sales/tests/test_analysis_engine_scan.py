@@ -82,6 +82,15 @@ class ScanContractTests(TestCase):
                     if item['rule_id'] == 'next.field_values_differ')
         self.assertEqual((step['kind'], step['field'], step['sources_total']), ('clarification', 'submission_deadline', 2))
 
+    def test_every_engine_citation_can_be_opened_from_the_report_view(self):
+        due = 'Submission is due by 29.11.2026 at 10 PM GST.'
+        terms = '7. Liquidated Damages\nDelay damages of 0.5% per week apply. The contractor shall provide piping design.'
+        first = self.source('Instructions to Bidders.pdf', [('Page 4', due)], folder='tender')
+        second = self.source('General Conditions.pdf', [('Page 3', terms)], folder='tender')
+        engine = oa._compile(self.report)['engine']
+        self.assertEqual(oa._engine_source_ids(engine), {str(first.pk), str(second.pk)})
+        self.assertEqual(oa._engine_source_ids(None), set())
+
     def test_scorecard_and_clause_reviews_come_from_tender_documents_only(self):
         terms = '7. Liquidated Damages\nDelay damages of 0.5% per week apply. The contractor shall provide piping design.'
         tender = self.source('General Conditions.pdf', [('Page 3', terms)], folder='tender')
