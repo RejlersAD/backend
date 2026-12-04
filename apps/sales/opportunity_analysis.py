@@ -11,22 +11,25 @@ from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.db.models import F, Q, Prefetch
+from django.db.models.functions import Length
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 
 from apps.rbac.action_policy import module_action_allowed
 from .analysis_content import CHUNK_CHARS, document_references, extract_analysis_chunks
+from .analysis_engine.ingest import read_document
 from .analysis_models import OpportunityAnalysis as Report, OpportunityAnalysisSource as Source, OpportunityAnalysisChunk as Chunk
 from .email_permissions import visible_email_intakes
 from .evidence.evidence_engine import (build_unified_evidence, document_evidence_records,
                                        email_evidence_records, resolved_value)
 from .evidence.revision_detector import revision_metadata
+from .evidence.stored_evidence import compact_claim, load_evidence_debug
 from .evidence.opportunity_evidence import extract_opportunity_evidence
 from .evidence.tender_evaluator import build_tender_evaluation
 from .models import Deal, OpportunityWorkspaceUpload
 from .opportunity_workspace import _actor, require_access, download_workspace_file
 
-VERSION = 'opportunity_sales_review_v5_management_briefing'
+VERSION = 'opportunity_sales_review_v6_engine_ingest'
 REVIEW_VERSION = 'opportunity_sow_evidence_v4'
 logger = logging.getLogger(__name__)
 
@@ -298,30 +301,27 @@ def analysis_projection(deal, actor, offset=None):
                   'chunks_total': 0, 'chunks_done': 0, 'chunks_failed': 0}
     page = []
     if offset is not None and not stale:
-        for row in rows[offset:offset + 25].prefetch_related(Prefetch('chunks', queryset=Chunk.objects.defer('text'))):
+        for row in rows[offset:offset + 25].prefetch_related(Prefetch('chunks', queryset=Chunk.objects.defer('text').annotate(chars=Length('text')))):
             claims, rejected = [], []
             parsed = []
+            rejected_total = 0
             for chunk in row.chunks.all():
-                if not chunk.text:
-                    continue
-                diagnostics = extract_opportunity_evidence(
-                    chunk.text, source_id=row.pk, source_name=row.metadata.get('name', 'Unknown source'),
-                    source_location=chunk.location,
-                )
+                diagnostics = _chunk_evidence(chunk, row)
                 claims.extend(diagnostics['extracted'])
                 rejected.extend(diagnostics['rejected'])
-                parsed.extend(diagnostics['sections_identified'])
+                rejected_total += diagnostics.get('rejected_total', len(diagnostics['rejected']))
+                parsed.extend(diagnostics['sections'])
             failed = any(chunk.status == 'failed' for chunk in row.chunks.all())
             page.append({'id': row.pk, **row.metadata, 'status': row.status, 'diagnostic': row.diagnostic,
                          'analysis_failed': failed, 'analysis_error': next(
                              (chunk.error_code for chunk in row.chunks.all() if chunk.error_code), ''),
                          'references': row.references,
                          'claims': claims[:100], 'claims_total': len(claims),
-                         'rejected': rejected[:100], 'rejected_total': len(rejected),
+                         'rejected': rejected[:100], 'rejected_total': rejected_total,
                          'sections_identified': list(dict.fromkeys(parsed)),
                          'document_discovered': True,
-                         'document_parsed': any(chunk.text for chunk in row.chunks.all()),
-                         'evidence_extracted': len(claims), 'evidence_rejected': len(rejected),
+                         'document_parsed': any(chunk.chars for chunk in row.chunks.all()),
+                         'evidence_extracted': len(claims), 'evidence_rejected': rejected_total,
                          'evidence_unresolved': sum(item.get('status') in {'likely', 'manual_review_required', 'conflict'} for item in claims),
                          'evidence_verified': sum(item.get('status') == 'verified' for item in claims)})
     projected_result = {} if stale else report.result
@@ -352,9 +352,13 @@ def analysis_projection(deal, actor, offset=None):
             'rationale': evaluation['decision']['decision_rationale'],
             'tender_evaluation': evaluation,
         }}
+    if admin_diagnostics and isinstance(projected_result, dict) and 'evidence_reasons' in projected_result:
+        # Administrators see the full claim rows, as before the stored form was compacted.
+        projected_result = {**projected_result,
+                            'evidence_debug': load_evidence_debug(projected_result, chunk_text=False)}
     if not admin_diagnostics and isinstance(projected_result, dict):
         projected_result = {key: value for key, value in projected_result.items()
-                            if key not in {'evidence_debug', 'unified_evidence'}}
+                            if key not in {'evidence_debug', 'unified_evidence', 'evidence_reasons'}}
         review = projected_result.get('manager_review')
         if isinstance(review, dict):
             review = {key: value for key, value in review.items() if key not in {'coverage', 'review_note'}}
@@ -429,7 +433,14 @@ def validate_claims(proposal, text):
     return result
 
 
+def _read(stream, name, size):
+    """Read one file with the analysis-engine readers: (chunks, diagnostic, metadata)."""
+    ingested = read_document(stream, name, size)
+    return ingested.chunks(), ingested.diagnostic, ingested.meta
+
+
 def _extract_source(source, deal, actor):
+    """(chunks, diagnostic, metadata) for one source; metadata holds the email chain and skipped parts."""
     metadata = source.metadata
     if metadata.get('provider') == 'email_attachment':
         intake = visible_email_intakes(actor).get(pk=metadata['intake_id'], opportunity=deal)
@@ -439,7 +450,7 @@ def _extract_source(source, deal, actor):
         attachment = intake.source_attachments.get(pk=metadata['attachment_id'])
         stream = read_attachment(attachment)
         try:
-            return extract_analysis_chunks(stream, attachment.name, attachment.size)
+            return _read(stream, attachment.name, attachment.size)
         finally:
             stream.close()
     if metadata['provider'] == 'email_intake':
@@ -449,14 +460,61 @@ def _extract_source(source, deal, actor):
         text = f'From: {intake.sender_name} <{intake.sender_email}>\nSubject: {intake.subject}\n\n{intake.body_preview}'
         chunks = [(f'Email part {index // CHUNK_CHARS + 1}', text[index:index + CHUNK_CHARS])
                   for index in range(0, len(text), CHUNK_CHARS)]
-        return chunks, 'email_preview_only'
+        return chunks, 'email_preview_only', {}
     if not metadata.get('file_id'):
-        return [], 'remote_identity_unavailable'
+        return [], 'remote_identity_unavailable', {}
     stream, name = download_workspace_file(deal, actor, metadata['folder'], metadata['file_id'])
     try:
-        return extract_analysis_chunks(stream, name, metadata['size'])
+        return _read(stream, name, metadata['size'])
     finally:
         stream.close()
+
+
+REJECTED_KEPT = 50  # rejected candidates kept per chunk; totals are always counted
+REPORT_REJECTED_KEPT = 10  # per source in the stored report (diagnostics only)
+
+
+def _chunk_evidence(chunk, source):
+    """Rules output for one chunk: cached in chunk.claims by the chunk step, computed when absent."""
+    cached = chunk.claims if isinstance(chunk.claims, dict) else {}
+    if cached.get('v') == VERSION:
+        return cached
+    text = chunk.text
+    if not text:
+        return {'v': VERSION, 'extracted': [], 'rejected': [], 'rejected_total': 0, 'sections': []}
+    parsed = extract_opportunity_evidence(text, source_id=source.pk,
+                                          source_name=source.metadata.get('name', 'Unknown source'),
+                                          source_location=chunk.location)
+    return {'v': VERSION, 'extracted': parsed['extracted'], 'rejected': parsed['rejected'][:REJECTED_KEPT],
+            'rejected_total': len(parsed['rejected']), 'sections': parsed['sections_identified']}
+
+
+def _is_email_source(source):
+    """Email sources: intakes, mail files, and emails saved as PDF (the reader found a message chain)."""
+    metadata = source.metadata
+    return (metadata.get('provider') == 'email_intake'
+            or PurePosixPath(str(metadata.get('name', '')).lower()).suffix in {'.msg', '.eml'}
+            or bool((metadata.get('ingest') or {}).get('messages')))
+
+
+def _email_source_records(source):
+    """Email field records per message; attached documents are not parsed as email."""
+    name = source.metadata.get('name', '')
+    messages = {item.get('location'): item for item in (source.metadata.get('ingest') or {}).get('messages', [])}
+    records = []
+    for location, text in source.chunks.order_by('ordinal').values_list('location', 'text'):
+        if location.startswith('Attachment ') or (messages and not location.startswith('Message ')):
+            continue
+        message = messages.get(location.rsplit(', part ', 1)[0], {})
+        found = email_evidence_records(message.get('subject', ''), text, source_id=source.source_key,
+                                       sender_email=message.get('from_address', ''), source_name=name)
+        revision = revision_metadata(name, text)
+        for record in found:
+            record['source_location'] = location
+            record['revision'] = revision['revision']
+            record['revision_date'] = revision.get('revision_date', '')
+        records.extend(found)
+    return records
 
 
 def _compile(report):
@@ -469,34 +527,35 @@ def _compile(report):
     deadline_order = lambda item: (0 if item['date'] and item['date'] >= today else 1 if item['date'] else 2, item['date'])
     sources = report.sources.order_by('id')
     seen = set()
-    source_diagnostics = []
+    source_diagnostics, reasons = [], []
     for source in sources:
         label = {'source_id': source.pk, 'name': source.metadata['name']}
         if source.metadata.get('sha256'):
             identical[source.metadata['sha256']].append(label)
         for ref in source.references:
             refs[ref.upper()].append(label)
-        chunks = list(source.chunks.order_by('ordinal'))
+        # Text stays in the chunk rows: the report stores references ({id, location, chars}).
+        chunks = list(source.chunks.order_by('ordinal').annotate(chars=Length('text')).defer('text'))
         diagnostics = {'source_id': source.pk, 'source_key': source.source_key,
                        'source_name': source.metadata.get('name', 'Unknown source'),
                        'provider': source.metadata.get('provider', 'unknown'), 'document_discovered': True,
-                       'document_parsed': bool(chunks) and any(chunk.text for chunk in chunks),
+                       'document_parsed': any(chunk.chars for chunk in chunks),
                        'sections_identified': [], 'evidence_extracted': 0, 'evidence_rejected': 0,
                        'evidence_unresolved': 0, 'evidence_verified': 0, 'extracted': [], 'rejected': [],
-                       'parse_status': source.status, 'parse_reason': source.diagnostic or '', 'chunks': []}
+                       'parse_status': source.status, 'parse_reason': source.diagnostic or '', 'chunks': [],
+                       'file_id': source.metadata.get('file_id'), 'folder': source.metadata.get('folder')}
         for chunk in chunks:
-            diagnostics['chunks'].append({'location': chunk.location, 'text': chunk.text})
-            parsed = extract_opportunity_evidence(chunk.text, source_id=source.pk,
-                                                   source_name=source.metadata.get('name', 'Unknown source'),
-                                                   source_location=chunk.location)
-            diagnostics['sections_identified'].extend(parsed['sections_identified'])
-            diagnostics['rejected'].extend(parsed['rejected'])
-            diagnostics['evidence_rejected'] += len(parsed['rejected'])
+            diagnostics['chunks'].append({'id': chunk.pk, 'location': chunk.location, 'chars': chunk.chars or 0})
+            parsed = _chunk_evidence(chunk, source)
+            diagnostics['sections_identified'].extend(parsed['sections'])
+            room = REPORT_REJECTED_KEPT - len(diagnostics['rejected'])
+            diagnostics['rejected'].extend(parsed['rejected'][:max(0, room)])
+            diagnostics['evidence_rejected'] += parsed.get('rejected_total', len(parsed['rejected']))
             for claim in parsed['extracted']:
                 claim = {**claim, 'excerpt': claim['excerpt'], 'location': chunk.location,
                          'source_id': source.pk, 'name': source.metadata.get('name', 'Unknown source'),
                          'file_id': source.metadata.get('file_id'), 'folder': source.metadata.get('folder')}
-                diagnostics['extracted'].append(claim)
+                diagnostics['extracted'].append(compact_claim(claim, diagnostics, reasons))
                 diagnostics['evidence_extracted'] += 1
                 diagnostics['evidence_unresolved'] += 1
                 key = digest((claim['kind'], claim['text'], claim.get('date', '')))
@@ -521,8 +580,11 @@ def _compile(report):
     # the same milestone or that the latest document overrides earlier evidence.
     unified_records = []
     for source in sources:
-        source_chunks = list(source.chunks.order_by('ordinal').values_list('location', 'text'))
+        # The email field parser runs on emails only; document fields come from the document rules.
+        if not _is_email_source(source):
+            continue
         if source.metadata.get('provider') == 'email_intake':
+            source_chunks = list(source.chunks.order_by('ordinal').values_list('location', 'text'))
             text = '\n'.join(value for _, value in source_chunks)
             source_records = email_evidence_records(
                 source.metadata.get('name', ''), text, source_id=source.source_key,
@@ -548,22 +610,13 @@ def _compile(report):
                     )
                     unified_records.extend(attachment_records)
         else:
-            document_records = document_evidence_records(
-                source.metadata.get('name', ''), source_chunks, source.source_key,
-            )
-            revision = revision_metadata(
-                source.metadata.get('name', ''), '\n'.join(text for _, text in source_chunks),
-            )
-            for record in document_records:
-                record['revision'] = revision['revision']
-                record['revision_date'] = revision.get('revision_date', '')
-            unified_records.extend(document_records)
+            unified_records.extend(_email_source_records(source))
     unified_evidence = build_unified_evidence(unified_records)
     return {'sections': {kind: values[:12] for kind, values in sections.items()},
             'item_counts': item_counts,
             'relationships': relationships[:50], 'deadline_dates': dates,
             'unified_evidence': unified_evidence,
-            'evidence_debug': source_diagnostics,
+            'evidence_debug': source_diagnostics, 'evidence_reasons': reasons,
             'review_note': 'Rules-based findings and recommendations require management review. Source excerpts support traceability, '
                            'not legal interpretation or approval. Multiple dates may refer to different milestones.'}
 
@@ -589,7 +642,7 @@ def _manager_review(report, deal, compiled):
             evidence[evidence_id] = {'source_id': 'opportunity', 'name': 'Saved Opportunity record',
                                      'location': field, 'text': str(value), 'excerpt': str(value)}
     unified = compiled.get('unified_evidence') or {}
-    source_rows = [item for group in compiled.get('evidence_debug', []) for item in group.get('extracted', [])]
+    source_rows = [item for group in load_evidence_debug(compiled, chunk_text=False) for item in group.get('extracted', [])]
     source_claim_count = len(source_rows)
     for index, item in enumerate(source_rows):
         evidence[f"source:{index}"] = {'source_id': item.get('source_id', ''), 'name': item.get('name', ''),
@@ -630,7 +683,7 @@ def _manager_review(report, deal, compiled):
                             'summary': 'Requires internal opportunity information; source text alone cannot establish this.',
                             'evidence': []} for key in REVIEW_DIMENSIONS],
             'business_risks': risks[:12], 'clarifications': clarifications[:12], 'suggested_letter': 'none',
-            'tender_evaluation': evaluation,
+            # tender_evaluation is not stored: the report view builds it from the evidence (about 20 MB on large tenders).
             'coverage': {'source_claims_considered': source_claim_count,
                          'opportunity_fields_considered': record_value_count, 'sources': report.sources.count()},
             'review_note': 'Rules-only, evidence-backed preliminary review. Internal capability, resources and commercial terms require approval before a recommendation; record the official decision separately.'}
@@ -697,17 +750,20 @@ def run_analysis_step(report_id):
         final = None
         if source:
             try:
-                parts, diagnostic = _extract_source(source, deal, actor)
-                extracted = (parts, diagnostic)
+                extracted = (*_extract_source(source, deal, actor), {})[:3]
             except PermissionDenied:
                 raise
             except Exception:
-                extracted = ([], 'source_unavailable_or_invalid')
+                extracted = ([], 'source_unavailable_or_invalid', {})
         else:
             chunk = Chunk.objects.filter(source__report=report, status='queued').select_related('source').order_by('id').first()
             if chunk:
-                claims = []
                 chunk_error = ''
+                try:  # rules run once per chunk here; the final step reuses the cached result
+                    claims = _chunk_evidence(chunk, chunk.source)
+                except Exception:
+                    logger.exception('Opportunity analysis rules failed for chunk %s', chunk.pk)
+                    claims, chunk_error = [], 'evidence_rules_failed'
             else:
                 final = _compile(report)
                 final['manager_review'] = _manager_review(report, deal, final)
@@ -723,7 +779,7 @@ def run_analysis_step(report_id):
             if locked.dirty or latest != report.snapshot:
                 locked.dirty, locked.status, locked.result = True, 'queued', {}
             elif source:
-                parts, diagnostic = extracted
+                parts, diagnostic, ingest_meta = extracted
                 # PostgreSQL text cannot hold NUL; some PDFs extract with it, which failed the whole report.
                 parts = [(location, storable_text(text)) for location, text in parts]
                 duplicate = _duplicate_source(source, parts, diagnostic)
@@ -740,6 +796,8 @@ def run_analysis_step(report_id):
                     source.status = 'extracted' if parts else 'failed'
                     source.diagnostic = diagnostic
                     source.references = document_references('\n'.join(text for _, text in parts))
+                    if ingest_meta:  # email chain, attachments and skipped helper sheets
+                        source.metadata = {**source.metadata, 'ingest': ingest_meta}
                     source.save()
                 locked.status = 'queued'
             elif chunk:

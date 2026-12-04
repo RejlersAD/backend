@@ -3,13 +3,14 @@
 import re
 from .tender_facts import source_facts, fact_diagnostics, source_coverage, written_number_conflicts
 from .rejlers_review import build_rejlers_review, WEIGHTS
+from .stored_evidence import load_evidence_debug
 from ..email_extraction import DATE_TOKEN, _date_value
 
 
 CLARIFY = 'Further client clarification required'
 
 def build_tender_evaluation(deal, compiled):
-    diagnostics = compiled.get('evidence_debug') or []
+    diagnostics = load_evidence_debug(compiled)  # stored form: claims compacted, chunk text by reference
     evidence = [item for source in diagnostics for item in source.get('extracted', [])]
     fields = (compiled.get('unified_evidence') or {}).get('selected') or {}
 
