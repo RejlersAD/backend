@@ -1,0 +1,36 @@
+# Company capability profile used by the analysis engine (RADAI-DEC-0XX, Phase 4).
+#
+# Every value is "unknown" until Sales confirms it. Nothing here is assumed. To update it,
+# export the questionnaire (manage.py analysis_engine_profile export), have Sales and the
+# discipline heads fill it in, then import it (manage.py analysis_engine_profile import <file>).
+# Allowed capability values: unknown, yes, no, partner (delivered with a partner).
+version: 1
+confirmed_by: unknown
+confirmed_on: unknown
+disciplines:
+  - {key: process, name: Process engineering, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: mechanical_static, name: Mechanical - static equipment, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: mechanical_rotating, name: Mechanical - rotating equipment, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: piping, name: Piping and layout, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: civil_structural, name: Civil and structural, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: electrical, name: Electrical, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: instrumentation_control, name: Instrumentation and control, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: telecom, name: Telecommunications, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: hse, name: HSE engineering and studies, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: asset_integrity, name: Asset integrity and inspection, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: project_management, name: Project management and controls, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: procurement_support, name: Procurement support, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: construction_supervision, name: Construction supervision, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: commissioning, name: Commissioning and start-up, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+  - {key: digital, name: Digital engineering and data, capability: unknown, in_house_staff: unknown, regions: unknown, notes: ''}
+certifications:
+  - {key: iso_9001, name: ISO 9001 quality management, held: unknown, expires: unknown, notes: ''}
+  - {key: iso_14001, name: ISO 14001 environmental management, held: unknown, expires: unknown, notes: ''}
+  - {key: iso_45001, name: ISO 45001 occupational health and safety, held: unknown, expires: unknown, notes: ''}
+  - {key: iso_27001, name: ISO 27001 information security, held: unknown, expires: unknown, notes: ''}
+  - {key: in_country_value, name: In-country value certificate, held: unknown, expires: unknown, notes: ''}
+  - {key: trade_licence, name: Trade licence covering engineering consultancy, held: unknown, expires: unknown, notes: ''}
+references:
+  # One row per completed project Sales is allowed to cite. Empty until confirmed.
+  fields: [client, project_title, scope, disciplines, contract_value, currency, year_completed, country, contact_allowed]
+  rows: []
