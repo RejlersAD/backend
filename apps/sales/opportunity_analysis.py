@@ -640,6 +640,11 @@ def storable_text(value):
     return str(value or '').replace('\x00', '')
 
 
+# Longer than the step task's hard time limit (analyze_opportunity_step), so a running step is never
+# taken over by a second worker; a lost worker's report is recovered once the lease expires.
+ANALYSIS_LEASE = timedelta(minutes=12)
+
+
 def run_analysis_step(report_id):
     """One durable extraction/provider unit per task; leases recover worker loss."""
     token, now = uuid4(), timezone.now()
@@ -648,7 +653,7 @@ def run_analysis_step(report_id):
         if (not report or (report.lease_until and report.lease_until > now)
                 or (report.next_attempt_at and report.next_attempt_at > now)):
             return False
-        report.lease_token, report.lease_until, report.status = token, now + timedelta(minutes=5), 'running'
+        report.lease_token, report.lease_until, report.status = token, now + ANALYSIS_LEASE, 'running'
         report.save()
     try:
         actor = _actor(report.requested_by_id)
@@ -761,6 +766,8 @@ def run_analysis_step(report_id):
         return True
     except Exception as error:
         code = 'access_changed' if isinstance(error, PermissionDenied) else 'analysis_unavailable'
+        if code == 'analysis_unavailable':  # previously silent; ids only, no document text
+            logger.exception('Opportunity analysis step failed for report %s', report.pk)
         Report.objects.filter(pk=report.pk, lease_token=token).update(
             status='blocked' if code == 'access_changed' else 'failed', error_code=code,
             result={}, lease_token=None, lease_until=None, updated_at=timezone.now())
