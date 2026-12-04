@@ -78,6 +78,26 @@ class ScanContractTests(TestCase):
         field = oa._compile(self.report)['engine']['fields']['submission_deadline']
         self.assertEqual((field['status'], field['selected']), ('conflict', None))
         self.assertEqual([value['date'] for value in field['values']], ['2026-11-29', '2026-12-06'])
+        step = next(item for item in oa._compile(self.report)['engine']['next_steps']
+                    if item['rule_id'] == 'next.field_values_differ')
+        self.assertEqual((step['kind'], step['field'], step['sources_total']), ('clarification', 'submission_deadline', 2))
+
+    def test_scorecard_and_clause_reviews_come_from_tender_documents_only(self):
+        terms = '7. Liquidated Damages\nDelay damages of 0.5% per week apply. The contractor shall provide piping design.'
+        tender = self.source('General Conditions.pdf', [('Page 3', terms)], folder='tender')
+        self.source('Q-ENGINE-proposal.pdf', [('Page 1', 'Our ISO 9001 certificate is attached.')], folder='proposal')
+        engine = oa._compile(self.report)['engine']
+        capability = engine['scorecard']['dimensions'][0]
+        self.assertEqual([row['requirement'] for row in capability['workings']], ['piping'])
+        self.assertEqual(capability['workings'][0]['sources'][0]['source_id'], tender.pk)
+        self.assertEqual(engine['scorecard']['dimensions'][1]['status'], 'no_requirements_found')  # own document
+        clause = engine['clauses']['liquidated_damages']['sources'][0]
+        self.assertEqual((clause['number'], clause['location']), ('7', 'Page 3'))
+        kinds = {(item['kind'], item['rule_id']) for item in engine['next_steps']}
+        self.assertIn(('review', 'next.review_clause_category'), kinds)
+        self.assertIn(('clarification', 'next.field_not_found'), kinds)
+        self.assertIn(('internal', 'next.confirm_internal_input'), kinds)
+        self.assertTrue(all(item['sources'] or item['rule_id'] for item in engine['next_steps']))
 
     def test_stale_or_missing_cache_is_recomputed(self):
         source = self.source('scope.pdf', [('Page 1', SCOPE)])

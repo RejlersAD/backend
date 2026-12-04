@@ -21,6 +21,7 @@ from .analysis_engine.ingest import read_document
 from .analysis_engine.assessment import REQUIREMENT_ROLES, build_scorecard, find_requirements
 from .analysis_engine.fields import deadline_fields
 from .analysis_engine.knowledge import load_profile
+from .analysis_engine.recommend import build_next_steps
 from .evidence.rejlers_review import WEIGHTS
 from .analysis_engine.segment import document_role, segment
 from .analysis_models import OpportunityAnalysis as Report, OpportunityAnalysisSource as Source, OpportunityAnalysisChunk as Chunk
@@ -502,6 +503,7 @@ def _chunk_evidence(chunk, source):
 # Roles whose dates are not tender facts: the bidder's own documents and internal notes.
 NOT_TENDER_EVIDENCE = {'own_document', 'internal'}
 FIELD_CANDIDATES_KEPT = 10
+CLAUSE_REFS_KEPT = 10  # clause references kept per category; totals are always counted
 
 
 def _field_candidate(found, source, chunk, group):
@@ -568,6 +570,7 @@ def _compile(report):
     sources = report.sources.order_by('id')
     seen = set()
     source_diagnostics, stored, field_candidates, requirements = [], StoredForm(), defaultdict(list), defaultdict(list)
+    clause_refs = defaultdict(lambda: {'sources': [], 'total': 0})
     own_reference = Deal.objects.filter(pk=report.opportunity_id).values_list('deal_code', flat=True).first() or ''
     for source in sources:
         label = {'source_id': source.pk, 'name': source.metadata['name']}
@@ -604,6 +607,19 @@ def _compile(report):
                         {'source_id': source.pk, 'name': diagnostics['source_name'], 'location': chunk.location,
                          'chunk_id': chunk.pk, 'start': found['start'], 'end': found['end'],
                          'excerpt': found['excerpt'], 'role': diagnostics['role'], 'rule_id': found['rule_id']})
+                for clause in parsed.get('clauses', []):
+                    if not clause.get('categories'):
+                        continue
+                    strongest = clause['categories'][0]  # heading matches first
+                    found = clause_refs[strongest['category']]
+                    found['total'] += 1
+                    if len(found['sources']) < CLAUSE_REFS_KEPT:
+                        found['sources'].append(
+                            {'source_id': source.pk, 'name': diagnostics['source_name'], 'location': chunk.location,
+                             'chunk_id': chunk.pk, 'start': clause['start'], 'end': clause['end'],
+                             'number': clause.get('number', ''), 'heading': clause.get('heading', ''),
+                             'role': diagnostics['role'], 'rule_id': strongest['rule_id'],
+                             'matched': strongest['matched']})
             for claim in parsed['extracted']:
                 claim = {**claim, 'excerpt': claim['excerpt'], 'location': chunk.location,
                          'source_id': source.pk, 'name': source.metadata.get('name', 'Unknown source'),
@@ -626,8 +642,10 @@ def _compile(report):
     sections['deadline'].sort(key=deadline_order)
     engine = {'fields': {field: _field_summary(values) for field, values in field_candidates.items()},
               'roles': dict(Counter(group.get('role', 'other') for group in source_diagnostics)),
+              'clauses': dict(clause_refs),
               # No thresholds are approved: the scorecard shows workings and what Sales must confirm.
               'scorecard': build_scorecard(requirements, load_profile(), WEIGHTS)}
+    engine['next_steps'] = build_next_steps(engine['fields'], engine['scorecard'], engine['clauses'])
     relationships = [{'kind': 'shared_reference', 'reference': key, 'sources': values}
                      for key, values in refs.items() if len(values) > 1]
     relationships.extend({'kind': 'identical_content', 'reference': 'Same file content', 'sources': values}
