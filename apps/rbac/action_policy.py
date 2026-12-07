@@ -385,6 +385,12 @@ def operation_action(request, view):
         return 'update' if request.data.get('order_id') else 'create'
     if (
         view.__class__.__module__ == 'apps.procurement.views'
+        and view.__class__.__name__ == 'PurchaseOrderViewSet'
+        and operation in {'send_to_vendor', 'reconcile_transmission'}
+    ):
+        return 'update'
+    if (
+        view.__class__.__module__ == 'apps.procurement.views'
         and view.__class__.__name__ == 'PODocumentViewSet'
         and getattr(view, 'action', '') == 'preview_signed_pdf'
         and record_workflow_not_denied(request.user, 'procurement_orders', 'read')

@@ -55,8 +55,14 @@ effective update access and rejected state under a lock. It returns the updated
 PR representation. Ordinary PATCH requests cannot edit a rejected PR, reopen it
 or replace its archived history. Saves, submission and decisions after reopening
 require the current timestamp, so an old tab cannot change or decide a new round.
-Cancelled exists as a PR status, but the inspected workflow does not provide a
-general cancellation command.
+`POST /api/v1/procurement/requisitions/{id}/cancel/` cancels an eligible draft,
+submitted, in-review, approved or rejected PR when the issuer or super
+administrator supplies a mandatory reason and the exact `expected_updated_at`.
+Converted records and records already linked to a PO cannot be cancelled.
+Pending assignments are retained as history but marked cancelled, approval
+notices become obsolete on delivery revalidation, and the command appends an
+immutable audit-log and metadata-history entry. Affected issuer/requester and
+assigned participants receive informational notices.
 
 **Linking differs from conversion.** Native PO creation requires an existing PR,
 but creation/linking can associate a PR still in Draft, Submitted or In Review.
@@ -77,11 +83,23 @@ decision. Legacy POs without a PR remain supported for permitted edits.
    and approves with their saved signature or rejects. Approval is recorded
    separately from the PO lifecycle status, so an approved PO may still display
    Draft. Every configured PO stage must approve before progression is allowed.
-4. **Record issue and delivery progress.** The supported forward statuses are
+4. **Transmit and record the issued revision.** Send to Vendor now uses the
+controlled transmission command. It requires complete PO approval evidence, a
+valid PO number and vendor email, generates the approved PDF and records queued,
+email-transport-accepted or failed evidence. The PO becomes Sent only after the
+configured email transport accepts the message. Transport acceptance is not
+proof that the vendor read, received or acknowledged the email. Failed attempts
+retain the draft and audit evidence and require a new retry request.
+Queued attempts whose result is uncertain are never automatically resent after a
+request replay, process restart or database recovery. An authorized operator
+must use `POST /api/v1/procurement/orders/{id}/reconcile-transmission/` with the
+request UUID, current timestamp, `not_sent` or `delivery_uncertain`, and a
+reason. Reconciliation does not send another email.
+5. **Record delivery progress.** The supported forward statuses are
    Draft, Sent to Vendor, Acknowledged by Vendor, In Progress, Partially Received
    and Completed. These are available states, not a requirement to visit every
    intermediate state. The server rechecks approval evidence on progression.
-5. **Record and confirm receipt.** Goods Receipts shows approved issued POs with
+6. **Record and confirm receipt.** Goods Receipts shows approved issued POs with
    remaining quantity/service value beside the receipt register. Record actual
    delivered evidence as Pending. The authorized recorder can explicitly confirm
    delivery; configured inspection authority can instead accept or reject it.
@@ -89,12 +107,12 @@ decision. Legacy POs without a PR remain supported for permitted edits.
    evidence determines
    partial versus full coverage; accepting a receipt does not close the PO.
    Mark Complete requires full accepted coverage as well as valid PO approvals.
-6. **Reconcile missing historical evidence.** Completed POs without full accepted
+7. **Reconcile missing historical evidence.** Completed POs without full accepted
    coverage appear in the reconciliation queue. An authorized recorder supplies
    actual receipt/service evidence and a reason; delivery confirmation or
    configured inspection remains a separate decision.
    This preserves the completed PO and its history instead of reopening it.
-7. **Capture the supplier invoice.** Finance's awaiting-invoice queue uses
+8. **Capture the supplier invoice.** Finance's awaiting-invoice queue uses
    remaining canonical PO allocations. Import opens with the PO selected and
    requires the actual supplier document and explicit confirmation. Confirmed PO
    links remain visible in the invoice register. Receipt coverage or PO completion
@@ -111,13 +129,14 @@ without creating approval evidence. Completed and Cancelled POs cannot be
 reopened through an ordinary status change. Once any PO approval is recorded,
 commercial terms are protected; a commercial change requires a revised PO.
 
-**Current delivery limits:** the **Send to Vendor** screen action records the
-Sent status. Its current implementation does not itself email or transmit the
-document to the supplier. A Sent label is therefore not proof of vendor receipt.
-PR/PO approval notifications use RADAI alerts and request Teams delivery, which
-depends on configured transport, worker availability and recipient eligibility.
-These assignment flows do not request email delivery. Saving or seeing a
-notification record does not prove delivery through an external channel.
+**Current delivery limit:** the **Send to Vendor** action transmits to the
+recorded vendor email, but RADAI cannot confirm mailbox delivery, reading or
+vendor acknowledgement. Outcome, receipt and transmission-failure notifications
+are informational and carry `requires_action: false`. PR approval assignment
+notifications use RADAI alerts and Teams; PO approval assignments additionally
+request email. All external delivery still depends on configured transport,
+workers and recipient eligibility. Saving or seeing a notification record does
+not prove external delivery.
 
 ## Review commercial fields from an uploaded PO
 
@@ -242,6 +261,9 @@ this export contract: save the intended permitted changes before downloading.
 - [PO assignments and decisions](../apps/procurement/services/purchase_order_approvals.py)
 - [PO lifecycle guards](../apps/procurement/services/purchase_order_lifecycle.py)
   and [approval controls](PROCUREMENT_APPROVAL_CONTROLS.md)
+- [Controlled PR cancellation](../apps/procurement/services/requisition_workflow.py)
+  and [vendor PO transmission](../apps/procurement/services/vendor_transmission.py)
+- [Procurement outcome notifications](../apps/procurement/services/procurement_notifications.py)
 - [Business eligibility and configured receipt authority](BUSINESS_APPROVAL_ELIGIBILITY.md)
 - [API actions and receipt acceptance](../apps/procurement/views.py),
   [record validation](../apps/procurement/serializers.py) and

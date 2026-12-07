@@ -263,6 +263,7 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
     default_level_zero_approver = serializers.SerializerMethodField()
     project_numbers = serializers.SerializerMethodField()
     can_approve = serializers.SerializerMethodField()
+    can_cancel = serializers.SerializerMethodField()
     can_reopen = serializers.SerializerMethodField()
     current_approval = serializers.SerializerMethodField()
     registration_warnings = serializers.SerializerMethodField()
@@ -283,6 +284,8 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
         'approval_reassignment_history',
         'approval_revision_history',
         'project_reference_reviews',
+        'cancellation',
+        'cancellation_history',
     )
 
     DISPLAY_USER_FIELDS = (
@@ -373,7 +376,7 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
             # Dynamic Approval Workflow
             'approval_workflow_config', 'approval_hierarchy', 'current_approval_step',
             'source_approval_review', 'default_level_zero_approver',
-            'can_approve', 'current_approval', 'registration_warnings',
+            'can_approve', 'can_cancel', 'current_approval', 'registration_warnings',
             'can_reassign_approvers', 'reassignable_approval_stage_indices', 'approval_reassignments', 'can_reopen',
             
             # Approvals Section (Fields 16-21) - Enhanced with new tiers
@@ -846,6 +849,17 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
         from .services.requisition_revisions import can_reopen
         return can_reopen(obj, self.context.get('request'))
 
+    def get_can_cancel(self, obj):
+        request = self.context.get('request')
+        actor = getattr(request, 'user', None)
+        if request is None or not actor:
+            return False
+        from apps.rbac.action_policy import request_action_allowed
+        return (
+            request_action_allowed(request, 'procurement_requisitions', 'update')
+            and RequisitionWorkflowService.can_cancel(obj, actor)
+        )
+
     def get_registration_warnings(self, obj):
         from .services.requisition_registration import requisition_registration_warnings
 
@@ -1190,6 +1204,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     lifecycle_block_reason = serializers.SerializerMethodField()
     commercial_edit_locked = serializers.SerializerMethodField()
     commercial_edit_lock_reason = serializers.SerializerMethodField()
+    vendor_transmission = serializers.SerializerMethodField()
     
     # Project linkage fields (soft-coded relationship)
     project_name = serializers.CharField(source='project.project_name', read_only=True, allow_null=True)
@@ -1249,6 +1264,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             'approval_log', 'final_approver_notes', 'can_approve', 'current_approval',
             'can_send_to_vendor', 'can_complete', 'lifecycle_block_reason',
             'commercial_edit_locked', 'commercial_edit_lock_reason',
+            'vendor_transmission',
             
             # Order confirmation (vendor response)
             'confirmation_date', 'seller_contact_person', 'seller_phone', 'seller_fax', 'seller_email',
@@ -1320,6 +1336,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     def validate_contact_persons(self, value):
         from .services.procurement_lifecycle import RETAINED_ATTACHMENTS, RETAINED_SOURCES
         from .services.purchase_order_document_options import validate_order_document_options
+        from .services.vendor_transmission import TRANSMISSION_KEY
 
         if not isinstance(value, dict):
             raise serializers.ValidationError('Contact details must be an object.')
@@ -1329,7 +1346,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(exc.detail['contact_persons']) from exc
         value = dict(value)
         existing = getattr(self.instance, 'contact_persons', None) or {}
-        for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS):
+        for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS, TRANSMISSION_KEY):
             value.pop(key, None)
             if key in existing:
                 value[key] = existing[key]
@@ -1426,6 +1443,10 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     def get_lifecycle_block_reason(self, obj):
         return self._lifecycle_capabilities(obj)['lifecycle_block_reason']
 
+    def get_vendor_transmission(self, obj):
+        from .services.vendor_transmission import latest_transmission
+        return latest_transmission(obj)
+
     def get_commercial_edit_locked(self, obj):
         return commercial_edit_locked(obj)
 
@@ -1447,6 +1468,19 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        contacts = attrs.get('contact_persons')
+        if isinstance(contacts, dict):
+            from .services.vendor_transmission import TRANSMISSION_KEY
+            current = (getattr(self.instance, 'contact_persons', None) or {}).get(TRANSMISSION_KEY)
+            supplied = contacts.get(TRANSMISSION_KEY)
+            if (
+                TRANSMISSION_KEY in contacts
+                and supplied != current
+                and not self.context.get('vendor_transmission_service')
+            ):
+                raise serializers.ValidationError({
+                    'contact_persons': 'Vendor transmission evidence is recorded only by the controlled transmission command.'
+                })
         # Result fields are written only by the decision or reviewed-source
         # services. Older forms may still echo this optional date on save.
         if 'receiving_basis' in getattr(self, 'initial_data', {}):
@@ -1531,6 +1565,14 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         if self.instance is not None:
             protect_purchase_order_content(self.instance, attrs)
             if 'status' in attrs and attrs['status'] != self.instance.status:
+                if (
+                    self.instance.status == 'draft'
+                    and attrs['status'] == 'sent'
+                    and not self.context.get('source_document_import')
+                ):
+                    raise serializers.ValidationError({
+                        'status': 'Use the controlled Send to Vendor action so the approved PO is transmitted and the attempt is audited.'
+                    })
                 validate_purchase_order_transition(self.instance, attrs['status'], approval_log=attrs.get('approval_log'))
         return attrs
     
@@ -1570,6 +1612,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
 
         original_approval_log = copy.deepcopy(instance.approval_log or [])
         old_pr_id = instance.pr_reference_id
+        previous_status = instance.status
         selected_pr = validated_data.get('pr_reference', instance.pr_reference)
         pr_ids = {value for value in (old_pr_id, selected_pr.pk if selected_pr else None) if value}
         locked_prs = {
@@ -1642,8 +1685,9 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
                                              if not (isinstance(entry, dict) and entry.get('type') == 'signed_purchase_order_pdf')] + originals
         if 'contact_persons' in validated_data:
             from .services.procurement_lifecycle import RETAINED_ATTACHMENTS, RETAINED_SOURCES
+            from .services.vendor_transmission import TRANSMISSION_KEY
             contacts = instance.contact_persons or {}
-            for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS):
+            for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS, TRANSMISSION_KEY):
                 validated_data['contact_persons'].pop(key, None)
                 if key in contacts:
                     validated_data['contact_persons'][key] = contacts[key]
@@ -1670,6 +1714,11 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         elif order.pr_reference_id and order.po_number != previous_number:
             associate_requisition_order(locked_prs[order.pr_reference_id], order.po_number)
         transaction.on_commit(lambda: notify_assigned_approvers(order), robust=True)
+        if previous_status != order.status and order.status == 'completed':
+            from .services.procurement_notifications import notify_purchase_order_outcome
+            notify_purchase_order_outcome(
+                order, 'completed', self.context['request'].user, status='completed',
+            )
         return order
 
 

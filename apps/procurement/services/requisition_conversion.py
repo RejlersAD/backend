@@ -218,6 +218,17 @@ class RequisitionConversionService:
         requester_name = ''
         if pr.issued_by:
             requester_name = pr.issued_by.get_full_name() or pr.issued_by.email
+        buyer_contacts = {}
+        issuer_id = getattr(pr.issued_by, 'pk', getattr(pr.issued_by, 'id', None)) if pr.issued_by else None
+        issuer_email = str(getattr(pr.issued_by, 'email', '') or '') if pr.issued_by else ''
+        if pr.issued_by and issuer_id and issuer_email and getattr(pr.issued_by, 'is_active', True):
+            buyer_contacts = {
+                'buyer_references': [{
+                    'user_id': str(issuer_id),
+                    'email': issuer_email,
+                    'name': requester_name,
+                }],
+            }
 
         pricing_data = pr.price_remarks_data if isinstance(pr.price_remarks_data, dict) else {}
         project_reference = requisition_project_reference(pr)
@@ -246,6 +257,9 @@ class RequisitionConversionService:
             seller_phone=vendor.phone or '',
             seller_email=vendor.email or '',
             seller_address=vendor.address or '',
+            buyer_reference_pm=requester_name,
+            buyer_reference_email=issuer_email,
+            contact_persons=buyer_contacts,
             title=pr.product_service or pr.title or f'Purchase Order for {pr.pr_number}',
             description=pr.description_reason or '',
             category=pr.category or 'other',

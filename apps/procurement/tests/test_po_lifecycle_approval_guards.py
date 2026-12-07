@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -57,7 +58,10 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
             RoleModule.objects.get_or_create(role=self.role, module=module)
             for permission in module.permissions.filter(action__in=actions, is_active=True):
                 RolePermission.objects.get_or_create(role=self.role, permission=permission)
-        self.vendor = Vendor.objects.create(vendor_code='LIFECYCLE', name='Lifecycle supplier', status='active')
+        self.vendor = Vendor.objects.create(
+            vendor_code='LIFECYCLE', name='Lifecycle supplier', status='active',
+            email='approved-test-recipient@example.test',
+        )
         self.pr = PurchaseRequisition.objects.create(
             pr_number='RAD-PRJ-PR-0450_2026', issued_by=self.user, requested_by=self.user,
             vendor=self.vendor, status='draft',
@@ -89,6 +93,23 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
             'approved_by_id': str(self.user.pk), 'approved_by_email': self.user.email,
             'status': 'Approved',
         }]
+
+    def send_to_vendor(self, order):
+        order.refresh_from_db()
+        with (
+            patch(
+                'apps.procurement.services.vendor_transmission.build_purchase_order_pdf',
+                return_value=(b'%PDF synthetic approved order', []),
+            ),
+            patch(
+                'apps.procurement.services.vendor_transmission.EmailMultiAlternatives.send',
+                return_value=1,
+            ),
+        ):
+            return self.client.post(f'{BASE}orders/{order.pk}/send_to_vendor/', {
+                'request_id': str(uuid4()),
+                'expected_updated_at': order.updated_at.isoformat(),
+            }, format='json')
 
     def source_row(self, order, **overrides):
         document = PODocument.objects.create(
@@ -130,7 +151,7 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
 
     def test_send_action_blocks_pending_without_changing_evidence(self):
         order = self.order()
-        response = self.client.post(f'{BASE}orders/{order.pk}/send_to_vendor/', {}, format='json')
+        response = self.send_to_vendor(order)
         self.assertEqual(response.status_code, 400, response.data)
         order.refresh_from_db()
         self.assertEqual(order.status, 'draft')
@@ -138,9 +159,10 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
 
     def test_approved_route_can_be_sent_acknowledged_and_completed(self):
         order = self.order(approval_log=self.approved_rows(), items=[{'quantity': '1', 'unit': 'EA'}])
-        for operation in ('send_to_vendor', 'acknowledge'):
-            response = self.client.post(f'{BASE}orders/{order.pk}/{operation}/', {}, format='json')
-            self.assertEqual(response.status_code, 200, response.data)
+        response = self.send_to_vendor(order)
+        self.assertEqual(response.status_code, 200, response.data)
+        response = self.client.post(f'{BASE}orders/{order.pk}/acknowledge/', {}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
         Receipt.objects.create(receipt_number='FULL-EVIDENCE', purchase_order=order, status='accepted',
                                items_received=[{'line_number': 1, 'received_qty': '1', 'accepted_qty': '1'}])
         response = self.client.patch(f'{BASE}orders/{order.pk}/', {'status': 'completed'}, format='json')
@@ -169,7 +191,7 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
         rows = self.approved_rows()
         rows[0]['approved_by_email'] = 'someone-else@example.test'
         order = self.order(approval_log=rows)
-        response = self.client.post(f'{BASE}orders/{order.pk}/send_to_vendor/', {}, format='json')
+        response = self.send_to_vendor(order)
         self.assertEqual(response.status_code, 400, response.data)
         self.assertIn('signer', str(response.data).lower())
 
@@ -186,7 +208,7 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
         row, _document = self.source_row(order)
         order.approval_log = [row]
         order.save(update_fields=['approval_log'])
-        response = self.client.post(f'{BASE}orders/{order.pk}/send_to_vendor/', {}, format='json')
+        response = self.send_to_vendor(order)
         self.assertEqual(response.status_code, 200, response.data)
 
     def test_external_evidence_requires_actual_verified_document_for_this_order(self):
@@ -228,7 +250,7 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
             with self.subTest(mismatch=mismatch):
                 document.extracted_data = {'signature_verified': True, 'approval_evidence_complete': True, **mismatch}
                 document.save(update_fields=['extracted_data'])
-                response = self.client.post(f'{BASE}orders/{order.pk}/send_to_vendor/', {}, format='json')
+                response = self.send_to_vendor(order)
                 self.assertEqual(response.status_code, 400, response.data)
                 order.refresh_from_db()
                 self.assertEqual(order.status, 'draft')
@@ -239,7 +261,7 @@ class PurchaseOrderLifecycleApprovalGuardsTests(TestCase):
             'comments': 'Approved on source purchase requisition.',
         }])
         self.assertEqual(purchase_order_transition_issue(order, 'sent'), '')
-        response = self.client.post(f'{BASE}orders/{order.pk}/send_to_vendor/', {}, format='json')
+        response = self.send_to_vendor(order)
         self.assertEqual(response.status_code, 200, response.data)
 
     def test_receipt_accept_rolls_back_when_order_approval_pending(self):

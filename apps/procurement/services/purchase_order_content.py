@@ -63,7 +63,10 @@ def _field_value(field, value):
             pass
     if field == 'contact_persons' and isinstance(value, dict):
         # Storage retention bookkeeping is not part of the approved document.
-        value = {key: item for key, item in value.items() if not str(key).startswith('_retained_')}
+        value = {
+            key: item for key, item in value.items()
+            if not str(key).startswith('_retained_') and key != '_vendor_transmission_history'
+        }
     return _canonical(value)
 
 

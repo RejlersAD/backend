@@ -95,6 +95,9 @@ def eligible_stage_assignee(user, stage, module):
         return _eligible_selected_employee(user, module)
     if not approval_access(user, module):
         return False
+    positions = stage_positions(stage)
+    if not positions or not has_business_position(user, positions):
+        return False
     from apps.hr_core.models import EmployeeMaster
     employment_status = EmployeeMaster.objects.filter(user_id=user.pk).values_list(
         'employment_status', flat=True,

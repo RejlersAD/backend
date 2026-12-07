@@ -250,6 +250,16 @@ def normalize_assignments(
                 'approved_at': previous.get('approved_at', previous.get('date', '')),
                 'comments': previous.get('comments', ''),
                 'signature': previous.get('signature', ''),
+                **{
+                    field: previous[field]
+                    for field in (
+                        'decided_at', 'decided_by_id', 'decided_by_email', 'decided_by_name',
+                        'approved_by_id', 'approved_by_email', 'approved_by_name',
+                        'rejected_by_id', 'rejected_by_email', 'rejected_by_name',
+                        'signature_user_id', 'signature_user_email', 'content_fingerprint',
+                    )
+                    if field in previous
+                },
             })
         return normalized
 
@@ -583,5 +593,14 @@ def record_decision(order, actor, decision, stage='', comment='', require_signat
                 previous_level=_entry_level(entry, index),
             ),
             robust=True,
+        )
+    from .procurement_notifications import notify_purchase_order_outcome
+    if decision == 'reject':
+        notify_purchase_order_outcome(
+            locked, 'rejected', actor, status=getattr(locked, 'status', 'draft'), reason=str(comment or '').strip(),
+        )
+    elif not next_entries:
+        notify_purchase_order_outcome(
+            locked, 'approved', actor, status=getattr(locked, 'status', 'draft'),
         )
     return locked, entry

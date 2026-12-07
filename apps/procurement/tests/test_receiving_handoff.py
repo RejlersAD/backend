@@ -130,6 +130,31 @@ class ReceivingHandoffTests(TestCase):
         self.assertEqual(summary['lines'][0]['available'], '8.25')
         self.assertEqual(len(first.data['workflow_history']), 1)
 
+    def test_recording_and_inspection_create_information_notifications(self):
+        po = self.order()
+        with (
+            patch('apps.notifications.services.NotificationService.create_notification') as notify,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            data = self.record(po, '2.00')
+        self.assertTrue(any(
+            call.kwargs['metadata'].get('event_type') == 'receipt_recorded'
+            and call.kwargs['metadata'].get('requires_action') is False
+            for call in notify.call_args_list
+        ))
+
+        notify.reset_mock()
+        with (
+            patch('apps.notifications.services.NotificationService.create_notification') as inspection_notify,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            decision = self.decide(data)
+        self.assertEqual(decision.status_code, 200, decision.data)
+        self.assertTrue(any(
+            call.kwargs['metadata'].get('event_type') == 'receipt_accepted'
+            for call in inspection_notify.call_args_list
+        ))
+
     def test_operation_collision_actor_or_payload_cannot_reuse_request(self):
         po = self.order()
         payload = self.payload(po)

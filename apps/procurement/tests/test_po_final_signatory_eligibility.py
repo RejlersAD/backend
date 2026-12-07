@@ -124,7 +124,7 @@ class POFinalSignatoryEligibilityTests(TestCase):
                 self.assertIsNone(self.order.approved_at)
                 self.assertEqual(EmployeeMaster.objects.get(user=self.ceo).designation, title)
 
-    def test_active_po_approver_can_be_assigned_regardless_of_hr_title(self):
+    def test_final_signatory_rejects_unrecognized_hr_titles(self):
         for title in (
             'Senior VP, Middle East Region', 'Vice President', 'Chief Operating Officer',
             f'Assistant to the {COMBINED_TITLE}', f'Former {COMBINED_TITLE}',
@@ -136,28 +136,25 @@ class POFinalSignatoryEligibilityTests(TestCase):
         ):
             with self.subTest(title=title):
                 EmployeeMaster.objects.filter(user=self.ceo).update(designation=title)
-                self.assertIn(str(self.ceo.pk), {row['id'] for row in self.candidates()})
-                self.assertEqual(normalize_assignments(
-                    [self.assignment()], require_core=False,
-                )[0]['user_id'], str(self.ceo.pk))
+                self.assert_not_eligible()
 
     def test_full_ceo_title_does_not_supply_finance_or_operations_authority(self):
         for position in ('finance', 'operations'):
             with self.subTest(position=position):
                 self.assertFalse(has_business_position(self.ceo, position))
 
-    def test_missing_hr_record_does_not_override_explicit_assignment_and_permission(self):
+    def test_missing_hr_record_excludes_candidate_but_draft_assignment_is_retained(self):
         UserProfile.objects.filter(user=self.ceo).update(job_title=COMBINED_TITLE)
         EmployeeMaster.objects.filter(user=self.ceo).delete()
-        self.assertIn(str(self.ceo.pk), {row['id'] for row in self.candidates()})
+        self.assertNotIn(str(self.ceo.pk), {row['id'] for row in self.candidates()})
         response = self.save_assignment()
         self.assertEqual(response.status_code, 200, response.data)
         self.order.refresh_from_db()
         self.assertEqual(self.order.approval_log[0]['user_id'], str(self.ceo.pk))
 
-    def test_secondary_hr_title_does_not_override_explicit_assignment(self):
+    def test_secondary_hr_title_only_fills_an_empty_primary_designation(self):
         EmployeeMaster.objects.filter(user=self.ceo).update(designation='Engineer', job_title_uae=COMBINED_TITLE)
-        self.assertIn(str(self.ceo.pk), {row['id'] for row in self.candidates()})
+        self.assertNotIn(str(self.ceo.pk), {row['id'] for row in self.candidates()})
         EmployeeMaster.objects.filter(user=self.ceo).update(designation='')
         self.assertIn(str(self.ceo.pk), {row['id'] for row in self.candidates()})
         self.assertEqual(normalize_assignments([self.assignment()], require_core=False)[0]['user_id'], str(self.ceo.pk))

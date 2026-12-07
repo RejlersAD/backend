@@ -1495,6 +1495,19 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         return Response(self._build_requisition_response(pr))
 
     @action(detail=True, methods=['post'])
+    def cancel(self, request, pk=None):
+        """Cancel an eligible recommendation and retain the complete audit history."""
+        if set(request.data) - {'reason', 'expected_updated_at'}:
+            raise ValidationError({'error': 'Cancellation accepts only a reason and the saved timestamp.'})
+        pr = RequisitionWorkflowService.cancel(
+            pk,
+            request.user,
+            request.data.get('reason', ''),
+            request.data.get('expected_updated_at', empty),
+        )
+        return Response(self._build_requisition_response(pr))
+
+    @action(detail=True, methods=['post'])
     def submit(self, request, pk=None):
         """Explicitly start approval after a saved draft has been confirmed."""
         from django.db import transaction
@@ -2566,23 +2579,33 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'])
     def send_to_vendor(self, request, pk=None):
-        from django.db import transaction
-        from .services.purchase_order_lifecycle import lock_purchase_order, validate_purchase_order_transition
+        from .services.vendor_transmission import transmit_purchase_order
 
-        with transaction.atomic():
-            po = lock_purchase_order(self.get_object())
-            if po.status != 'draft':
-                raise ValidationError({'error': 'Only draft POs can be sent'})
-            validate_purchase_order_transition(po, 'sent')
-            verified, message = PurchaseOrderNumberService.verify(
-                po.po_number,
-                po.pr_reference.pr_number if po.pr_reference_id else None,
-            )
-            if not verified:
-                raise ValidationError({'error': f'PO number verification failed: {message}'})
-            po.status = 'sent'
-            po.save(update_fields=['status', 'updated_at'])
-            return Response(self.get_serializer(po).data)
+        order, attempt, replayed = transmit_purchase_order(self.get_object(), request.user, request.data)
+        payload = self.get_serializer(order).data
+        payload.update({
+            'message': (
+                'The email transport accepted this Purchase Order. Vendor receipt is not yet confirmed.'
+            ),
+            'transmission': attempt,
+            'replayed': replayed,
+            'database_confirmed': True,
+        })
+        return Response(payload)
+
+    @action(detail=True, methods=['post'], url_path='reconcile-transmission')
+    def reconcile_transmission(self, request, pk=None):
+        from .services.vendor_transmission import reconcile_vendor_transmission
+
+        order, attempt = reconcile_vendor_transmission(self.get_object(), request.user, request.data)
+        payload = self.get_serializer(order).data
+        payload.update({
+            'message': (
+                'Transmission evidence reconciled. No automatic resend was performed.'
+            ),
+            'transmission': attempt,
+        })
+        return Response(payload)
     
     @action(detail=True, methods=['post'])
     def acknowledge(self, request, pk=None):
