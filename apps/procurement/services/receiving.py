@@ -583,6 +583,8 @@ def confirm_receipt_delivery(observed, request):
     receipt.save(update_fields=['status', 'items_received', 'workflow_history', 'updated_at'])
     po.save(update_fields=['updated_at'])
     receipt.purchase_order = po
+    from .procurement_notifications import notify_receipt_event
+    notify_receipt_event(receipt, 'delivery_confirmed', request.user)
     return receipt
 
 
@@ -634,6 +636,8 @@ def record_receipt(validated, request, *, reconciliation=False):
             raise ReceivingConflict('This request identifier has already been used.') from exc
         raise
     po.save(update_fields=['updated_at'])
+    from .procurement_notifications import notify_receipt_event
+    notify_receipt_event(receipt, 'recorded', request.user, reason=reason)
     return receipt
 
 
@@ -695,6 +699,13 @@ def decide_receipt(observed, request, *, accept):
     # Receiving state is derived separately. A receipt never closes the entire PO.
     po.save(update_fields=['updated_at'])
     receipt.purchase_order = po
+    from .procurement_notifications import notify_receipt_event
+    notify_receipt_event(
+        receipt,
+        'accepted' if accept else 'rejected',
+        request.user,
+        reason=reason,
+    )
     return receipt
 
 

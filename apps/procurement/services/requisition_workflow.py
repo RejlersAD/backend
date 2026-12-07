@@ -1,6 +1,7 @@
 ﻿"""Transactional state transitions for Purchase Requisitions."""
 
 from decimal import Decimal
+from copy import deepcopy
 import re
 from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
 from django.contrib.auth import get_user_model
@@ -270,7 +271,7 @@ class RequisitionWorkflowService:
         """
         from apps.rbac.action_policy import record_workflow_not_denied
         from apps.rbac.approval_eligibility import approval_access
-        from .approval_eligibility import is_employee_selected_pr_stage
+        from .approval_eligibility import is_employee_selected_pr_stage, position_matches_stage
 
         assigned_email = cls._stage_email(stage)
         assigned_id = stage.get('user_id') or stage.get('approver_id')
@@ -302,6 +303,8 @@ class RequisitionWorkflowService:
         if employee is not None and employee.employment_status not in ('active', 'probation', 'notice_period'):
             return 'inactive_employee', 'the assigned employee does not have an active employment status.'
         selected_employee = is_employee_selected_pr_stage(stage)
+        if not selected_employee and not position_matches_stage(recipient, stage):
+            return 'missing_business_position', 'the assigned employee does not hold the current business position required by this approval stage.'
         permitted = (
             record_workflow_not_denied(recipient, MODULE_PR, 'approve')
             if selected_employee else approval_access(recipient, MODULE_PR)
@@ -625,7 +628,9 @@ class RequisitionWorkflowService:
         ]
 
         notify_next = None
+        finalized_native_review = False
         if not unresolved:
+            finalized_native_review = not evidence_recovery
             pr.current_approval_step = len(workflow)
             pr.status = 'converted' if evidence_recovery else 'approved'
             pr.approved_by = actor
@@ -660,6 +665,11 @@ class RequisitionWorkflowService:
         pr.save()
         if notify_next is not None:
             cls._notify_level(pr, workflow, next_level, **notify_next)
+        if finalized_native_review:
+            from .procurement_notifications import notify_requisition_outcome
+            notify_requisition_outcome(
+                pr, 'approved', actor, status=canonicalize_pr_status(pr.status),
+            )
         return pr
 
     @classmethod
@@ -709,6 +719,12 @@ class RequisitionWorkflowService:
                     candidate.pop('evidence_requested_by_id', None)
                     candidate.pop('evidence_requested_by_name', None)
         pr.save()
+        if not evidence_recovery:
+            from .procurement_notifications import notify_requisition_outcome
+            notify_requisition_outcome(
+                pr, 'rejected', actor, status='rejected', reason=trimmed_reason,
+                include_workflow=True,
+            )
         return pr
 
     @classmethod
@@ -773,3 +789,94 @@ class RequisitionWorkflowService:
         pr.save(update_fields=['approval_workflow_config', 'current_approval_step', 'updated_at'])
         cls._notify_level(pr, workflow, first_level, force=True)
         return pr, len(unresolved)
+
+    @classmethod
+    @transaction.atomic
+    def cancel(cls, pr_id, actor, reason, expected_updated_at=empty):
+        pr = get_object_or_404(PurchaseRequisition.objects.select_for_update(), pk=pr_id)
+        return cls._cancel_locked(pr, actor, reason, expected_updated_at)
+
+    @classmethod
+    def can_cancel(cls, pr, actor):
+        if not actor or not getattr(actor, 'is_authenticated', False) or not cls._actor_is_active(actor):
+            return False
+        if str(pr.issued_by_id) != str(actor.pk) and not cls._is_super_admin(actor):
+            return False
+        return (
+            canonicalize_pr_status(pr.status) in {'draft', 'submitted', 'in_review', 'approved', 'rejected'}
+            and not pr.purchase_orders.exists()
+        )
+
+    @classmethod
+    def _cancel_locked(cls, pr, actor, reason, expected_updated_at=empty):
+        if not cls._actor_is_active(actor):
+            raise PermissionDenied('Only an active employee may cancel a requisition.')
+        if str(pr.issued_by_id) != str(actor.pk) and not cls._is_super_admin(actor):
+            raise PermissionDenied('Only the requisition issuer or a super administrator may cancel this request.')
+        if expected_updated_at is empty:
+            raise ValidationError({'expected_updated_at': 'Reload the requisition before cancelling it.'})
+        cls._check_decision_precondition(pr, expected_updated_at)
+        current_status = canonicalize_pr_status(pr.status)
+        if current_status == 'converted' or pr.purchase_orders.exists():
+            raise ValidationError({'error': 'A requisition with a purchase order cannot be cancelled.'})
+        if current_status == 'cancelled':
+            raise ValidationError({'error': 'This requisition is already cancelled.'})
+        if current_status not in {'draft', 'submitted', 'in_review', 'approved', 'rejected'}:
+            raise ValidationError({'error': 'This requisition is not eligible for cancellation.'})
+        reason = str(reason or '').strip()
+        if len(reason) < 10:
+            raise ValidationError({'reason': 'Cancellation reason must be at least 10 characters long.'})
+        if len(reason) > 1000:
+            raise ValidationError({'reason': 'Cancellation reason cannot exceed 1000 characters.'})
+
+        cancelled_at = timezone.now()
+        metadata = deepcopy(pr.price_remarks_data or {})
+        history = metadata.get('cancellation_history') or []
+        if not isinstance(history, list):
+            raise ValidationError({'error': 'The requisition cancellation history is invalid.'})
+        workflow = deepcopy(pr.approval_workflow_config or [])
+        for stage in workflow:
+            if isinstance(stage, dict) and str(stage.get('status') or 'pending').lower() in {'pending', 'in_review'}:
+                stage['assignment_cancelled_at'] = cancelled_at.isoformat()
+                stage['assignment_cancelled_by_id'] = str(actor.pk)
+                stage['assignment_cancelled_by_name'] = employee_display_name(actor)
+        event = {
+            'event': 'cancelled',
+            'from_status': current_status,
+            'reason': reason,
+            'cancelled_at': cancelled_at.isoformat(),
+            'cancelled_by_id': str(actor.pk),
+            'cancelled_by_name': employee_display_name(actor),
+            'cancelled_by_email': str(actor.email or '').lower(),
+            'approval_workflow_snapshot': deepcopy(pr.approval_workflow_config or []),
+        }
+        history.append(event)
+        metadata['cancellation_history'] = history
+        metadata['cancellation'] = event
+
+        pr.price_remarks_data = metadata
+        pr.approval_workflow_config = workflow
+        pr.status = 'cancelled'
+        pr.save(update_fields=[
+            'price_remarks_data', 'approval_workflow_config', 'status', 'updated_at',
+        ])
+        from apps.rbac.utils import create_audit_log
+        create_audit_log(
+            user=actor,
+            action='update',
+            resource_type='PurchaseRequisition',
+            resource_id=str(pr.pk),
+            resource_repr=pr.pr_number,
+            changes={'status': {'before': current_status, 'after': 'cancelled'}},
+            metadata={
+                'command': 'cancel_requisition',
+                'reason': reason,
+                'expected_updated_at': expected_updated_at,
+                'cancelled_at': cancelled_at.isoformat(),
+            },
+        )
+        from .procurement_notifications import notify_requisition_outcome
+        notify_requisition_outcome(
+            pr, 'cancelled', actor, status='cancelled', reason=reason, include_workflow=True,
+        )
+        return pr

@@ -98,11 +98,10 @@ class RequisitionRecoveryDiagnosticTests(TestCase):
             self.assertTrue(after['evidence_requested_at'])
         notify.assert_called_once_with(result, result.approval_workflow_config, 4, force=True)
 
-    def test_wrong_ceo_position_does_not_block_explicitly_assigned_approver(self):
+    def test_wrong_ceo_position_blocks_recovery_and_is_explained(self):
         EmployeeMaster.objects.filter(user=self.ceo).update(designation='Engineer')
-        result, count = RequisitionWorkflowService.resend_missing_approvals(self.pr.pk, self.issuer)
-        self.assertGreater(count, 0)
-        self.assertEqual(result.approval_workflow_config[2]['user_id'], str(self.ceo.pk))
+        error = self.assert_recovery_error('missing_business_position')
+        self.assertIn('business position', error)
 
     def test_missing_approval_grant_is_reported_as_permission_not_inactivity(self):
         UserRole.objects.filter(user_profile=self.ceo.rbac_profile).delete()
@@ -138,11 +137,9 @@ class RequisitionRecoveryDiagnosticTests(TestCase):
         EmployeeMaster.objects.filter(user=self.ceo).update(employment_status='terminated')
         self.assert_recovery_error('inactive_employee')
 
-    def test_missing_employee_record_does_not_block_explicit_assignment(self):
+    def test_missing_employee_record_blocks_fixed_business_stage_recovery(self):
         EmployeeMaster.objects.filter(user=self.ceo).delete()
-        result, count = RequisitionWorkflowService.resend_missing_approvals(self.pr.pk, self.issuer)
-        self.assertGreater(count, 0)
-        self.assertEqual(result.approval_workflow_config[2]['user_id'], str(self.ceo.pk))
+        self.assert_recovery_error('missing_business_position')
 
     def test_failed_recovery_does_not_persist_resolved_legacy_ids_or_existing_decisions(self):
         self.pr.approval_workflow_config[2].update(

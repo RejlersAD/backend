@@ -67,6 +67,12 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
             key: kwargs[key] for key in ('recipient', 'sender', 'title', 'message', 'metadata')
         })
 
+    def assignment_deliveries(self):
+        return [
+            item for item in self.deliveries
+            if item['metadata'].get('event_type') == 'approval_assignment'
+        ]
+
     def approve(self, key):
         with self.captureOnCommitCallbacks(execute=True):
             self.order, _ = record_decision(self.order, self.users[key], 'approve')
@@ -74,10 +80,10 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
     def test_parallel_level_zero_then_one_two_and_ceo_follow_numeric_order(self):
         notify_assigned_approvers(self.order)
         self.assertEqual(
-            {item['recipient'].pk for item in self.deliveries},
+            {item['recipient'].pk for item in self.assignment_deliveries()},
             {self.users['zero_a'].pk, self.users['zero_b'].pk},
         )
-        self.assertTrue(all(item['teams_context']['approval_level'] == 0 for item in self.deliveries))
+        self.assertTrue(all(item['teams_context']['approval_level'] == 0 for item in self.assignment_deliveries()))
         notify_assigned_approvers(self.order)
         self.assertEqual(len(self.deliveries), 2)
 
@@ -94,9 +100,15 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
         self.assertEqual(self.deliveries[-1]['recipient'], self.users['ceo'])
         self.approve('ceo')
 
-        self.assertEqual([item['metadata']['approval_level'] for item in self.deliveries], [0, 0, 1, 2, 3])
-        self.assertTrue(all(item['metadata']['event_type'] == 'approval_assignment' for item in self.deliveries))
-        self.assertTrue(all(item['send_teams'] for item in self.deliveries))
+        self.assertEqual([item['metadata']['approval_level'] for item in self.assignment_deliveries()], [0, 0, 1, 2, 3])
+        outcomes = [
+            item for item in self.deliveries
+            if item['metadata'].get('event_type') == 'po_approved'
+        ]
+        self.assertTrue(outcomes)
+        self.assertTrue(all(item['metadata']['requires_action'] is False for item in outcomes))
+        self.assertTrue(all(item['metadata']['event_type'] == 'approval_assignment' for item in self.assignment_deliveries()))
+        self.assertTrue(all(item['send_teams'] for item in self.assignment_deliveries()))
         self.assertEqual(self.order.approved_by, self.users['ceo'])
         self.assertIsNotNone(self.order.approved_at)
 
@@ -109,7 +121,11 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
             with self.assertRaises(PermissionDenied):
                 self.approve(key)
         notify_assigned_approvers(self.order)
-        self.assertEqual(len(self.deliveries), 2)
+        self.assertEqual(len(self.assignment_deliveries()), 2)
+        self.assertTrue(any(
+            item['metadata'].get('event_type') == 'po_rejected'
+            for item in self.deliveries
+        ))
 
     def test_final_signatory_gets_one_actionable_alert_and_buyers_get_fyi(self):
         self.order.approval_log = [
@@ -117,25 +133,29 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
         ]
         self.order.contact_persons = {
             'buyer_references': [
-                {'email': self.users[key].email}
-                for key in ('ceo', 'two', 'one', 'zero_a', 'buyer', 'buyer')
+                {'email': self.users['buyer'].email},
+                {'email': self.users['buyer'].email},
             ],
         }
         self.order.buyer_reference_email = self.users['buyer'].email
+        self.order.save(update_fields=['approval_log', 'contact_persons', 'buyer_reference_email'])
         with patch('apps.procurement.services.purchase_order_approvals._jarmo_user') as ceo_lookup:
             notify_assigned_approvers(self.order)
             notify_purchase_order_created(self.order)
             notify_purchase_order_created(self.order)
         ceo_lookup.assert_not_called()
         self.assertEqual(
-            {item['recipient'].pk for item in self.deliveries},
+            {item['recipient'].pk for item in self.assignment_deliveries() + [
+                item for item in self.deliveries
+                if item['metadata'].get('event_type') == 'po_created'
+            ]},
             {self.users['ceo'].pk, self.users['buyer'].pk},
         )
-        signer_notice = next(item for item in self.deliveries if item['recipient'] == self.users['ceo'])
+        signer_notice = next(item for item in self.assignment_deliveries() if item['recipient'] == self.users['ceo'])
         self.assertEqual(signer_notice['metadata']['event_type'], 'approval_assignment')
         self.assertEqual(signer_notice['action_label'], 'Review and approve')
         self.assertTrue(signer_notice['send_email'])
-        buyer_notice = next(item for item in self.deliveries if item['recipient'] == self.users['buyer'])
+        buyer_notice = next(item for item in self.deliveries if item['metadata'].get('event_type') == 'po_created')
         self.assertEqual(buyer_notice['metadata']['event_type'], 'po_created')
 
     def test_legacy_actionable_notification_still_prevents_ordinary_resend(self):
@@ -149,7 +169,7 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
             },
         )
         notify_assigned_approvers(self.order)
-        self.assertEqual(self.deliveries, [])
+        self.assertEqual(self.assignment_deliveries(), [])
 
     def test_same_person_and_stage_at_different_levels_receives_each_turn(self):
         self.order.approval_log = [
@@ -158,9 +178,9 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
         self.order.save(update_fields=['approval_log'])
         notify_assigned_approvers(self.order)
         self.approve('zero_a')
-        self.assertEqual([item['metadata']['approval_level'] for item in self.deliveries], [0, 1])
+        self.assertEqual([item['metadata']['approval_level'] for item in self.assignment_deliveries()], [0, 1])
         notify_assigned_approvers(self.order)
-        self.assertEqual(len(self.deliveries), 2)
+        self.assertEqual(len(self.assignment_deliveries()), 2)
 
     def test_reassignment_back_to_original_employee_gets_a_fresh_alert(self):
         profiles = {
@@ -185,7 +205,7 @@ class PurchaseOrderNotificationSequenceTests(TestCase):
 
         self.assertEqual(assignment_ids[0], assignment_ids[1])
         self.assertEqual(len(set(assignment_ids)), 3)
-        self.assertEqual([item['recipient'] for item in self.deliveries], [
+        self.assertEqual([item['recipient'] for item in self.assignment_deliveries()], [
             self.users['zero_a'], self.users['zero_b'], self.users['zero_a'],
         ])
 
