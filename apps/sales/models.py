@@ -20,6 +20,7 @@ from .evidence_models import SalesEmailIntakeAttachment  # noqa: F401
 from .proposal_workspace_models import (  # noqa: F401
     OpportunityProposalSourceSelection, ProposalBuildJob, QuoteTechnicalProposalVersion, QuoteTenderScope,
 )
+from .planning_setup_models import PlanningSetupJob, QuoteBidPlanSnapshot  # noqa: F401,E402
 
 User = get_user_model()
 

@@ -1286,6 +1286,10 @@ CELERY_BEAT_SCHEDULE['sales-proposal-builds'] = {
     'task': 'apps.sales.tasks.dispatch_proposal_builds',
     'schedule': 30.0, 'options': {'expires': 30},
 }
+CELERY_BEAT_SCHEDULE['sales-planning-setups'] = {   # DEC-TP-002 Phase 2
+    'task': 'apps.sales.tasks.dispatch_planning_setups',
+    'schedule': 30.0, 'options': {'expires': 30},
+}
 
 # ==============================================================================
 if RECRUITMENT_CAREERS_SYNC_ENABLED:

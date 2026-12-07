@@ -98,10 +98,14 @@ def record_scope(quote, actor, job, version, content):
     if existing:
         return existing
     number = (QuoteTenderScope.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
-    return QuoteTenderScope.objects.create(
+    scope = QuoteTenderScope.objects.create(
         quote=quote, version=number, scope_hash=scope_hash, source_snapshot=job.source_snapshot,
         source_keys=list(job.source_keys), content=content, build_job=job, proposal_version=version,
         created_by=actor)
+    # Phase 2: a new scope on a Go opportunity sets up (or adds to) its Planning project.
+    from .planning_setup import queue_setup
+    queue_setup(quote, actor, scope)
+    return scope
 
 
 def latest_scope(quote):
@@ -122,7 +126,9 @@ def scope_projection(actor, quote_id):
     """GET quotes/{id}/workspace/tender-scope/: the latest scope in full and the scope history."""
     from .proposal_workspace_service import _quote
 
+    from .planning_setup import planning_projection
+
     quote = _quote(actor, quote_id)
     rows = list(quote.tender_scopes.select_related('proposal_version').order_by('-version')[:50])
     return {'quote_id': str(quote.pk), 'scope': _serialize(rows[0], full=True) if rows else None,
-            'history': [_serialize(row) for row in rows]}
+            'history': [_serialize(row) for row in rows], 'planning': planning_projection(quote)}
