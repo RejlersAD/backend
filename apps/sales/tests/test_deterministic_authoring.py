@@ -98,10 +98,20 @@ class DeterministicAuthoringTests(SimpleTestCase):
         self.assertNotIn('MOBILIZATION', headings)          # belongs to the execution overview part
 
     def test_missing_clause_gives_a_placeholder_and_never_invented_text(self, _):
-        outcome = self.draft('statement')     # the qualification statement has no tender clause
+        from apps.sales.technical_proposal_authoring import standard_pool
+        config, configured = part('statement')     # no tender clause answers a qualification statement
+        configured = {key: value for key, value in configured.items() if key != 'mode'}
+        outcome = draft_part_deterministic(configured, pool(), standard_pool(config['templates']['standard_content']),
+                                           {}, config)
         self.assertEqual(outcome['blocks'][0]['citations'], [])
         self.assertTrue(outcome['blocks'][0]['text'].startswith('[To be written by the proposal engineer'))
         self.assertIn('TENDER_CLAUSE_NOT_FOUND', [f['code'] for f in outcome['findings']])
+
+    def test_qualification_statement_without_ai_keeps_the_baseline_layout(self, _):
+        outcome = self.draft('statement')
+        tables = [block for block in outcome['blocks'] if block['type'] == 'table']
+        self.assertEqual([table['rows'] for table in tables], [[['-', '-', 'None', '-']]] * 2)
+        self.assertEqual([f['code'] for f in outcome['findings']], ['OPEN_POINT'])
 
     def test_definitions_come_from_the_rft(self, _):
         outcome = self.draft('definitions')

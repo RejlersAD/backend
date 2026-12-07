@@ -736,9 +736,14 @@ class AuthoredProposalTests(TestCase):
             if heading == 'WORK SCHEDULE':   # the tender says 6 months (Q-101505: 12 months vs 193 days)
                 result['proposal']['blocks'].append({'type': 'paragraph', 'items': [], 'columns': [], 'rows': [],
                     'text': 'The overall project duration is 12 months.', 'citations': cite})
-            if heading == 'QUALIFICATION STATEMENT':   # Q-101699: an empty row "1."
+                # Q-101699: an empty numbered row "1." in a drafted assumptions table.
                 result['proposal']['blocks'].append({'type': 'table', 'text': '', 'items': [], 'citations': cite,
-                    'columns': ['No.', 'Qualification'], 'rows': [['1.', ''], ['2.', 'Site data by COMPANY']]})
+                    'columns': ['No.', 'Assumption'], 'rows': [['1.', ''], ['2.', 'Site data by COMPANY']]})
+            if heading == 'QUALIFICATION STATEMENT':   # an item without text is dropped, never a blank row
+                result['proposal'] = {'open_points': [], 'commercial': [], 'technical': [
+                    {'reference': '', 'qualification': '', 'justification': '', 'citations': cite},
+                    {'reference': 'Site data', 'qualification': 'The Bidder assumes site data by COMPANY.',
+                     'justification': 'Not in the tender.', 'citations': cite}]}
             if heading.startswith('APPENDIX II'):   # Q-101699: Appendix II with a title only
                 result['proposal']['blocks'] = [{'type': 'paragraph', 'items': [], 'columns': [], 'rows': [],
                     'text': 'The deliverables are listed below.', 'citations': cite}]
@@ -753,7 +758,11 @@ class AuthoredProposalTests(TestCase):
         self.assertIn('tender: 6 months', errors['DURATION_MISMATCH']['message'])
         self.assertIn('12 months', errors['DURATION_MISMATCH']['message'])
         self.assertIn('QUALIFICATION_BLANK_ROW', errors)
-        self.assertEqual(errors['QUALIFICATION_BLANK_ROW'].get('section'), 'qs')
+        self.assertEqual(errors['QUALIFICATION_BLANK_ROW'].get('section'), 'schedule')
+        qs = next(s for s in version.content['sections'] if s['key'] == 'qs')
+        qs_tables = [b for b in qs['blocks'] if b['type'] == 'table']
+        self.assertEqual(qs_tables[0]['rows'], [['1.', 'Site data', 'The Bidder assumes site data by COMPANY.',
+                                                 'Not in the tender.']])
         self.assertIn('DELIVERABLES_EMPTY', errors)
         blockers = publication_status(self.actor, self.quote.pk)['blockers']
         for code in ('DURATION_MISMATCH', 'QUALIFICATION_BLANK_ROW', 'DELIVERABLES_EMPTY'):

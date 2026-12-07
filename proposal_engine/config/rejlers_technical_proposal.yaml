@@ -45,6 +45,14 @@ letter:
     - "{validity_sentence} We hope this proposal meets all your requirements and look forward to receiving your feedback."
     - "Yours sincerely,"
 
+qualification_statement:
+  # Approved wording and table layout of the Q-101505 Rev 0 Qualification Statement.
+  intro: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT, except for the following qualifications:"
+  intro_none: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT."
+  columns: [No., Ref. No., Qualification, Justification]
+  widths: [8, 24, 44, 24]
+  none: None
+
 facts:
   rft_number:
     {
@@ -150,11 +158,26 @@ sections:
     parts:
       - key: statement
         heading: QUALIFICATION STATEMENT
+        # Laid out as Q-101505 Rev 0 (proposal_engine/qualifications.py): RFT title and number,
+        # centred title, confirmation sentence, Technical and Commercial Qualifications tables,
+        # signature block. The writer supplies only the table rows.
+        mode: qualifications
+        show_heading: false
         guidance: >-
-          State that Rejlers' bid is in compliance with the tender requirements, then list only
-          the qualifications or clarifications the tender text itself makes necessary (unclear
-          scope, missing data, assumptions the tender invites). Each listed item must cite the
-          excerpt that causes it. If nothing requires qualification, say so in one sentence.
+          List the qualifications Rejlers must state against this tender, split into technical
+          (scope, quantities, missing data, deliverables, schedule or duration) and commercial
+          (schedule of fees or prices, rates, third-party costs, payment, validity). List only
+          what the tender text itself makes necessary: unclear or unknown scope, missing data,
+          or an assumption the tender invites. For each item give: reference - the tender item
+          it qualifies, as the tender names it (project number and title, document, clause or
+          schedule, e.g. "Overall Project Schedule" or "Schedule of Fees"); qualification - the
+          statement in the third person, beginning "The Bidder", stating what is assumed or
+          proposed and why; justification - a short reason of a few words (e.g. "As the number of
+          wells is unknown."). Each item must cite the excerpts that cause it. Do not list
+          compliance statements, bulletin precedence, submission instructions, or tender
+          information that needs no qualification. Never invent quantities, durations or prices
+          that the excerpts do not state: record them as open points. Return empty lists when
+          nothing requires qualification.
         categories: [technical, submission, qualification, commercial]
         keywords:
           [

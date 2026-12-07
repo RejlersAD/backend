@@ -294,8 +294,8 @@ def ensure_paragraph_style(document, name, outline_level, size_pt, bold=True, ba
     return style
 
 
-def repeat_header_row(table):
-    trpr = table.rows[0]._tr.get_or_add_trPr()
+def repeat_header_row(table, index=0):
+    trpr = table.rows[index]._tr.get_or_add_trPr()
     node = OxmlElement('w:tblHeader')
     node.set(qn('w:val'), 'true')
     trpr.append(node)

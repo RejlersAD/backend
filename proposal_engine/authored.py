@@ -106,6 +106,9 @@ def _write_runs(paragraph, text, runs=None, *, upper=False, bold=None, size=None
 def _format(paragraph, block):
     if block and block.get('align') in ALIGNMENT:
         paragraph.alignment = ALIGNMENT[block['align']]
+    for key in ('space_before', 'space_after'):   # points; set by template layouts, e.g. the signature block
+        if block and isinstance(block.get(key), (int, float)):
+            setattr(paragraph.paragraph_format, key, Pt(block[key]))
     indent = (block or {}).get('indent') or {}
     if indent:
         paragraph.paragraph_format.left_indent = Pt(indent.get('left') or 0)
@@ -239,8 +242,9 @@ def _column_widths(document, columns, rows, width):
     return [Emu(int(total * weight / share)) for weight in weights]
 
 
-def _fix_widths(table, widths):
-    """Fixed layout with grid and cell widths: LibreOffice and Word both honour the grid."""
+def _fix_widths(table, widths, merged_rows=0):
+    """Fixed layout with grid and cell widths: LibreOffice and Word both honour the grid.
+    The first `merged_rows` rows are one cell spanning the full width."""
     properties = table._tbl.tblPr
     layout = properties.find(qn('w:tblLayout'))
     if layout is None:
@@ -249,7 +253,10 @@ def _fix_widths(table, widths):
     layout.set(qn('w:type'), 'fixed')
     for column, width in zip(table.columns, widths):
         column.width = width
-    for row in table.rows:
+    for index, row in enumerate(table.rows):
+        if index < merged_rows:
+            row.cells[0].width = Emu(sum(int(width) for width in widths))
+            continue
         for cell, width in zip(row.cells, widths):
             cell.width = width
 
@@ -271,27 +278,45 @@ def _cell_text(cell, text, bold=False, runs=None):
 
 
 def _table(document, columns, rows, block=None):
+    """`banner` ([[label, value]…]) adds full-width rows above the header (the qualification
+    tables' RFT No / RFT Title); `widths` are column shares in percent; `header_shade: False`
+    keeps the header row white and centred, as in Q-101505 Rev 0."""
     block = block or {}
     header = block.get('header', True) is not False
+    banner = [line for line in block.get('banner') or [] if isinstance(line, (list, tuple)) and len(line) == 2]
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
     width = max([len(columns)] + [len(row) for row in rows]) or 1
-    table = document.add_table(rows=1 if header else 0, cols=width)
+    table = document.add_table(rows=len(banner) + (1 if header else 0), cols=width)
     style = _style(document, 'Table Grid')
     if style:
         table.style = style
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
-    widths = _column_widths(document, columns if header else [], rows, width)
+    shares = block.get('widths')
+    if isinstance(shares, list) and len(shares) == width and all(isinstance(v, (int, float)) and v > 0 for v in shares):
+        total = _usable_width(document)
+        widths = [Emu(int(total * value / sum(shares))) for value in shares]
+    else:
+        widths = _column_widths(document, columns if header else [], rows, width)
+    for index, (label, value) in enumerate(banner):
+        row = table.rows[index]
+        cell = row.cells[0].merge(row.cells[-1]) if width > 1 else row.cells[0]
+        _cell_text(cell, f'{label} {value}', runs=[{'text': f'{label} ', 'bold': True}, {'text': str(value), 'bold': True}])
     if header:
-        for index, (cell, text) in enumerate(zip(table.rows[0].cells, columns + [''] * (width - len(columns)))):
+        shaded = block.get('header_shade', True) is not False
+        for index, (cell, text) in enumerate(zip(table.rows[len(banner)].cells, columns + [''] * (width - len(columns)))):
             _cell_text(cell, text, bold=True, runs=column_runs[index] if index < len(column_runs) else None)
-            _shade(cell, TABLE_HEADER_FILL)
-        repeat_header_row(table)
+            if shaded:
+                _shade(cell, TABLE_HEADER_FILL)
+            else:
+                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for index in range(len(banner) + (1 if header else 0)):
+        repeat_header_row(table, index)
     for row_index, row in enumerate(rows):
         cells = table.add_row().cells
         for column, (cell, text) in enumerate(zip(cells, list(row) + [''] * (width - len(row)))):
             _cell_text(cell, text, runs=cell_runs.get(f'{row_index}:{column}'))
-    _fix_widths(table, widths)
+    _fix_widths(table, widths, merged_rows=len(banner) if width > 1 else 0)
     _spacing(document.add_paragraph(), Pt(0), Pt(4))
     return table
 
@@ -300,6 +325,8 @@ def write_blocks(document, blocks, *, numbered):
     for block in blocks:
         kind = block.get('type')
         intro = {key: block[key] for key in ('runs', 'align', 'indent') if key in block}
+        if kind == 'part' and block.get('hidden'):
+            continue   # the part carries its own title (e.g. the Qualification Statement)
         if kind == 'part':
             _heading(document, block['text'], 1, numbered)
         elif kind == 'heading':

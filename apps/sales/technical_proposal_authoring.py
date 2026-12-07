@@ -42,6 +42,14 @@ PACKAGE_SCHEMA = {
         'open_points': _LIST,
     },
 }
+_QUALIFICATION = {'type': 'array', 'items': {
+    'type': 'object', 'additionalProperties': False,
+    'required': ['reference', 'qualification', 'justification', 'citations'],
+    'properties': {'reference': _TEXT, 'qualification': _TEXT, 'justification': _TEXT, 'citations': _LIST}}}
+QUALIFICATION_SCHEMA = {
+    'type': 'object', 'additionalProperties': False, 'required': ['technical', 'commercial', 'open_points'],
+    'properties': {'technical': _QUALIFICATION, 'commercial': _QUALIFICATION, 'open_points': _LIST},
+}
 MAX_PACKAGES = 15
 # Primary tender documents (what the proposal answers); standards/specifications are background only.
 TENDER_SOURCE = re.compile(r'request for tender|\brft\b|scope of work|\bsow\b|terms of reference|\btor\b|bulletin|'
@@ -431,6 +439,8 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
                            'citations': [item['id'] for item in rows]})
         return {'blocks': blocks, 'cited': {item['id'] for item in items}, 'findings': [] if items else [
             finding('ERROR', 'SECTION_NOT_DRAFTED', f'{label}: the approved standard text is missing')]}
+    if part.get('mode') == 'qualifications':
+        return _draft_qualifications(part, pool, standard, facts, config, reviewer_note, style)
     if author.get('mode') == 'deterministic':
         # No AI: approved standard text and quoted tender clauses only (DEC-TP-001).
         from .deterministic_authoring import draft_part_deterministic
@@ -508,6 +518,40 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
     return {'blocks': blocks, 'cited': cited, 'findings': findings}
 
 
+def _draft_qualifications(part, pool, standard, facts, config, reviewer_note, style):
+    """The Qualification Statement in the Q-101505 Rev 0 layout; the writer supplies only the
+    technical and commercial qualification items, each citing the tender excerpt that causes it.
+    Without the AI writer (deterministic mode) the tables say None and Sales completes them."""
+    from proposal_engine.qualifications import normalise_items, qualification_blocks
+
+    label = part['heading']
+    if config['author'].get('mode') == 'deterministic':
+        return {'blocks': qualification_blocks(facts, config), 'cited': set(), 'findings': [
+            finding('WARN', 'OPEN_POINT', f'{label}: qualifications are not drafted without the AI writer; '
+                                          f'enter any technical or commercial qualifications')]}
+    excerpts = select_excerpts(part, pool, standard, config['author']['excerpt_budget_bytes'])
+    if not excerpts:
+        return {'blocks': qualification_blocks(facts, config), 'cited': set(), 'findings': []}
+    result = _call(_payload(facts, part, excerpts, reviewer_note), QUALIFICATION_SCHEMA,
+                   f"{style}\n{part['guidance']}")
+    if result.get('status') != 'completed':
+        return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
+                'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',
+                f"{label}: could not be drafted ({result.get('error_code') or 'provider unavailable'})")]}
+    allowed = {item['id'] for item in excerpts}
+    proposal = result.get('proposal') or {}
+    technical, dropped_technical = normalise_items(proposal.get('technical'), allowed)
+    commercial, dropped_commercial = normalise_items(proposal.get('commercial'), allowed)
+    findings = []
+    if dropped_technical + dropped_commercial:
+        findings.append(finding('WARN', 'UNSUPPORTED_STATEMENT_REMOVED',
+                                f'{label}: {dropped_technical + dropped_commercial} qualification(s) without a '
+                                f'tender source were removed'))
+    findings.extend(_open_points(label, proposal.get('open_points')))
+    cited = {c for item in technical + commercial for c in item['citations']}
+    return {'blocks': qualification_blocks(facts, config, technical, commercial), 'cited': cited, 'findings': findings}
+
+
 def _previous_parts(blocks):
     """Split a stored section's blocks into {part heading: [blocks after the part marker]}."""
     parts, current = {}, None
@@ -545,7 +589,8 @@ def draft_section(section, pool, standard, facts, config, reviewer_note='', prev
         for part, future in futures:
             outcomes.append((part, future.result()))
     for part, outcome in outcomes:
-        blocks.append({'type': 'part', 'text': part['heading']})
+        blocks.append({'type': 'part', 'text': part['heading'],
+                       **({'hidden': True} if part.get('show_heading') is False else {})})
         kept = previous.get(part['heading']) if outcome.get('provider_failed') else None
         if outcome.get('provider_failed'):
             ai_failed += 1
@@ -651,6 +696,7 @@ _FONT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 \-]{0,62}$')
 _COLOR = re.compile(r'^#[0-9A-Fa-f]{6}$')
 _ALIGN = ('left', 'center', 'right', 'justify')
 _RUN_KEYS = {'text', 'bold', 'italic', 'underline', 'strike', 'font', 'size', 'color', 'highlight'}
+LAYOUT_KEYS = ('banner', 'widths', 'header_shade', 'space_before', 'space_after')
 
 
 def _edit_text(value, field, limit, required=True):
@@ -836,6 +882,8 @@ def validate_section_blocks(original, edited, generated=False):
                 record['cell_runs'] = formatted_cells
         if runs:
             record['runs'] = runs
+        if source is not None:   # template layout the editor does not change (e.g. qualification tables)
+            record.update({key: source[key] for key in LAYOUT_KEYS if key in source})
         _paragraph_format(block, record, label)
         if kind != 'heading':
             if generated:
