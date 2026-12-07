@@ -51,6 +51,8 @@ DEFAULTS = {
         # keep (and say) what was read.
         'ocr_max_minutes': 15,
     },
+    # Any other deliverable folder of the project (equipment list, instrument index, design basis...): deliverables.py.
+    'deliverable': {'label': 'Draft a project deliverable from its source documents'},
 }
 # A running job reports that it is alive this often; with no sign of life for STALE_AFTER_MINUTES it is
 # reported as failed (e.g. the server restarted mid-run).
@@ -58,9 +60,18 @@ HEARTBEAT_SECONDS = 60
 STALE_AFTER_MINUTES = 10
 
 
-def config(kind):
+def config(kind, scope=None):
+    """Settings of an action. With a project folder, a P&ID or line list folder the team renamed is found by its Doc ID."""
     overrides = (getattr(settings, 'FILE_REPLICA_AUTOMATION', None) or {}).get(kind) or {}
-    return {**DEFAULTS[kind], **overrides}
+    cfg = {**DEFAULTS[kind], **overrides}
+    if scope is not None and kind == 'line_list':
+        from .placement import deliverable_folders, folder_index
+        index = folder_index(scope)
+        by_doc = deliverable_folders(index)
+        for name, doc_id in (('pid_folder', 'PRO-006'), ('output_folder', 'PRO-010')):
+            if cfg[name].casefold() not in index and doc_id in by_doc:
+                cfg[name] = by_doc[doc_id][0][len(scope.relative_path) + 1:]
+    return cfg
 
 
 def kinds():
@@ -108,7 +119,8 @@ def run(job_id):
     ReplicaJob.objects.filter(pk=job.pk).update(status='running', updated_at=timezone.now())
     job.status = 'running'
     try:
-        handler = {'line_list': build_line_list}[job.kind]
+        from .deliverables import build_deliverable
+        handler = {'line_list': build_line_list, 'deliverable': build_deliverable}[job.kind]
         from apps.ai_budget.hooks import suppressed
         with suppressed():  # the job charges its own AI-vision calls to the project
             result = handler(job)
@@ -141,7 +153,7 @@ def _join(*parts):
 
 def pid_files(scope, cfg=None, only=None):
     """Current P&ID files in the project's P&ID folder (optionally only the named ones)."""
-    cfg = cfg or config('line_list')
+    cfg = cfg or config('line_list', scope)
     folder = _join(scope.relative_path, cfg['pid_folder'])
     files = ReplicaEntry.objects.filter(scope=scope, deleted_at=None, is_directory=False,
                                         normalized_path__startswith=folder.casefold() + '/').order_by('relative_path')
@@ -301,8 +313,8 @@ def build_line_list(job):
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    cfg = config('line_list')
     scope = job.scope
+    cfg = config('line_list', scope)
     project = scope.project
     number = managed.BAD_NAME_CHARS.sub('-', (project.code if project else '') or scope.relative_path.split(' ')[0])
     pids = pid_files(scope, cfg, (job.params or {}).get('pids'))

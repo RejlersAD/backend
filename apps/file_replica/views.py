@@ -795,10 +795,9 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
     pagination_class = ReplicaPagination
 
     @staticmethod
-    def _save_chat_attachments(user, scope, names, conversation_id):
-        """Copy the person's own PDF attachments of one RAD Intelligence chat into the P&ID folder."""
+    def _save_chat_attachments(user, scope, names, conversation_id, folder, extensions=('.pdf',)):
+        """Copy the person's own attachments of one RAD Intelligence chat into a project folder."""
         from apps.core.ai_workspace_models import AIWorkspaceAttachment
-        from .automation import config
         if not isinstance(names, list) or len(names) > 20 or not all(isinstance(v, str) for v in names) or not conversation_id:
             raise ValidationError({'params': 'attachments must be up to 20 file names from this chat.'})
         rows = list(AIWorkspaceAttachment.objects.filter(conversation_id=valid_project_id(conversation_id), user=user,
@@ -807,11 +806,11 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
         missing = [name for name in names if name not in found]
         if missing:
             raise ValidationError({'params': f'Not attached to this chat by you: {", ".join(missing)}.'})
-        folder = f"{scope.relative_path}/{config('line_list')['pid_folder']}"
+        unread = [row.name for row in rows if not row.name.lower().endswith(tuple(extensions))]
+        if unread:
+            raise ValidationError({'params': f'Use {", ".join(extensions)} files; cannot read {", ".join(unread)}.'})
         saved = []
         for row in rows:
-            if not row.name.lower().endswith('.pdf'):
-                raise ValidationError({'params': f'{row.name} is not a PDF.'})
             with row.file.open('rb') as handle:
                 managed.put_file(scope, f'{folder}/{managed._clean_name(row.name)}', handle.read(), user)
             saved.append(row.name)
@@ -848,8 +847,37 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
             raise ValidationError({'params': f'{model_id} is not one of the models you can use here.'})
         return {'provider': provider, 'model_id': model_id}
 
+    @staticmethod
+    def _deliverable_params(params):
+        """The checked parts of a deliverable request (the AI model proposed them, so nothing is taken on trust)."""
+        from .deliverables import MAX_COLUMNS, MAX_SOURCES
+        clean = {'doc_id': str(params.get('doc_id') or '').strip().upper()[:12]}
+        for name, limit, size in (('sources', MAX_SOURCES, 1000), ('legend', 3, 1000), ('columns', MAX_COLUMNS, 60)):
+            value = params.get(name)
+            if not value:
+                continue
+            if not isinstance(value, list) or len(value) > limit or not all(isinstance(v, str) and 0 < len(v.strip()) <= size for v in value):
+                raise ValidationError({'params': f'{name} must be a list of up to {limit} texts.'})
+            clean[name] = list(dict.fromkeys(v.strip() for v in value))
+        if params.get('focus'):
+            clean['focus'] = str(params['focus'])[:500]
+        return clean
+
+    @action(detail=False, methods=['get'])
+    def plan(self, request):
+        """What a deliverable action would read and where it saves (shown on the card before the person runs it)."""
+        from .deliverables import plan
+        require_action(request.user, 'read')
+        scope = get_object_or_404(visible_scopes(request.user), pk=valid_uuid(request.query_params.get('scope')))
+        try:
+            return Response(plan(scope, request.query_params.get('doc_id', '').upper(), request.query_params.getlist('source')[:40],
+                                 request.query_params.getlist('attachment')[:20]))
+        except ValueError as exc:
+            raise ValidationError({'params': str(exc)})
+
     def create(self, request):
-        from .automation import kinds, pid_files, start
+        from . import deliverables
+        from .automation import config, kinds, pid_files, start
         kind = request.data.get('kind')
         if kind not in kinds():
             raise ValidationError({'kind': f'Choose one of: {", ".join(kinds())}.'})
@@ -864,19 +892,39 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
             raise ValidationError({'params': 'pids must be a list of up to 40 file names.'})
         origin = request.data.get('origin') if isinstance(request.data.get('origin'), dict) else {}
         attached = params.get('attachments')
+        details = {}
+        if kind == 'deliverable':
+            details = self._deliverable_params(params)
+            if details['doc_id'] == deliverables.LINE_LIST:  # the line list has its own builder
+                kind, pids, details = 'line_list', details.get('sources'), {}
         if kind == 'line_list' and attached:
             # P&IDs attached to the chat: save them into the project's P&ID folder first, then use them.
-            saved = self._save_chat_attachments(request.user, scope, attached, origin.get('conversation'))
+            saved = self._save_chat_attachments(request.user, scope, attached, origin.get('conversation'),
+                                                f"{scope.relative_path}/{config('line_list', scope)['pid_folder']}")
             pids = list(dict.fromkeys((pids or []) + saved))
         if kind == 'line_list' and not pid_files(scope, only=pids):
             raise ValidationError({'params': 'No matching P&ID PDFs in this project\'s P&ID folder.'})
         model = self._chosen_model(request.user, params.get('model'), origin.get('ai_workspace'))
-        running = scope.jobs.filter(kind=kind, status__in=['queued', 'running']).first()
+        if kind == 'deliverable':
+            try:
+                deliverables.plan(scope, details['doc_id'], details.get('sources'), attached)
+                if details.get('legend'):
+                    deliverables.plan(scope, details['doc_id'], details['legend'])
+            except ValueError as exc:
+                raise ValidationError({'params': str(exc)})
+        running = scope.jobs.filter(kind=kind, status__in=['queued', 'running'],
+                                    **({'params__doc_id': details['doc_id']} if details else {})).first()
         if running:
             return Response(JobSerializer(running).data, status=200)
         from apps.ai_budget.hooks import gate
         gate(request.user, scope.project)  # AI vision may be used: the project's AI budget must allow it
-        job_params = {**({'pids': pids} if pids else {}), **({'model': model} if model else {})}
+        if kind == 'deliverable' and attached:
+            folder = deliverables.attachment_folder(scope, details['doc_id'])
+            saved = self._save_chat_attachments(request.user, scope, attached, origin.get('conversation'), folder,
+                                                deliverables.READABLE)
+            below = folder[len(scope.relative_path) + 1:]
+            details['sources'] = list(dict.fromkeys(details.get('sources', []) + [f'{below}/{name}' for name in saved]))
+        job_params = {**details, **({'pids': pids} if pids else {}), **({'model': model} if model else {})}
         job = ReplicaJob.objects.create(scope=scope, kind=kind, params=job_params,
                                         requested_by=request.user,
                                         origin={k: v for k, v in origin.items() if k in ('ai_workspace', 'conversation')})

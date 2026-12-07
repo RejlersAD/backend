@@ -267,6 +267,8 @@ SKILLS = [
             'are reported as findings, never silently fixed.',
             'Datasheets: process data from the HMB by case and stream number, design data from the data box; missing = TBC with a TQ.',
             'List findings for the P&ID owner: off-page references that disagree, title-block errors, lines without numbers, unusual classes.',
+            'In a project with a project folder, propose the line_list or deliverable action from the ACTIONS rules (PRO-009, PRO-008) '
+            'instead of typing the list from partial text: it reads every sheet and saves the draft.',
             'Mark every output "DRAFT - prepared with RADAI - for engineering check".',
         ],
         'starter': 'Build the [line list / equipment list] from the attached P&IDs.',
