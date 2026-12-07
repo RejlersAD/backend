@@ -29,6 +29,7 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from .models import OpportunityProposalSourceSelection, ProposalBuildJob, QuoteTechnicalProposalVersion
+from .proposal_quality import QUALITY_CODES, connected_planning, quality_findings
 
 logger = logging.getLogger(__name__)
 
@@ -415,7 +416,8 @@ def run_build_job(job_id):
         review = _attach_for_review(quote, actor, job, deliverable)
         if review:
             content['build_findings'].append(review)
-        version = _record_version(quote, actor, job, content)
+        scope = content.pop('_tender_scope', None)
+        version = _record_version(quote, actor, job, content, scope=scope)
     except AIProviderUnavailable:
         _finish(job, 'failed', error_code='ai_provider_unavailable')
         return {'processed': True, 'status': 'failed'}
@@ -749,7 +751,9 @@ def _generate(quote, actor, job, report, selection):
         previous = prior.get(section['key'])
         if previous and section['key'] != job.section_key and section['kind'] != 'evidence':
             drafted[section['key']] = {'blocks': previous.get('blocks') or []}
-            findings.extend(f for f in previous.get('findings') or [] if f.get('code') != 'EVIDENCE_ATTACHED')
+            # Quality findings (DEC-TP-002) are recomputed below for every section.
+            findings.extend(f for f in previous.get('findings') or []
+                            if f.get('code') != 'EVIDENCE_ATTACHED' and f.get('code') not in QUALITY_CODES)
             excerpts_used |= {c for b in previous.get('blocks') or [] for c in b.get('citations') or []}
             continue
         outcome = draft_section(section, pool, standard, facts, cfg,
@@ -812,6 +816,13 @@ def _generate(quote, actor, job, report, selection):
                                 f"record if it is wrong."))
     if 'rft_number' not in facts:
         findings.append(finding('WARN', 'META_MISSING', 'Required fact `rft_number` could not be extracted'))
+
+    # Quality blockers from submitted-bid defects (DEC-TP-002): durations, start date, Appendix II, blank rows.
+    planning_project, _ = connected_planning(quote, actor)
+    drafted_sections = [{'key': s['key'], 'title': s['title'], 'blocks': drafted[s['key']]['blocks']}
+                        for s in cfg['sections'] if s['key'] in drafted]
+    findings.extend(quality_findings(provenance=provenance, sections=drafted_sections, project=planning_project,
+                                     deal=quote.deal))
 
     render_input = {key: dict(value) for key, value in drafted.items()}
     for name, entry in inputs.items():
@@ -909,6 +920,11 @@ def _generate(quote, actor, job, report, selection):
         'layout': rendered['layout'], 'layout_override': layout,
     }
     _apply_reviewer_state(cfg, sections, inputs, rendered)
+    # The tender scope of this generation (DEC-TP-002); recorded with the version, not stored in it.
+    from .tender_scope import build_scope
+    content['_tender_scope'] = build_scope(facts=facts, provenance=provenance, pool=pool, config=cfg,
+                                           sections=drafted_sections, requirements=requirements,
+                                           truncated=truncated, precedence=precedence)
     return content, {'pdf': pdf, 'docx': docx}
 
 
@@ -967,8 +983,9 @@ def _attach_for_review(quote, actor, job, deliverable):
         return finding('WARN', 'REVIEW_NOT_ATTACHED', f'The PDF could not be attached for review automatically: {detail}')
 
 
-def _record_version(quote, actor, job, content):
+def _record_version(quote, actor, job, content, scope=None):
     from .proposal_workspace import _validate_content
+    from .tender_scope import record_scope
     from .proposal_workspace_service import _digest
     from .workflow import _audit
 
@@ -982,6 +999,8 @@ def _record_version(quote, actor, job, content):
             quote=locked, version=next_version, content=content, content_sha256=_digest(content),
             created_by=actor, reason=job.reason or ('section rebuild' if job.section_key else 'generated from tender'),
         )
+        if scope is not None:
+            record_scope(locked, actor, job, version, scope)
         _audit(locked.deal, actor, 'technical_proposal_workspace_generated', data={
             'quote_id': str(locked.pk), 'workspace_version': next_version, 'job_id': str(job.pk),
             'template_version': TEMPLATE_VERSION, 'section_key': job.section_key or None,

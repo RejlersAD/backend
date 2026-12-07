@@ -1731,6 +1731,14 @@ class QuoteViewSet(viewsets.ModelViewSet):
             raise ValidationError({'detail': 'The plan uses the saved source selection only.'})
         return Response(preview_plan(request.user, pk), headers={'Cache-Control': 'no-store, private'})
 
+    @action(detail=True, methods=['get'], url_path='workspace/tender-scope')
+    def technical_proposal_workspace_tender_scope(self, request, pk=None):
+        """Persisted tender scope of the proposal (DEC-TP-002): latest in full, plus history."""
+        from .tender_scope import scope_projection
+        if request.query_params:
+            raise ValidationError({'detail': 'The tender scope takes no parameters.'})
+        return Response(scope_projection(request.user, pk), headers={'Cache-Control': 'no-store, private'})
+
     @action(detail=True, methods=['get'], url_path=r'workspace/jobs/(?P<job_id>[^/]+)')
     def technical_proposal_workspace_job(self, request, pk=None, job_id=None):
         """Standard build job status; `latest` returns the proposal's most recent job."""

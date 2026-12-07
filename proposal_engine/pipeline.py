@@ -179,6 +179,9 @@ def update_proposal_folder(source, out_dir, new, *, config_path=None, old=None, 
         found += write_back(results, out_dir / source.name, sections, config.get('writeback') or [],
                             config.get('variant_markers') or [])
     found += consistency_findings(results, out_dir / source.name, old, new)
+    from .quality import folder_blank_row_findings
+
+    found += folder_blank_row_findings(results, out_dir / source.name)   # DEC-TP-002
     (out_dir / 'CHANGELOG.md').write_text(change_log(results), encoding='utf-8')
     report = {
         'old': old, 'new': new,

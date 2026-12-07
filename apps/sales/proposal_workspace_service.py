@@ -502,6 +502,10 @@ def publication_status(actor, quote_id):
     from .proposal_folder_update import folder_blockers
 
     live = folder_blockers(actor, quote)
+    # Planning can change after a build: its duration and start date are checked again (DEC-TP-002).
+    from .proposal_quality import live_blockers
+
+    live += live_blockers(actor, quote, latest)
     if live:
         validation['blockers'] = list(validation.get('blockers') or []) + live
         validation['ready'] = False

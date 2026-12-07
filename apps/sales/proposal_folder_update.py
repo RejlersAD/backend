@@ -264,7 +264,8 @@ def update_technical_proposal_folder(actor, quote_id, *, apply=False, request_id
 
 
 BLOCKING_FOLDER_CODES = {'SOF_CONTAINS_PRICING', 'LEGACY_REFERENCE_REMAINS', 'IDENTIFICATION_INCONSISTENT',
-                         'TEMPLATE_UPDATE_FAILED', 'VALIDITY_MISMATCH', 'TEMPLATE_ANCHOR_MISSING'}
+                         'TEMPLATE_UPDATE_FAILED', 'VALIDITY_MISMATCH', 'TEMPLATE_ANCHOR_MISSING',
+                         'QUALIFICATION_BLANK_ROW'}   # DEC-TP-002
 
 
 def folder_blockers(actor, quote):
