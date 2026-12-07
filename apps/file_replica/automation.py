@@ -13,11 +13,12 @@ import logging
 import re
 import string
 import threading
+import time
 from collections import OrderedDict
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connection, transaction
 from django.utils import timezone
 
 from . import managed
@@ -46,10 +47,15 @@ DEFAULTS = {
         # text, so each line is checked by two independent readings ("Confirmed twice" / "Verify").
         'auto_verify': True,
         'use_ocr': True,
+        # OCR of a large drawing set can run for hours on a small server: stop each drawing after this long and
+        # keep (and say) what was read.
+        'ocr_max_minutes': 15,
     },
 }
-# Jobs with no progress for this long are reported as failed (e.g. the server restarted mid-run).
-STALE_AFTER_MINUTES = 90
+# A running job reports that it is alive this often; with no sign of life for STALE_AFTER_MINUTES it is
+# reported as failed (e.g. the server restarted mid-run).
+HEARTBEAT_SECONDS = 60
+STALE_AFTER_MINUTES = 10
 
 
 def config(kind):
@@ -74,11 +80,24 @@ def start(job):
                                                    name=f'replica-job-{job.pk}').start())
 
 
+def _heartbeat(job_id, stop):
+    while not stop.wait(HEARTBEAT_SECONDS):
+        try:
+            close_old_connections()
+            ReplicaJob.objects.filter(pk=job_id, status='running').update(updated_at=timezone.now())
+        except Exception:  # noqa: BLE001 - a missed beat must not end the heartbeat
+            logger.warning('Replica job %s heartbeat missed', job_id)
+    connection.close()
+
+
 def _thread_main(job_id):
     close_old_connections()
+    stop = threading.Event()
+    threading.Thread(target=_heartbeat, args=(job_id, stop), daemon=True, name=f'replica-beat-{job_id}').start()
     try:
         run(job_id)
     finally:
+        stop.set()
         close_old_connections()
 
 
@@ -230,24 +249,28 @@ def _extract(data, cfg, job=None):
         return list(rows.values()), 'embedded text', pages
     note = ''
     if cfg.get('use_vision') or chosen:
+        from apps.ai_budget import hooks as ai_budget
+        from apps.core.ai_consumer_clients import project_keys
         from apps.pid_checker_v2.services.vision_extractor import extract_line_tags_via_vision
+        own_keys = ai_budget.dedicated_keys(job.scope.project) if job is not None else {}  # as in the project's chats
         attempts = ([(VISION_PROVIDER.get(chosen['provider']), chosen['model_id'])] if chosen
                     else auto_attempts(cfg, job))
         if not attempts and not chosen:
             note = ' (no AI model on the approved list can read drawings)'
         for provider, model in attempts:
             try:
-                result = extract_line_tags_via_vision(data, provider, '', model=model)
+                with project_keys(own_keys):
+                    result = extract_line_tags_via_vision(data, provider, '', model=model)
             except Exception as exc:  # noqa: BLE001 - no key, limit or outage: try the next way
                 logger.info('Line list vision (%s) unavailable: %s', provider, exc)
                 note = (f' ({model} could not read it: {type(exc).__name__})' if chosen
                         else ' (no AI check: no AI model answered)')
                 continue
             if job is not None:  # AI vision costs are charged to the project's AI budget
-                from apps.ai_budget import hooks as ai_budget
                 ai_budget.record(project=job.scope.project, user=job.requested_by, provider=provider,
                                  model=result.get('model') or '', usage=result.get('token_usage') or {},
-                                 source='line-list-vision', request_id=str(job.pk))
+                                 source='line-list-vision', request_id=str(job.pk),
+                                 dedicated={'claude': 'anthropic'}.get(provider, provider) in own_keys)
             reader = result.get('model') or model or provider
             had_text = any('drawing text' in row['found_by'] for row in rows.values())
             for item in result.get('tags') or []:
@@ -263,7 +286,9 @@ def _extract(data, cfg, job=None):
     if cfg.get('use_ocr'):
         from apps.pid_checker_v2.services import line_tag_extractor as extractor
         found = {}
-        extractor._extract_via_ocr(data, found)
+        minutes = cfg.get('ocr_max_minutes')
+        if extractor._extract_via_ocr(data, found, time.monotonic() + minutes * 60 if minutes else None) is False:
+            note += f' (INCOMPLETE: stopped after {minutes} minutes; run it again with a working AI model)'
         for tag in found.values():
             rows.setdefault(tag.tag, {'tag': tag.tag, 'size': tag.size, 'service': tag.service, 'sequence': tag.serial,
                                       'spec': tag.spec, 'suffix': '', 'pages': [], 'found_by': ['OCR']})

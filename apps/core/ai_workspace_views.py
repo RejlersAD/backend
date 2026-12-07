@@ -79,14 +79,20 @@ def chat_models(user=None, with_restriction=False):
 AUTO_MODEL = {'provider': 'auto', 'model_id': 'auto', 'label': 'Auto (RADAI picks)'}
 
 
-def offered_chat_models(user, real):
+def workspace_keys(workspace):
+    """{provider: key} restricted to the enterprise project this AI project is linked to (usually none)."""
+    from apps.ai_budget import hooks as ai_budget
+    return ai_budget.dedicated_keys(workspace.enterprise_project) if workspace and workspace.enterprise_project_id else {}
+
+
+def offered_chat_models(user, real, keys=None):
     """Every ready provider's newest chat models (Claude Opus/Sonnet/Haiku, GPT, Gemini...), so people
     can pick a platform and then a model. Self-hosted rows are kept; the organization's approved-model
     policy still applies."""
     from apps.enterprise.enforcement import filter_chat_models
     from .ai_model_catalog import CLOUD_PROVIDERS, latest_chat_models
     rows = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': row['label']}
-            for row in latest_chat_models(real)]
+            for row in (latest_chat_models(real, keys) if keys else latest_chat_models(real))]
     rows += [row for row in real if row['provider'] not in CLOUD_PROVIDERS]
     return filter_chat_models(user, rows)[0]
 
@@ -140,7 +146,8 @@ def conversation_models(user, workspace=None):
     # Last resort after the project's models: the free sources (not in the menu; see free_fallback_rows).
     spare = free_fallback_rows(user, real) if getattr(settings, 'RADAI_FREE_FALLBACK_PROJECTS', True) else []
     if not chosen:  # nothing the owner picked is usable right now: keep the organization's models
-        return merge_models(base, offered_chat_models(user, real)), merge_models(real, spare), restricted or policy
+        return (merge_models(base, offered_chat_models(user, real, workspace_keys(workspace))),
+                merge_models(real, spare), restricted or policy)
     chosen.sort(key=lambda row: row['model_id'] != workspace.default_chat_model)
     return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), merge_models(chosen, spare), restricted or policy
 # Provider id in the model list -> engine name in radai_chat.answer_question.
@@ -321,13 +328,16 @@ class AIChatModelCatalogView(APIView):
     def get(self, request):
         from .ai_model_catalog import latest_chat_models, provider_status
         real = [row for row in chat_models(request.user) if row['provider'] != 'auto']
-        catalog = latest_chat_models(real)
+        keys = {}
+        if request.query_params.get('project'):  # a project with its own key lists what that key can use
+            keys = workspace_keys(workspace_for(request.user, whole_number(request.query_params['project'], 'project'))[0])
+        catalog = latest_chat_models(real, keys)
         try:
             from apps.ai_budget.permissions import is_platform_admin
             can_manage = is_platform_admin(request.user)
         except Exception:  # noqa: BLE001 - optional app
             can_manage = bool(request.user.is_superuser)
-        return Response({'models': catalog, 'providers': provider_status(catalog), 'can_manage_keys': can_manage})
+        return Response({'models': catalog, 'providers': provider_status(catalog, keys), 'can_manage_keys': can_manage})
 
 
 class AIWorkspaceUsageView(APIView):
@@ -1058,6 +1068,11 @@ def attachment_citation_rows(attachments, question, limit=5, excerpt_chars=1200)
                   for attachment, pages in representative if index < len(pages)]
     else:
         ranked.sort(key=lambda item: (-item[0], item[1].pk, item[2].get('location', '')))
+    if not ranked and not page_request:
+        # Drawings rarely contain the words of the question ("extract the line list"): use their first pages.
+        depth = max((len(attachment.extracted_pages) for attachment in attachments), default=0)
+        ranked = [(0, attachment, attachment.extracted_pages[index]) for index in range(min(depth, limit))
+                  for attachment in attachments if index < len(attachment.extracted_pages)]
     return [{'source_id': f'attachment-{attachment.pk}', 'document': attachment.name,
              'revision': None, 'location': page['location'], 'approval': 'user upload',
              'sha256': attachment.sha256, 'excerpt': str(page['text'])[:excerpt_chars]}
@@ -1444,6 +1459,13 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                         project_file_sources.extend(files_context['sources'])
             else:
                 context['notes'] = 'General chat. No project or document evidence is available. Do not claim access to project records.'
+            if attachments and 'domain_prompt' not in context and re.search(r'\bline[\s-]*(?:list|number)', question.casefold()):
+                # No project folder here, so the line list action (reads the whole drawing, OCR) can't be proposed.
+                context['notes'] += (
+                    ' Only part of the drawing text is supplied, so never present a line list from it as complete. List only '
+                    'line numbers that appear in the excerpts, then tell the user that a full line list is built in an AI '
+                    'project linked to an enterprise project: attach the P&ID there and use the "Build draft line list" '
+                    'skill, which reads the whole drawing with OCR.')
             # RADAI engineering standard: dependency facts when the question is about deliverables (Doc IDs, sequence, impact).
             from .ai_engineering_standard import dependency_context
             dependency = dependency_context(question)

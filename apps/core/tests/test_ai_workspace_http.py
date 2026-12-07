@@ -1128,3 +1128,63 @@ class ProjectInvitationTests(TestCase):
         self.invite()
         [invitation] = self.pending()
         self.assertEqual(self.decide(invitation, 'approve-all').status_code, 404)
+
+
+class DrawingAttachmentTests(TestCase):
+    """A P&ID whose text has none of the question's words still reaches the model."""
+
+    def setUp(self):
+        from apps.core.ai_workspace_models import AIWorkspaceConversation
+        enable_local_model()
+        user = get_user_model().objects.create_user(username='ai-drawing', email='ai-drawing@example.test')
+        self.client = APIClient()
+        self.client.force_authenticate(user=user)
+        self.row = AIWorkspaceConversation.objects.create(owner=user)
+        self.attachment = AIWorkspaceAttachment.objects.create(
+            conversation=self.row, user=user, file='synthetic/pid.pdf', name='pid.pdf', size=10, sha256='a' * 64,
+            extracted_pages=[{'location': 'page 1', 'text': '6"-P-1001-A1A V-101 PSV-100'}])
+        digest = patch('apps.core.ai_workspace_views.compute_sha256', return_value='a' * 64)
+        digest.start()
+        self.addCleanup(digest.stop)
+
+    def send(self, question):
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question', return_value={
+            'answer': 'Draft.', 'provider': 'ollama', 'model': 'qwen3:8b', 'token_usage': {},
+        }) as model:
+            response = self.client.post(f'/api/v1/ai-workspaces/general/conversations/{self.row.pk}/send/', {
+                'question': question, 'attachment_ids': [self.attachment.pk], 'request_id': str(uuid4())}, format='json')
+        return response, model
+
+    def test_line_list_question_uses_first_pages_and_warns_it_is_partial(self):
+        response, model = self.send('Extract the Line List')
+        self.assertEqual(response.status_code, 200, response.data)
+        context = model.call_args.kwargs['context']
+        self.assertIn('P-1001', context['document_excerpt'])
+        self.assertIn('never present a line list from it as complete', context['notes'])
+
+    def test_missing_page_is_still_reported(self):
+        response, model = self.send('What is on page 9?')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('attachment_ids', response.data)
+        model.assert_not_called()
+
+
+@override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'project-key-catalog'}})
+class ProjectKeyCatalogTests(TestCase):
+    """A project with its own key lists the models that key can use, apart from the shared key's list."""
+
+    def test_rejected_shared_key_does_not_limit_a_project_with_its_own_key(self):
+        from apps.core import ai_model_catalog as catalog
+        from apps.core.ai_consumer_clients import project_key
+        ready = [{'provider': 'anthropic', 'model_id': 'claude-sonnet-5-5'}]
+
+        def lister():
+            if project_key('anthropic') != 'synthetic-project-key':
+                raise RuntimeError('rejected')
+            return ['claude-opus-5-5', 'claude-sonnet-5-5']
+        with patch.dict(catalog._LISTERS, {'anthropic': lister}):
+            shared = catalog.latest_chat_models(ready)
+            own = catalog.latest_chat_models(ready, {'anthropic': 'synthetic-project-key'})
+        self.assertEqual([row['model_id'] for row in shared], ['claude-sonnet-5-5'])
+        self.assertEqual([row['model_id'] for row in own], ['claude-sonnet-5-5', 'claude-opus-5-5'])
+        self.assertEqual(project_key('anthropic'), '')

@@ -418,6 +418,30 @@ class ProjectAutomationTests(ManagedFilesBase):
         self.assertEqual(calls, ['claude', 'openai'])  # the next provider's key is used when one is missing
         self.assertEqual(job.result['pids'][0]['method'], 'drawing text + AI vision (gpt-vision)')
 
+    def test_project_key_reads_drawings_and_stopped_ocr_is_reported(self):
+        from unittest.mock import patch as mock_patch
+        from apps.core.ai_consumer_clients import provider_api_key
+        from apps.file_replica.models import ReplicaJob
+        project = self.make_project(code='5900743', name='Own key')
+        scope = managed.project_scope(project)
+        managed.ensure_folder(scope, f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-006 P&IDs')
+        self.upload_pid(scope, 'E-0001.pdf', pid_pdf('TITLE BLOCK ONLY'))
+        used = []
+
+        def rejected(data, provider, key, model=None):
+            if provider == 'claude':
+                used.append(provider_api_key('claude'))
+            raise RuntimeError('rejected')
+
+        def stopped(data, found, deadline=None):
+            self.assertIsNotNone(deadline)
+            return False
+        with mock_patch('apps.ai_budget.hooks.dedicated_keys', return_value={'anthropic': 'synthetic-project-key'}),                 mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=rejected),                 mock_patch('apps.pid_checker_v2.services.line_tag_extractor._extract_via_ocr', side_effect=stopped):
+            started = self.client_for(self.owner).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
+        job = ReplicaJob.objects.get(pk=started.data['id'])
+        self.assertEqual(used, ['synthetic-project-key'])
+        self.assertIn('INCOMPLETE: stopped after 15 minutes', job.result['pids'][0]['method'])
+
     def test_line_list_without_pids_is_refused_clearly(self):
         scope = managed.project_scope(self.make_project(code='5900739', name='Empty'))
         response = self.client_for(self.admin).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
