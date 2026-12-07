@@ -863,6 +863,17 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
             clean['focus'] = str(params['focus'])[:500]
         return clean
 
+    @staticmethod
+    def _drawing_params(params):
+        """Options of every drawing action: which clouds count, and checking an existing list instead of drafting."""
+        from .clouds import CHOICES
+        choice = str(params.get('clouds') or 'all').lower()
+        if choice not in CHOICES:
+            raise ValidationError({'params': f'clouds must be one of: {", ".join(CHOICES)}.'})
+        check = params.get('check') is True
+        return {**({'clouds': choice} if choice != 'all' else {}), **({'check': True} if check else {}),
+                **({'against': str(params['against'])[:1000]} if check and params.get('against') else {})}
+
     @action(detail=False, methods=['get'])
     def plan(self, request):
         """What a deliverable action would read and where it saves (shown on the card before the person runs it)."""
@@ -871,12 +882,13 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
         scope = get_object_or_404(visible_scopes(request.user), pk=valid_uuid(request.query_params.get('scope')))
         try:
             return Response(plan(scope, request.query_params.get('doc_id', '').upper(), request.query_params.getlist('source')[:40],
-                                 request.query_params.getlist('attachment')[:20]))
+                                 request.query_params.getlist('attachment')[:20], request.query_params.get('check') == '1',
+                                 request.query_params.get('against')))
         except ValueError as exc:
             raise ValidationError({'params': str(exc)})
 
     def create(self, request):
-        from . import deliverables
+        from . import deliverables, list_check
         from .automation import config, kinds, pid_files, start
         kind = request.data.get('kind')
         if kind not in kinds():
@@ -892,11 +904,16 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
             raise ValidationError({'params': 'pids must be a list of up to 40 file names.'})
         origin = request.data.get('origin') if isinstance(request.data.get('origin'), dict) else {}
         attached = params.get('attachments')
-        details = {}
+        details, drawing = {}, self._drawing_params(params)
         if kind == 'deliverable':
             details = self._deliverable_params(params)
             if details['doc_id'] == deliverables.LINE_LIST:  # the line list has its own builder
                 kind, pids, details = 'line_list', details.get('sources'), {}
+        if kind == 'line_list' and drawing.get('check'):
+            try:
+                list_check.target(scope, config('line_list', scope)['output_folder'], drawing.get('against'))
+            except ValueError as exc:
+                raise ValidationError({'params': str(exc)})
         if kind == 'line_list' and attached:
             # P&IDs attached to the chat: save them into the project's P&ID folder first, then use them.
             saved = self._save_chat_attachments(request.user, scope, attached, origin.get('conversation'),
@@ -907,7 +924,7 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
         model = self._chosen_model(request.user, params.get('model'), origin.get('ai_workspace'))
         if kind == 'deliverable':
             try:
-                deliverables.plan(scope, details['doc_id'], details.get('sources'), attached)
+                deliverables.plan(scope, details['doc_id'], details.get('sources'), attached, drawing.get('check'), drawing.get('against'))
                 if details.get('legend'):
                     deliverables.plan(scope, details['doc_id'], details['legend'])
             except ValueError as exc:
@@ -924,7 +941,7 @@ class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gene
                                                 deliverables.READABLE)
             below = folder[len(scope.relative_path) + 1:]
             details['sources'] = list(dict.fromkeys(details.get('sources', []) + [f'{below}/{name}' for name in saved]))
-        job_params = {**details, **({'pids': pids} if pids else {}), **({'model': model} if model else {})}
+        job_params = {**details, **drawing, **({'pids': pids} if pids else {}), **({'model': model} if model else {})}
         job = ReplicaJob.objects.create(scope=scope, kind=kind, params=job_params,
                                         requested_by=request.user,
                                         origin={k: v for k, v in origin.items() if k in ('ai_workspace', 'conversation')})

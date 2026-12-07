@@ -2415,6 +2415,8 @@ def extract_valve_mto_streaming(
         )
     if failed_batches:
         warnings.append(f'{failed_batches} of {total_batches} AI batches failed; any returned valve register is incomplete and requires review.')
+    if pages > VISION_MAX_PAGES:
+        warnings.append(f'Only sheets 1-{VISION_MAX_PAGES} of {pages} were read. Split the PDF and run the rest separately.')
     if final_rows:
         warnings.append(SURVEY_SCOPE_WARNING)
     # Surface excluded items through warnings too — the async job store only

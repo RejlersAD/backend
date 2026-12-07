@@ -2,9 +2,12 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pymupdf
 from django.test import SimpleTestCase
 from openpyxl import load_workbook
 
+from . import scope_clouds
+from .engine import apply_scope_clouds
 from .excel_export import export_project_to_xlsx
 from .models import ValveMTOProject, ValveMTORow
 from .views import ValveMTOProjectViewSet, ValveMTOLegendViewSet
@@ -183,3 +186,86 @@ class ValveMTODataTests(SimpleTestCase):
         exported = export_table(sheet)[1][0]
         self.assertEqual(exported['Observed Qty (Review)'], 1)
         self.assertEqual(exported['Type'], 'BALL VALVE')
+
+
+class ScopeCloudTests(SimpleTestCase):
+    RED, BLUE = (1, 0, 0), (0, 0, 1)
+
+    def _cloud(self, page, x0, y0, x1, y1, colour=RED):
+        """A closed chain of 20 pt arcs bulging outwards."""
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+        for (ax, ay), (bx, by) in zip(corners, corners[1:]):
+            steps = max(1, round((abs(bx - ax) + abs(by - ay)) / 20))
+            dx, dy = (bx - ax) / steps, (by - ay) / steps
+            for i in range(steps):
+                a = pymupdf.Point(ax + dx * i, ay + dy * i)
+                out = pymupdf.Point(dy * .4, -dx * .4)
+                step = pymupdf.Point(dx, dy)
+                page.draw_bezier(a, a + step * .2 + out, a + step * .8 + out, a + step, color=colour)
+
+    def _doc(self):
+        doc = pymupdf.open()
+        page = doc.new_page(width=1200, height=800)
+        self._cloud(page, 100, 100, 300, 200)              # tie-in: new valves
+        page.insert_text((120, 130), 'TP-001')
+        self._cloud(page, 500, 100, 600, 160)              # isolation point: existing valve
+        page.insert_text((510, 120), 'IP-239')
+        self._cloud(page, 100, 400, 400, 600, self.BLUE)   # revision cloud: not scope
+        self._cloud(page, 700, 500, 760, 560)              # only a note reference
+        page.insert_text((705, 520), 'NOTE 5', fontsize=8)
+        page.insert_text((1000, 50), '5. EXISTING VALVE SHALL BE CLOSED', fontsize=8)
+        self._cloud(page, 1000, 300, 1100, 360)            # legend, right of the drawing area
+        doc.new_page(width=1200, height=800).insert_text((900, 400), 'P&ID LEGENDS AND SYMBOLS')  # a reference only
+        doc.new_page(width=1200, height=800).insert_text((900, 750), 'LEGENDS AND SYMBOLS')
+        return doc
+
+    def test_only_the_red_clouds_in_the_drawing_area_are_scope(self):
+        doc = self._doc()
+        sheet = scope_clouds.read_sheet(doc[0])
+        at = lambda x, y: sheet.status((x - 5, y - 5, x + 5, y + 5))
+        self.assertEqual(scope_clouds.count_clouds(doc[0]), 3)
+        self.assertEqual(at(250, 170), 'new')
+        self.assertEqual(at(560, 140), 'existing')
+        self.assertEqual(at(740, 545), 'existing')  # only a NOTE that says the valve shall be closed
+        self.assertIsNone(scope_clouds.read_sheet(doc[1]))
+        for x, y in ((250, 500), (400, 150), (1050, 330), (50, 50)):
+            self.assertEqual(at(x, y), 'outside', (x, y))
+
+    def test_cloud_round_rotated_sheet_is_read_as_displayed(self):
+        doc = self._doc()
+        doc[0].set_rotation(180)
+        self._cloud(doc[0], 500, 300, 700, 400)
+        sheet = scope_clouds.read_sheet(doc[0])
+        self.assertEqual(sheet.status((590, 440, 610, 460)), 'new')
+
+    def test_project_scope_orders_only_new_manual_valves_inside_the_clouds(self):
+        def row(place, **values):
+            return ValveMTORow(**{'category': 'manual', 'qty_observed': 1, 'location_hint': place,
+                                  'scope_status': 'new-in-scope', 'qty_island': 0, 'qty_field': 0,
+                                  'qty_combined': 0, **values})
+        rows = [row('Page 1 [240.0, 160.0, 260.0, 180.0] pt'),
+                row('Page 1 [240.0, 160.0, 260.0, 180.0] pt', category='control'),
+                row('Page 1 [550.0, 130.0, 570.0, 150.0] pt', qty_field=1, qty_combined=1),
+                row('Page 1 [390.0, 140.0, 410.0, 160.0] pt', qty_field=1, qty_combined=1, remarks='NC'),
+                row('Page 2 [390.0, 140.0, 410.0, 160.0] pt', qty_field=1, qty_combined=1),
+                row('Page 3 [390.0, 140.0, 410.0, 160.0] pt', qty_field=1, qty_combined=1),
+                row('')]
+        detail, warnings = apply_scope_clouds(self._doc(), rows)
+        self.assertEqual([r.qty_combined for r in rows], [1, 0, 0, 0, 1, 0, 0])
+        self.assertEqual([r.scope_status for r in rows], ['new-in-scope', 'new-in-scope', 'existing-reused',
+                                                          'existing-outside', 'new-in-scope', 'existing-outside',
+                                                          'new-in-scope'])
+        self.assertEqual(rows[3].remarks, 'NC; OUTSIDE SCOPE CLOUD - NOT ORDERED')
+        self.assertIn('WHOLE SHEET', rows[4].remarks)
+        self.assertIn('LEGEND', rows[5].remarks)
+        self.assertIn('CONFIRM', rows[6].remarks)
+        self.assertIn('3 in scope', detail)
+        self.assertIn('sheet(s) 2', warnings[0])
+
+    def test_drawing_without_scope_clouds_is_left_alone(self):
+        doc = pymupdf.open()
+        doc.new_page()
+        row = ValveMTORow(qty_field=2, qty_combined=2, scope_status='new-in-scope')
+        _detail, warnings = apply_scope_clouds(doc, [row])
+        self.assertEqual((row.qty_combined, row.remarks or ''), (2, ''))
+        self.assertTrue(warnings)

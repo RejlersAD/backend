@@ -211,7 +211,15 @@ def domain_prompt(scope, can_upload):
             '"pumps only". Equipment list from P&IDs = PRO-009 unless the user names another discipline. The AI model reads '
             'every page and saves the next revision as Excel (lists) or Word (documents) in that deliverable\'s own folder, '
             'DRAFT for engineering check. For several deliverables, add one block for each (at most 4). Drawings, 3D models, '
-            'layouts and workshops cannot be produced; offer the lists that can be extracted from them instead.')
+            'layouts and workshops cannot be produced; offer the lists that can be extracted from them instead.\n'
+            'CLOUDS: drawings often have clouds (usually red = project scope, blue = revision). Both actions accept "clouds": '
+            '"scope", "revision" or "hold" when the user wants only what is inside those clouds (e.g. "only our scope", "only '
+            'what changed in this revision"); omit it to list everything, with a Cloud column. The user can also change it on '
+            'the card.\n'
+            'CHECK A LIST: when the user wants an existing Excel list in the project folder (line list, equipment list, '
+            'instrument index ...) checked against the drawings, propose the "deliverable" block with "check": true and the Doc '
+            'ID of that list (PRO-010 for the line list), plus "against": "<list file>" when the user names one. It saves a '
+            'report in the Check folder of the deliverable and never changes the list.')
     else:
         rules.append('This user can view but not add files here; if they ask to save or extract into the folder, say an '
                      'administrator or editor must grant upload access.')

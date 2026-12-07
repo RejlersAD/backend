@@ -27,7 +27,7 @@ from pathlib import PurePosixPath
 from django.conf import settings
 from django.utils import timezone
 
-from . import managed
+from . import clouds, list_check, managed
 from .content import extract_sections
 from .models import ReplicaEntry
 from .placement import deliverable_folders, folder_index
@@ -157,7 +157,7 @@ def _files_below(scope, folder):
     rows = ReplicaEntry.objects.filter(scope=scope, deleted_at=None, is_directory=False,
                                        normalized_path__startswith=f'{scope.relative_path}/{folder}'.casefold() + '/')
     return [entry for entry in rows.select_related('current_version').order_by('relative_path')
-            if entry.name.lower().endswith(READABLE)]
+            if entry.name.lower().endswith(READABLE) and list_check.MARK not in entry.name]
 
 
 def source_order(doc_id, rows):
@@ -202,13 +202,28 @@ def attachment_folder(scope, doc_id):
     return f'{scope.relative_path}/{rows[first]["folder"] if first else ATTACHMENT_FOLDER}'
 
 
-def plan(scope, doc_id, names=None, attachments=None):
-    """What a run would do, or ValueError with the reason it cannot run."""
+def line_list_pids(scope):
+    from .automation import pid_files
+    return [entry.relative_path for entry in pid_files(scope)]
+
+
+def check_target(scope, doc_id, row, against):
+    """The existing Excel list a check compares with the drawings."""
+    if row['mode'] != 'table' or not (doc_id == LINE_LIST or spec(doc_id, row['title'])['key']):
+        raise ValueError(f'{doc_id} {row["title"]} has no tags to check against drawings. Lists with a tag or item number can be checked.')
+    return list_check.target(scope, row['folder'], against)
+
+
+def plan(scope, doc_id, names=None, attachments=None, check=False, against=None):
+    """What a run would do, or ValueError with the reason it cannot run. check: compare the existing list instead."""
     row = catalogue(scope).get(doc_id)
     if not row:
         raise ValueError(f'This project has no folder for {doc_id or "that deliverable"} in 5. Engineering.')
     if row['mode'] == 'drawing':
         raise ValueError(f'{doc_id} {row["title"]} is a drawing, model or activity: RADAI cannot produce it.')
+    against = check_target(scope, doc_id, row, against) if check else None
+    if doc_id == LINE_LIST and not names:
+        names = line_list_pids(scope)
     files, missing = source_files(scope, doc_id, names) if names or not attachments else ([], [])
     if missing:
         raise ValueError(f'Not found in the project folder, or not a readable file type: {", ".join(missing)}.')
@@ -217,7 +232,7 @@ def plan(scope, doc_id, names=None, attachments=None):
         raise ValueError(f'No source files for {doc_id} {row["title"]} yet. Upload them to '
                          f'{" or ".join(wanted) or ATTACHMENT_FOLDER}, or name the files to use.')
     return {'doc_id': doc_id, 'title': row['title'], 'mode': row['mode'], 'folder': row['folder'],
-            'sources': [entry.name for entry in files],
+            'sources': [entry.name for entry in files], 'against': against.name if against else '',
             'attachment_folder': attachment_folder(scope, doc_id)[len(scope.relative_path) + 1:]}
 
 
@@ -317,9 +332,10 @@ class Reader:
         raise RuntimeError(self.error or 'No AI model on the approved list can read documents.')
 
 
-def page_images(page):
+def page_images(page, sheet=None, choice='all'):
     """A drawing sheet as PNGs: the whole sheet, then overlapping enlarged parts, left to right, top to bottom.
-    Each is rendered straight from the PDF, so a large sheet never has to fit in memory at full resolution."""
+    Each is rendered straight from the PDF, so a large sheet never has to fit in memory at full resolution.
+    With a cloud choice the images are in colour and the area inside those clouds is shaded."""
     import pymupdf
     rect = page.rect
     width, height = rect.width / TILE_COLS, rect.height / TILE_ROWS
@@ -328,34 +344,45 @@ def page_images(page):
                       for row in range(TILE_ROWS) for col in range(TILE_COLS)]
     for clip in clips:
         scale = TILE_PX / max(clip.width, clip.height)
-        yield page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, colorspace=pymupdf.csGRAY,
-                              alpha=False).tobytes('png')
+        picture = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, alpha=False,
+                                  colorspace=pymupdf.csGRAY if choice == 'all' else pymupdf.csRGB)
+        yield picture.tobytes('png') if choice == 'all' or sheet is None else sheet.shaded_png(picture, clip, choice)
 
 
-def parts_of(name, data):
-    """A source file in readable parts: (location, text, images or None). Drawing sheets one by one, text in blocks."""
+def parts_of(name, data, choice='all', found=None):
+    """A source file in readable parts: (location, text, images or None, clouds.Sheet or None). Drawing sheets one by
+    one, text in blocks. `found` (a dict) receives 'clouds' (clouds.FileClouds) and 'skipped' (sheets without a cloud of
+    this choice, which are not sent to the AI)."""
+    found = {} if found is None else found
     if not name.lower().endswith('.pdf'):
         for location, text in extract_sections(name, data):
             for start in range(0, len(text), TEXT_PART_CHARS):
-                yield location, text[start:start + TEXT_PART_CHARS], None
+                yield location, text[start:start + TEXT_PART_CHARS], None, None
         return
     import pymupdf
     with pymupdf.open(stream=data, filetype='pdf') as pdf:
         block, first, last = '', 0, 0
         for number, page in enumerate(pdf, start=1):
-            text = page.get_text().strip()
+            text = '\n'.join(filter(None, [page.get_text().strip(), *clouds.shx_texts(page)]))
             drawing = max(page.rect.width, page.rect.height) > DRAWING_SIDE_PT or len(text) < DRAWING_MIN_TEXT
             if block and (drawing or len(block) + len(text) > TEXT_PART_CHARS):
-                yield f'p. {first}-{last}' if last > first else f'p. {first}', block, None
+                yield f'p. {first}-{last}' if last > first else f'p. {first}', block, None, None
                 block = ''
             if drawing:
                 if text or page.get_images() or page.get_drawings():  # blank pages are not sent to the AI
-                    yield f'sh. {number}', text[:TEXT_PART_CHARS], list(page_images(page))
+                    if 'clouds' not in found:
+                        found['clouds'] = clouds.read(pdf)
+                    known = found['clouds']
+                    sheet = known.sheet(number) if known and known.kinds else None
+                    if sheet and known.kinds & {choice, 'cloud'} and sheet.skip(choice):
+                        found.setdefault('skipped', []).append(number)
+                        continue
+                    yield f'sh. {number}', text[:TEXT_PART_CHARS], list(page_images(page, sheet, choice)), sheet
             else:
                 first, last = (first if block else number), number
                 block += f'\n(page {number})\n{text}'
         if block:
-            yield f'p. {first}-{last}' if last > first else f'p. {first}', block, None
+            yield f'p. {first}-{last}' if last > first else f'p. {first}', block, None, None
 
 
 def json_objects(text):
@@ -379,7 +406,16 @@ SHEET_NOTE = ('The images are one drawing sheet: first the whole sheet, then ove
               'two overlapping parts is one item.\n')
 
 
-def table_prompt(title, doc_id, columns, guide, where, text, images, legend, focus, again=''):
+def cloud_note(choice, sheet):
+    """How the model must treat the clouds of one sheet ('' when the whole sheet is wanted)."""
+    if choice == 'all' or (choice == 'scope' and sheet is not None and sheet.vector and not sheet.has(choice)):
+        return ''
+    shaded = sheet is not None and sheet.has(choice)
+    return (f'CLOUDS: {"the shaded areas are inside the" if shaded else "a cloud is a closed outline of small arcs; find the"} '
+            f'{choice} clouds of this drawing. ')
+
+
+def table_prompt(title, doc_id, columns, guide, where, text, images, legend, focus, again='', cloud=''):
     return (f'Extract the rows of the "{title}" ({doc_id}) from {where}.\n' + (SHEET_NOTE if images else '')
             + f'Columns: {json.dumps(columns, ensure_ascii=False)}\n' + (f'Scope: {guide}\n' if guide else '')
             + (f'Also requested by the user: {focus}\n' if focus else '')
@@ -388,6 +424,9 @@ def table_prompt(title, doc_id, columns, guide, where, text, images, legend, foc
               'Then one object per row, using the column names as keys and leaving out columns that are not shown, with '
               '"where" (grid reference or page) and "confidence" ("high", "medium" or "low"; low when any character of the '
               'tag is unclear). A tag such as P-1A/B/C is one row per unit, with the shared data repeated.\n'
+            + (cloud and cloud + 'List the items inside and outside, and add "cloud": "in" or "out" to every row, judged by where '
+               'the symbol of the item is. Where a note or an isolation point (IP) in the cloud says an item is existing, say so '
+               'in Remarks.\n')
             + (again and 'A first reading of this sheet found nothing, which is unusual. Look again at the title block, the data '
                'boxes at the top and bottom, and every symbol before you answer that there is none.\n')
             + (f'\nPROJECT LEGEND (meaning of codes and symbols):\n{legend}\n' if legend else '')
@@ -407,19 +446,20 @@ def _cell(value):
     return ILLEGAL_CHARACTERS_RE.sub('', str(value if value is not None else '')).strip()[:2000]
 
 
-def read_rows(job, reader, files, legend, title, doc_id, columns, key, guide, focus, progress):
-    """(rows, per file report, conflicts). A row: {'values', 'where', 'low', 'in_text'}."""
-    rows, report, conflicts = {}, [], []
+def read_rows(job, reader, files, legend, title, doc_id, columns, key, guide, focus, progress, choice='all'):
+    """(rows, per file report, conflicts, kinds of cloud found). A row: {'values', 'where', 'low', 'in_text', 'clouds'}."""
+    rows, report, conflicts, present = {}, [], [], set()
     for number, entry in enumerate(files, start=1):
         progress(current=entry.name)
-        count, sheets, cut_parts, empty, note = 0, 0, [], [], ''
+        count, sheets, cut_parts, empty, note, seen = 0, 0, [], [], '', {}
         try:
-            for location, text, images in parts_of(entry.name, managed.read_bytes(entry) or b''):
+            for location, text, images, sheet in parts_of(entry.name, managed.read_bytes(entry) or b'', choice, seen):
+                cloud = cloud_note(choice, sheet) if images else ''
                 progress(current=f'{entry.name} {location}')
                 sheets += 1
                 for again in ('', 'again'):  # a drawing sheet that seems empty is read once more
                     answer = reader.ask(table_prompt(title, doc_id, columns, guide, f'{entry.name}, {location}', text, images,
-                                                     legend, focus, again), images or ())
+                                                     legend, focus, again, cloud), images or ())
                     found = [item for item in json_objects(answer[0]) if 'seen' not in item] if answer else []
                     if found or not images or answer is None:
                         break
@@ -442,6 +482,13 @@ def read_rows(job, reader, files, legend, title, doc_id, columns, key, guide, fo
                     row['where'].append(spot)
                     row['low'] |= str(item.get('confidence', '')).lower() != 'high'
                     row['in_text'] |= bool(tag and images and tag in searchable)
+                    if images:
+                        said = str(item.get('cloud', '')).lower() if cloud else ''
+                        inside = sheet.inside(values.get(key)) if sheet and key else None
+                        if inside is None and said in ('in', 'out'):
+                            inside = {choice} if said == 'in' else set()
+                            present |= inside
+                        clouds.mark(row, inside, whole=sheet is not None and sheet.vector and not sheet.has('scope'))
                     for column, value in values.items():
                         old = row['values'].get(column)
                         if value and not old:
@@ -451,6 +498,11 @@ def read_rows(job, reader, files, legend, title, doc_id, columns, key, guide, fo
         except Exception as exc:  # noqa: BLE001 - one unreadable file must not stop the others
             logger.warning('Deliverable source %s failed: %s', entry.relative_path, exc)
             note = f'INCOMPLETE: {exc}'[:300]
+        if seen.get('clouds'):
+            present |= seen['clouds'].kinds
+            note = '; '.join(filter(None, [note, *seen['clouds'].notes]))
+        if seen.get('skipped'):
+            note = '; '.join(filter(None, [note, f'{len(seen["skipped"])} sheet(s) without a {choice} cloud not read']))
         if empty:
             note = '; '.join(filter(None, [note, f'CHECK: nothing found on {", ".join(empty)} (read twice)']))
         if cut_parts:
@@ -459,17 +511,20 @@ def read_rows(job, reader, files, legend, title, doc_id, columns, key, guide, fo
                        'version': entry.current_version.number if entry.current_version else None,
                        'method': ', '.join(reader.used) or 'not read', 'error': note})
         progress(done=number, current='')
-    return list(rows.values()), report, conflicts
+    return list(rows.values()), report, conflicts, present
 
 
-def _notes(reader, entry, purpose, pages=None):
+def _notes(reader, entry, purpose, pages=None, choice='all'):
     """Plain text of a file for an AI writer: document text as it is, drawing sheets transcribed for the purpose."""
     out = []
-    for number, (location, text, images) in enumerate(parts_of(entry.name, managed.read_bytes(entry) or b''), start=1):
+    parts = parts_of(entry.name, managed.read_bytes(entry) or b'', choice)
+    for number, (location, text, images, sheet) in enumerate(parts, start=1):
         if pages and number > pages:
             break
         if images:
-            answer = reader.ask(f'{SHEET_NOTE}Write down, as plain text lines instead of JSON, everything on this sheet that is '
+            cloud = cloud_note(choice, sheet)
+            cloud = cloud and cloud + 'Use only what is inside these clouds, plus the notes and the title block. '
+            answer = reader.ask(f'{SHEET_NOTE}{cloud}Write down, as plain text lines instead of JSON, everything on this sheet that is '
                                 f'useful for {purpose}.' + (f'\nTEXT OF THE SHEET:\n{text}' if text else ''), images)
             if answer is None:
                 break
@@ -496,16 +551,23 @@ def _table(sheet, headers, rows, widths):
         sheet.column_dimensions[get_column_letter(index)].width = width
 
 
-def _workbook(title, columns, rows, report, conflicts, basis):
+def _workbook(title, columns, rows, report, conflicts, basis, choice='all', outside=(), present=()):
     from openpyxl import Workbook
     from openpyxl.styles import Font
     book = Workbook()
     sheet = book.active
     sheet.title = re.sub(r'[\[\]:*?/\\]', ' ', title)[:31].strip() or 'List'
-    _table(sheet, ['No.', *columns, 'Source', 'Verify'],
-           [[index, *(row['values'][column] for column in columns), '; '.join(dict.fromkeys(row['where'])),
-             'Verify (unclear)' if row['low'] else 'Confirmed twice' if row['in_text'] else 'Verify']
-            for index, row in enumerate(rows, start=1)], [6, *(22 for _ in columns), 44, 16])
+    cloud = ['Cloud'] if present or choice != 'all' else []
+
+    def lines(chosen):
+        return [[index, *(row['values'][column] for column in columns), *(clouds.label(row, choice) for _ in cloud),
+                 '; '.join(dict.fromkeys(row['where'])),
+                 'Verify (unclear)' if row['low'] else 'Confirmed twice' if row['in_text'] else 'Verify']
+                for index, row in enumerate(chosen, start=1)]
+    heads, widths = ['No.', *columns, *cloud, 'Source', 'Verify'], [6, *(22 for _ in [*columns, *cloud]), 44, 16]
+    _table(sheet, heads, lines(rows), widths)
+    if outside:
+        _table(book.create_sheet('Outside clouds'), heads, lines(outside), widths)
     info = book.create_sheet('Basis & Summary')
     for line in basis:
         info.append(line)
@@ -569,12 +631,14 @@ def build_deliverable(job):
     from .automation import _progress
     scope, params = job.scope, job.params or {}
     doc_id, focus = params.get('doc_id'), params.get('focus') or ''
+    choice, outside, present = params.get('clouds') or 'all', [], set()
     todo = plan(scope, doc_id, params.get('sources'))
+    checked = check_target(scope, doc_id, todo, params.get('against')) if params.get('check') else None
     title, project = todo['title'], scope.project
     number = managed.BAD_NAME_CHARS.sub('-', (project.code if project else '') or scope.relative_path.split(' ')[0])
     files = source_files(scope, doc_id, params.get('sources'))[0]
     legends = source_files(scope, doc_id, params['legend'])[0] if params.get('legend') else []
-    files = [entry for entry in files if entry not in legends] or files
+    files = [entry for entry in files if entry not in legends and entry != checked] or files
     _progress(job, total=len(files), done=0, current='')
     known, reader = spec(doc_id, title), Reader(job)
     legend = '\n\n'.join(_notes(reader, entry, 'reading the other drawings: the meaning of symbols, abbreviations, service '
@@ -588,13 +652,19 @@ def build_deliverable(job):
     if todo['mode'] == 'table':
         columns = params.get('columns') or known['columns']
         key = known['key'] if known['key'] in columns else columns[0] if known['key'] else ''
-        rows, report, conflicts = read_rows(job, reader, files, legend, title, doc_id, columns, key, known['guide'], focus,
-                                            lambda **values: _progress(job, **values))
+        rows, report, conflicts, present = read_rows(job, reader, files, legend, title, doc_id, columns, key, known['guide'],
+                                                     focus, lambda **values: _progress(job, **values), choice)
         if not rows:
             notes = '; '.join(dict.fromkeys(row['error'] for row in report if row['error']))
             raise ValueError(f'Nothing for the {title} was found in {len(files)} file(s), so nothing was saved. {notes}'.strip())
         if key:
             rows.sort(key=lambda row: (not row['values'][key], row['values'][key]))
+        rows, outside = clouds.split(rows, choice, present)
+        if checked:
+            return list_check.save(job, todo['folder'], doc_id, title, number, checked, key, columns, rows, outside, report,
+                                   choice, present, [*facts, ['AI model', ', '.join(reader.used)]])
+        if not rows:
+            raise ValueError(f'None of the {len(outside)} items read is inside a {choice} cloud, so nothing was saved.')
         count, extension = len(rows), '.xlsx'
     else:
         report, notes = [], []
@@ -602,7 +672,7 @@ def build_deliverable(job):
             _progress(job, current=entry.name)
             error = ''
             try:
-                notes.append(_notes(reader, entry, f'writing the "{title}"'))
+                notes.append(_notes(reader, entry, f'writing the "{title}"', choice=choice))
             except Exception as exc:  # noqa: BLE001 - one unreadable file must not stop the others
                 error = f'INCOMPLETE: {exc}'[:300]
             report.append({'name': entry.name, 'path': entry.relative_path, 'sheets': None, 'lines': 0, 'method': 'text',
@@ -637,6 +707,8 @@ def build_deliverable(job):
     folder = f'{scope.relative_path}/{todo["folder"]}'
     rev, drafts = next_revision(scope, folder, number, doc_id)
     facts[1:1] = [['Revision', rev], ['AI model', ', '.join(reader.used)]]
+    if choice != 'all' and extension == '.docx':
+        facts.append(['Drawings', clouds.CHOICES[choice]])
     heading = f'{number} {title} – Rev {rev}'
     if extension == '.xlsx':
         content = _workbook(title, columns, rows, report, conflicts, [
@@ -644,7 +716,7 @@ def build_deliverable(job):
             ['Tags and values', 'Copied as printed by the AI model, sheet by sheet. Blank = not shown on the source; it must be filled in by the engineer.'],
             ['Verify column', '"Confirmed twice" = the tag was also found in the drawing\'s own text. "Verify" = read by the AI model only. "Verify (unclear)" = the model was not sure of a character or value.'],
             ['Repeated tags', 'A tag on several sheets is one row with every sheet named; values that differ are in Findings.' if key else 'Rows are not merged between sheets.'],
-            *([['Requested', focus]] if focus else [])])
+            *([['Requested', focus]] if focus else []), *filter(None, [clouds.basis(choice, present)])], choice, outside, present)
     else:
         content = _document(heading, draft, facts, sections, open_items, report)
     archive, archived = f'{scope.relative_path}/{ARCHIVE_FOLDER}', []
@@ -657,4 +729,5 @@ def build_deliverable(job):
             archived.append(old.name)
     return {'revision': rev, 'lines': count, 'unit': 'row' if extension == '.xlsx' else 'section', 'pids': report,
             'files': [{'id': str(entry.pk), 'name': entry.name, 'path': entry.relative_path}], 'archived': archived,
-            'folder': folder, 'scope': str(scope.pk), 'doc_id': doc_id, 'title': title}
+            'folder': folder, 'scope': str(scope.pk), 'doc_id': doc_id, 'title': title, 'clouds': sorted(present),
+            'outside': len(outside)}

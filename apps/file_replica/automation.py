@@ -257,6 +257,15 @@ def _extract(data, cfg, job=None):
         for number, page in enumerate(pdf.pages, start=1):
             for tag, row in parse_line_numbers(page.extract_text() or '', cfg['pattern']).items():
                 rows.setdefault(tag, {**row, 'pages': [], 'found_by': ['drawing text']})['pages'].append(number)
+            page.close()  # frees its parsed objects: a 72-sheet P&ID set took 8 GB without this
+    import pymupdf
+    from .clouds import shx_texts
+    with pymupdf.open(stream=data, filetype='pdf') as pdf:  # text that AutoCAD drew as line work and kept as hidden notes
+        for number, page in enumerate(pdf, start=1):
+            for tag, row in parse_line_numbers('\n'.join(shx_texts(page)), cfg['pattern']).items():
+                found = rows.setdefault(tag, {**row, 'pages': [], 'found_by': ['drawing text']})['pages']
+                if number not in found:
+                    found.append(number)
     if rows and not chosen and not cfg.get('auto_verify'):
         return list(rows.values()), 'embedded text', pages
     note = ''
@@ -308,13 +317,36 @@ def _extract(data, cfg, job=None):
     return [], 'no readable text', pages
 
 
+def _line_clouds(data, tags):
+    """Mark each line number with the clouds it is printed in. Returns (kinds of cloud found, notes)."""
+    import pymupdf
+    from . import clouds
+    with pymupdf.open(stream=data, filetype='pdf') as pdf:
+        found = clouds.read(pdf)
+        if not found or not found.kinds:
+            return set(), []
+        for number in range(1, len(pdf) + 1):
+            sheet = found.sheet(number)
+            for tag in tags:
+                inside = sheet.inside(tag['tag'])
+                if inside is not None:
+                    clouds.mark(tag, inside, whole=sheet.vector and not sheet.has('scope'))
+                    if number not in tag['pages']:
+                        tag['pages'].append(number)
+        return found.kinds, found.notes
+
+
 def build_line_list(job):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    scope = job.scope
+    from . import clouds, deliverables, list_check
+
+    scope, params = job.scope, job.params or {}
+    choice, present, cloud_notes = params.get('clouds') or 'all', set(), []
     cfg = config('line_list', scope)
+    checked = list_check.target(scope, cfg['output_folder'], params.get('against')) if params.get('check') else None
     project = scope.project
     number = managed.BAD_NAME_CHARS.sub('-', (project.code if project else '') or scope.relative_path.split(' ')[0])
     pids = pid_files(scope, cfg, (job.params or {}).get('pids'))
@@ -332,10 +364,16 @@ def build_line_list(job):
             error = ''
         except Exception as exc:  # noqa: BLE001 - one unreadable drawing must not stop the others
             tags, method, sheets, error = [], 'failed', 0, f'{type(exc).__name__}: {exc}'[:300]
+        if tags:
+            kinds, notes = _line_clouds(data, tags)
+            present |= kinds
+            cloud_notes += [(entry.name, note) for note in notes]
         per_pid.append({'name': entry.name, 'path': entry.relative_path, 'version': entry.current_version.number if entry.current_version else None,
                         'lines': len(tags), 'method': method, 'sheets': sheets, 'error': error})
         for tag in tags:
             row = lines.setdefault(tag['tag'], {**tag, 'pids': [], 'where': [], 'found_by': []})
+            if tag.get('clouds') and tag['clouds'] is not row.get('clouds'):  # the same line on another P&ID
+                clouds.mark(row, None if tag['clouds']['unknown'] else tag['clouds']['kinds'], tag['clouds']['whole'])
             row['found_by'] = list(dict.fromkeys(row['found_by'] + tag.get('found_by', [])))
             if entry.name not in row['pids']:
                 row['pids'].append(entry.name)
@@ -343,6 +381,22 @@ def build_line_list(job):
                 row['where'].append(f"{entry.name} sh. {', '.join(str(p) for p in tag['pages'])}")
         _progress(job, done=index, current='')
 
+    inside, outside = clouds.split(list(lines.values()), choice, present)
+    if checked:
+        if not lines:
+            raise ValueError('No line numbers were read from the P&IDs, so the list could not be checked.')
+
+        def as_row(row):
+            return {'values': {'Line number': row['tag']}, 'where': row['where'] or row['pids'], 'low': False,
+                    'in_text': len(row['found_by']) > 1, 'clouds': row.get('clouds')}
+        return list_check.save(
+            job, cfg['output_folder'], deliverables.LINE_LIST, 'Line List', number, checked, 'Line number', ['Line number'],
+            [as_row(row) for row in inside], [as_row(row) for row in outside], per_pid, choice, present,
+            [['Project', f'{project.code} {project.name}' if project else scope.relative_path],
+             ['Date', timezone.localdate().strftime('%d-%b-%Y')],
+             ['Prepared by', getattr(job.requested_by, 'email', '') or 'RADAI']])
+    if lines and not inside:
+        raise ValueError(f'None of the {len(lines)} lines read is inside a {choice} cloud, so nothing was saved.')
     revs = _revisions(scope, cfg, number)
     rev = _next_rev(revs)
     today = timezone.localdate().strftime('%d-%b-%Y')
@@ -366,24 +420,29 @@ def build_line_list(job):
     book = Workbook()
     sheet = book.active
     sheet.title = 'Line List'
-    rows = []
-    for index, row in enumerate(lines.values(), start=1):
+    cloud = ['Cloud'] if present or choice != 'all' else []
+
+    def line_row(index, row):
         sheets = '; '.join(row['where']) if len(row['pids']) > 1 else ', '.join(w.rsplit(' sh. ', 1)[-1] for w in row['where'])
-        rows.append([index, ', '.join(row['pids']), sheets, row['tag'], row['size'], row['service'],
+        return ([index, ', '.join(row['pids']), sheets, row['tag'], row['size'], row['service'],
                      'Legend not provided', row['sequence'], row['spec'], row['suffix'], '', '', '', '', '',
                      'Confirmed twice' if len(row['found_by']) > 1 else 'Verify',
-                     'On several P&IDs' if len(row['pids']) > 1 else '', ' + '.join(row['found_by'])])
-    table(sheet, ['No.', 'P&ID', 'Sheet', 'Line number (as printed)', 'Size (in)', 'Service code', 'Service description',
+                     'On several P&IDs' if len(row['pids']) > 1 else '', ' + '.join(row['found_by']),
+                     *(clouds.label(row, choice) for _ in cloud)])
+    heads = (['No.', 'P&ID', 'Sheet', 'Line number (as printed)', 'Size (in)', 'Service code', 'Service description',
                   'Sequence', 'Piping class', 'Other codes', 'From', 'To', 'Design P', 'Design T', 'Design data source',
-                  'Verify', 'Remarks', 'Found by'],
-          rows, [6, 30, 22, 28, 9, 10, 18, 10, 12, 11, 18, 18, 10, 10, 22, 14, 20, 28])
+                  'Verify', 'Remarks', 'Found by', *cloud])
+    widths = [6, 30, 22, 28, 9, 10, 18, 10, 12, 11, 18, 18, 10, 10, 22, 14, 20, 28, 24]
+    table(sheet, heads, [line_row(index, row) for index, row in enumerate(inside, start=1)], widths)
+    if outside:
+        table(book.create_sheet('Outside clouds'), heads, [line_row(index, row) for index, row in enumerate(outside, start=1)], widths)
     basis = book.create_sheet('Basis & Summary')
     for line in [
         [f'{number} Line List – Rev {rev}'], [draft], [],
         ['Project', f'{project.code} {project.name}' if project else scope.relative_path],
         ['Revision', rev], ['Date', today],
         ['Prepared by', getattr(job.requested_by, 'email', '') or 'RADAI'],
-        ['Source folder', cfg['pid_folder']], ['P&IDs read', len(pids)], ['Lines found', len(lines)], [],
+        ['Source folder', cfg['pid_folder']], ['P&IDs read', len(pids)], ['Lines found', len(lines)], *filter(None, [clouds.basis(choice, present)]), [],
         ['Rules'],
         ['AI model', ((job.params or {}).get('model') or {}).get('model_id') or 'Auto (RADAI picks)'],
         ['Line numbers are copied as printed on the drawings (spaces removed): embedded drawing text first; for outlined or scanned drawings AI vision, then OCR. Unreadable text is not guessed.'],
@@ -412,6 +471,7 @@ def build_line_list(job):
             issues.append([p['name'], 'Drawing could not be read', p['error'], 'P&ID owner', 'Open'])
         elif not p['lines']:
             issues.append([p['name'], 'No line numbers recognised', 'Check whether the drawing uses a different line-number format or is a scanned image of low quality.', 'Process engineer', 'Open'])
+    issues += [[name, 'Meaning of the clouds not certain', note, 'Process engineer', 'Open'] for name, note in cloud_notes]
     shared = [row for row in lines.values() if len(row['pids']) > 1]
     if shared:
         issues.append(['(several)', f'{len(shared)} lines appear on more than one P&ID', 'Confirm continuations and From/To at sheet breaks.', 'Process engineer', 'Open'])
@@ -436,5 +496,5 @@ def build_line_list(job):
         path = _join(folder, name.format(number=number, rev=rev))
         entry, _ = managed.put_file(scope, path, out.getvalue(), job.requested_by)
         saved.append({'id': str(entry.pk), 'name': entry.name, 'path': entry.relative_path})
-    return {'revision': rev, 'lines': len(lines), 'pids': per_pid, 'files': saved, 'archived': archived,
+    return {'revision': rev, 'lines': len(inside), 'outside': len(outside), 'clouds': sorted(present), 'pids': per_pid, 'files': saved, 'archived': archived,
             'folder': folder, 'scope': str(scope.pk)}

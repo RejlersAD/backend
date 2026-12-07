@@ -29,6 +29,8 @@ import re
 from dataclasses import dataclass, field
 
 import pymupdf  # PyMuPDF
+
+from . import scope_clouds
 logger = logging.getLogger(__name__)
 
 
@@ -245,9 +247,11 @@ def detect_clouds(doc) -> dict:
     thumbnails = []
     for i in range(doc.page_count):
         page = doc.load_page(i)
-        for d in page.get_drawings():
+        drawings = page.get_drawings()
+        scope += scope_clouds.count_clouds(page, drawings)  # red clouds: the colour says they are scope
+        for d in drawings:
             curves = [it for it in d['items'] if it[0] == 'c']
-            if len(curves) < CLOUD_MIN_CURVES:
+            if len(curves) < CLOUD_MIN_CURVES or scope_clouds.is_scope_colour(d.get('color') or d.get('fill')):
                 continue
             rect = d['rect']
             if rect.width < 30 or rect.height < 20:

@@ -3,10 +3,11 @@ import io
 import json
 from unittest.mock import patch
 
+import pymupdf
 from django.test import SimpleTestCase, override_settings
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
-from apps.file_replica import deliverables, managed
+from apps.file_replica import clouds, deliverables, managed
 from apps.file_replica.models import ReplicaJob
 from apps.file_replica.tests.test_managed import BASE, ManagedFilesBase, pid_pdf
 
@@ -31,7 +32,7 @@ class DeliverableRulesTests(SimpleTestCase):
 
 
 @override_settings(FILE_REPLICA_JOBS_INLINE=True)
-class DeliverableJobTests(ManagedFilesBase):
+class DeliverableJobBase(ManagedFilesBase):
     def setUp(self):
         super().setUp()
         self.scope = managed.project_scope(self.make_project(code='5901234', name='Sample'))
@@ -64,6 +65,9 @@ class DeliverableJobTests(ManagedFilesBase):
     def book(self, name):
         return load_workbook(io.BytesIO(managed.read_bytes(managed.get_entry(self.scope, f'{self.root}/{name}'))))
 
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class DeliverableJobTests(DeliverableJobBase):
     def test_equipment_list_from_pids(self):
         self.put(f'{PIDS}/A-0021.pdf', pid_pdf('V-803-TF'))
         self.put(f'{PIDS}/A-0022.pdf', pid_pdf('NOTES'))
@@ -173,3 +177,110 @@ class DeliverableJobTests(ManagedFilesBase):
         with patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=RuntimeError('no key')):
             started = self.start([], doc_id='PRO-010')
         self.assertEqual((started.data['kind'], started.data['status'], started.data['result']['lines']), ('line_list', 'completed', 1), started.data)
+
+
+def cloud(page, x0, y0, x1, y1, colour):
+    """A closed chain of 20 pt arcs bulging outwards."""
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+    for (ax, ay), (bx, by) in zip(corners, corners[1:]):
+        steps = max(1, round((abs(bx - ax) + abs(by - ay)) / 20))
+        step = pymupdf.Point((bx - ax) / steps, (by - ay) / steps)
+        out = pymupdf.Point(step.y * .4, -step.x * .4)
+        for i in range(steps):
+            a = pymupdf.Point(ax, ay) + step * i
+            page.draw_bezier(a, a + step * .2 + out, a + step * .8 + out, a + step, color=colour)
+
+
+def cloud_pdf(legend=('SCOPE CLOUD', 'REVISION CLOUD'), sheets=2):
+    """Sheet 1: V-1 in a red cloud, V-2 in a blue one, V-3 in neither. Sheet 2: V-4, no cloud."""
+    red, blue = (1, 0, 0), (0, 0, 1)
+    doc = pymupdf.open()
+    for number in range(sheets):
+        page = doc.new_page(width=1200, height=800)
+        for i in range(60):
+            page.draw_line((50 + i, 700), (50 + i, 705))
+        for (y, colour), text in zip(((500, red), (600, blue)), legend):
+            cloud(page, 1000, y, 1060, y + 20, colour)
+            page.insert_text((1080, y + 14), text, fontsize=8)
+        if number == 0:
+            cloud(page, 100, 100, 300, 200, red)
+            cloud(page, 400, 100, 600, 200, blue)
+            for x, text in ((180, 'V-1001'), (480, 'V-1002'), (750, 'V-1003')):
+                page.insert_text((x, 150), text)
+            page.insert_text((120, 180), '10"-SG-AC3N-8133')
+            page.insert_text((700, 300), '12"-SG-AC3N-8134')
+        else:
+            page.insert_text((180, 150), 'V-1004')
+    return doc.tobytes()
+
+
+ROWS = [[{'Tag': 'V-1001', 'Material': 'CS', 'confidence': 'high'}, {'Tag': 'V-1002', 'confidence': 'high'},
+         {'Tag': 'V-1003', 'confidence': 'high'}, {'Tag': 'V-9', 'cloud': 'out', 'confidence': 'high'}],
+        [{'Tag': 'V-1004', 'confidence': 'high'}]]
+
+
+class CloudRulesTests(SimpleTestCase):
+    def test_the_legend_of_the_drawing_says_what_a_colour_means(self):
+        with pymupdf.open(stream=cloud_pdf(('- REVISION CLOUD', 'HOLD CLOUD'))) as doc:
+            found = clouds.FileClouds(doc)
+            self.assertEqual((found.meaning, found.notes), ({'red': 'revision', 'blue': 'hold'}, []))
+            sheet = found.sheet(1)
+            self.assertEqual([sheet.inside(tag) for tag in ('V-1001', 'V-1002', 'V-1003', 'V-7')], [{'revision'}, {'hold'}, set(), None])
+            self.assertTrue(found.sheet(2).skip('hold'))
+            self.assertFalse(found.sheet(2).skip('scope'))
+        with pymupdf.open(stream=cloud_pdf(())) as doc:  # no legend: assumed from the colours, and said so
+            found = clouds.FileClouds(doc)
+            self.assertEqual((found.meaning, len(found.notes)), ({'red': 'scope', 'blue': 'revision'}, 2))
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class CloudJobTests(DeliverableJobBase):
+    def tags(self, book, sheet):
+        head, *rows = book[sheet].iter_rows(values_only=True) if sheet in book.sheetnames else [()]
+        return {row[1]: dict(zip(head, row)) for row in rows}
+
+    def run_list(self, **params):
+        self.calls.clear()
+        started = self.start(ROWS, doc_id='PRO-009', **params)
+        self.assertEqual(started.data['status'], 'completed', started.data)
+        return started.data['result'], load_workbook(io.BytesIO(managed.read_bytes(managed.get_entry(self.scope, started.data['result']['files'][0]['path']))))
+
+    def test_cloud_choice_on_a_list(self):
+        self.put(f'{PIDS}/A.pdf', cloud_pdf())
+        _result, book = self.run_list()
+        self.assertEqual({tag: row['Cloud'] for tag, row in self.tags(book, 'Equipment List').items()},
+                         {'V-1001': 'Scope', 'V-1002': 'Revision', 'V-1003': 'Outside', 'V-1004': 'Outside', 'V-9': 'Not located: check'})
+        result, book = self.run_list(clouds='scope')  # a sheet without a scope cloud counts as all new scope
+        self.assertEqual((set(self.tags(book, 'Equipment List')), result['outside']), ({'V-1001', 'V-1004'}, 3))
+        self.assertEqual(set(self.tags(book, 'Outside clouds')), {'V-1002', 'V-1003', 'V-9'})
+        self.assertIn('shaded', self.calls[0][2])
+        result, book = self.run_list(clouds='revision')  # sheet 2 has no revision cloud: not sent to the AI
+        self.assertEqual((set(self.tags(book, 'Equipment List')), len(self.calls)), ({'V-1002'}, 1))
+        self.assertEqual(self.start([], doc_id='PRO-009', clouds='green').status_code, 400)
+
+    def test_check_an_existing_list_against_the_drawings(self):
+        self.put(f'{PIDS}/A.pdf', cloud_pdf())
+        self.assertEqual(self.start(ROWS, doc_id='PRO-009', check=True).status_code, 400)  # no list yet
+        book = Workbook()
+        for row in (['Our equipment list'], [], ['Tag', 'Material'], ['V-1001', 'SS'], ['V-1003', 'CS'], ['V-5000', 'CS']):
+            book.active.append(row)
+        out = io.BytesIO()
+        book.save(out)
+        entry = self.put(f'{EQUIPMENT}/Ours.xlsx', out.getvalue())
+        plan = self.owner_client.get(BASE + 'jobs/plan/', {'scope': str(self.scope.pk), 'doc_id': 'PRO-009', 'check': '1'})
+        self.assertEqual(plan.data['against'], 'Ours.xlsx')
+        result, report = self.run_list(check=True, clouds='scope')
+        self.assertEqual({tag: row['Result'] for tag, row in self.tags(report, 'Check result').items()}, {
+            'V-1001': 'Value differs', 'V-1004': 'Missing in the list', 'V-1003': 'In the list but outside the scope clouds',
+            'V-5000': 'Not found on the drawings read'})
+        self.assertIn(f'{EQUIPMENT}/Check/', result['files'][0]['path'])
+        self.assertEqual(managed.read_bytes(entry), out.getvalue())
+        self.assertNotIn('Drawing check', str([e.name for e in deliverables._files_below(self.scope, EQUIPMENT)]))
+
+    def test_line_list_with_clouds_and_check(self):
+        self.put(f'{PIDS}/A.pdf', cloud_pdf(sheets=1))
+        with patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=RuntimeError('no key')):
+            first = self.start([], doc_id='PRO-010', clouds='scope')
+            self.assertEqual((first.data['result']['lines'], first.data['result']['outside']), (1, 1), first.data)
+            second = self.start([], doc_id='PRO-010', check=True)
+        self.assertEqual(second.data['result']['check']['counts'], {'Missing in the list': 1, 'OK': 1}, second.data)
