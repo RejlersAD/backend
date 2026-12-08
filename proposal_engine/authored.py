@@ -542,26 +542,125 @@ def letter_document(config, facts, path):
     return path
 
 
+# The printed Compliance Matrix stays within 3-4 pages: one summary row per tender document and
+# the most specific open requirements for COMPANY to confirm. The full requirement-by-requirement
+# matrix stays in the version content and the internal review summary.
+MAX_SUMMARY_ROWS = 28
+MAX_CONFIRM_ROWS = 24
+CONFIRM_TEXT_CHARS = 230
+_PROJECT_CODE = re.compile(r'\b[A-Z]\d{4,6}[A-Z]?\b')
+_SPECIFIC = re.compile(r'\b(?:submit|provide|within|days?|weeks?|months?|minimum|maximum|number|site visit|'
+                       r'survey|drawings?|datasheets?|report|workshop|HAZOP|HAZID|deliverables?)\b|\d', re.I)
+
+
+def _document_label(requirement):
+    """'Project No.: P14460B' for a package document, else the file name without extension."""
+    name = Path(requirement.get('source_file') or '').name
+    code = _PROJECT_CODE.search(name) or _PROJECT_CODE.search(str(requirement.get('source_path') or ''))
+    return f'Project No.: {code.group(0)}' if code else re.sub(r'\.(?:pdf|docx?|xlsx?)$', '', name, flags=re.I)[:70]
+
+
+def _authority(requirement):
+    authority = requirement.get('authority') or ''
+    if requirement.get('amended_by_authority'):
+        authority += f" (amended by {', '.join(requirement['amended_by_authority'])})"
+    return authority or '-'
+
+
+def _shorten(text, limit=CONFIRM_TEXT_CHARS):
+    text = ' '.join(str(text or '').split())
+    return text if len(text) <= limit else text[:limit].rsplit(' ', 1)[0].rstrip(',;:') + ' …'
+
+
+def _specificity(requirement):
+    text = ' '.join(str(requirement.get('requirement_text') or '').split())
+    words = len(text.split())
+    complete = text.endswith(('.', ')')) and not re.search(r'\b(?:in|of|the|with|and|or|to|a|an)\.?$', text, re.I)
+    return ((10 if complete else 0) + min(len(_SPECIFIC.findall(text)), 5)
+            - (3 if words > 60 else 0) - (2 if words < 10 else 0))
+
+
+def _section_number(label):
+    match = re.match(r'\s*(\d+(?:\.\d+)*)\.?\s', str(label))
+    return match.group(1) if match else str(label)
+
+
 def compliance_content(requirements, traceability, labels):
-    rows = []
-    for index, requirement in enumerate(requirements, 1):
+    """Client-facing Compliance Matrix: a summary per tender document, then the specific
+    requirements to be confirmed with COMPANY (at most MAX_CONFIRM_ROWS)."""
+    documents = {}
+    for requirement in requirements:
+        key = (_document_label(requirement), _authority(requirement))
+        entry = documents.setdefault(key, {'total': 0, 'addressed': 0, 'sections': set(), 'open': []})
         links = traceability.get(requirement['id']) or []
-        where = ', '.join(sorted({labels.get(key, key) for key in links})) or '—'
-        source = Path(requirement.get('source_file') or '').name
+        entry['total'] += 1
+        if links:
+            entry['addressed'] += 1
+            entry['sections'].update(_section_number(labels.get(link, link)) for link in links)
+        else:
+            entry['open'].append(requirement)
+    ordered = sorted(documents.items(), key=lambda pair: (-pair[1]['total'], pair[0][0]))
+    if len(ordered) > MAX_SUMMARY_ROWS:   # the smallest documents share one row
+        head, tail = ordered[:MAX_SUMMARY_ROWS - 1], ordered[MAX_SUMMARY_ROWS - 1:]
+        merged = {'total': sum(e['total'] for _, e in tail), 'addressed': sum(e['addressed'] for _, e in tail),
+                  'sections': set().union(*(e['sections'] for _, e in tail)), 'open': []}
+        ordered = head + [((f'Other tender documents ({len(tail)})', '-'), merged)]
+    summary = []
+    for index, ((label, authority), entry) in enumerate(ordered, 1):
+        open_count = entry['total'] - entry['addressed']
+        status = ('Complied' if not open_count else
+                  f"Complied; {open_count} to be confirmed" if entry['addressed'] else 'To be confirmed')
+        sections = sorted(entry['sections'], key=lambda value: [int(part) if part.isdigit() else 0
+                                                                 for part in value.split('.')])
+        summary.append([str(index), label, authority, str(entry['total']),
+                        ('Section ' + ', '.join(sections)) if sections else '-', status])
+
+    # Round-robin across documents, most specific first, so the list covers every package;
+    # near-duplicates (the same requirement restated in another document) are listed once.
+    queues = [sorted(entry['open'], key=_specificity, reverse=True) for _, entry in ordered if entry['open']]
+    picked, seen = [], set()
+    while queues and len(picked) < MAX_CONFIRM_ROWS:
+        for queue in list(queues):
+            while queue and len(picked) < MAX_CONFIRM_ROWS:
+                candidate = queue.pop(0)
+                key = re.sub(r'[^a-z0-9]', '', str(candidate.get('requirement_text') or '').casefold())[:50]
+                if key not in seen:
+                    seen.add(key)
+                    picked.append(candidate)
+                    break
+            if not queue:
+                queues.remove(queue)
+    confirm = []
+    for index, requirement in enumerate(picked, 1):
+        reference = _document_label(requirement)
         if requirement.get('page'):
-            source += f", p. {requirement['page']}"
-        # Bulletin and clarification files are often named "Attachment-1": name the authority.
-        if (requirement.get('authority_tier') or 0) >= 3 and requirement.get('authority'):
-            source = f"{requirement['authority']}: {source}"
-        if requirement.get('amended_by_authority'):
-            source += f" (amended by {', '.join(requirement['amended_by_authority'])})"
-        rows.append([str(index), requirement['requirement_text'][:400], source,
-                     where, 'Addressed' if links else 'To be confirmed'])
-    return {'blocks': [
-        {'type': 'paragraph', 'text': 'The table lists each requirement identified in the tender documents and the '
-                                      'proposal section that responds to it.'},
-        {'type': 'table', 'columns': ['No.', 'Tender requirement', 'Tender source', 'Response in', 'Status'], 'rows': rows},
-    ]}
+            reference += f", p. {requirement['page']}"
+        confirm.append([str(index), reference, _shorten(requirement.get('requirement_text')),
+                        'To be confirmed with COMPANY'])
+    total = len(requirements)
+    open_total = sum(entry['total'] - entry['addressed'] for _, entry in ordered)
+    blocks = [
+        {'type': 'paragraph', 'text': (
+            f'The Bidder has reviewed the {total} requirements identified in the tender documents, including the '
+            f'Tender Bulletins, and confirms compliance subject to the Qualification Statement (Section 1). '
+            f'Table 7.1 summarises compliance per tender document.')},
+        {'type': 'paragraph', 'text': 'Table 7.1 - Compliance summary per tender document',
+         'runs': [{'text': 'Table 7.1 - Compliance summary per tender document', 'bold': True}]},
+        {'type': 'table', 'columns': ['No.', 'Tender document', 'Authority', 'Items', 'Addressed in', 'Status'],
+         'rows': summary, 'column_shares': [6, 31, 17, 9, 17, 20]},
+    ]
+    if confirm:
+        blocks += [
+            {'type': 'paragraph', 'text': (
+                f'{open_total} requirement(s) are not yet answered explicitly in this proposal. The most specific of '
+                f'them are listed in Table 7.2; the Bidder requests COMPANY to confirm these items at clarification '
+                f'stage or project kick-off. No change to scope, schedule or price is assumed until confirmed.')},
+            {'type': 'paragraph', 'text': 'Table 7.2 - Requirements to be confirmed with COMPANY',
+             'runs': [{'text': 'Table 7.2 - Requirements to be confirmed with COMPANY', 'bold': True}]},
+            {'type': 'table', 'columns': ['No.', 'Ref. No.', 'Tender requirement', 'Status'],
+             'rows': confirm, 'column_shares': [6, 24, 52, 18]},
+        ]
+    return {'blocks': blocks}
 
 
 def letter_file_blocks(path):

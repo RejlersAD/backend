@@ -708,10 +708,15 @@ def _generate(quote, actor, job, report, selection):
     from .proposal_evidence import (covering_letter, evidence_section_keys, evidence_uploads, materialize,
                                     materialize_letter)
 
-    evidence = evidence_uploads(quote.deal, evidence_section_keys(cfg))
+    duplicate_evidence = {}
+    evidence = evidence_uploads(quote.deal, evidence_section_keys(cfg), duplicate_evidence)
     issued_letter = covering_letter(quote.deal)
     drafted, excerpts_used = {}, set()
     findings = [finding(item['severity'], item['code'], item['message']) for item in precedence['findings']]
+    for key, skipped in duplicate_evidence.items():
+        findings.append(finding('INFO', 'EVIDENCE_DUPLICATE_SKIPPED',
+                                'Printed as PDF only (the Office version with the same name was left out): '
+                                + ', '.join(upload.name for upload in skipped)) | {'section': key})
     for name, entry in provenance.items():
         if entry.get('supersedes'):
             findings.append(finding('INFO', 'TB_FACT_OVERRIDE',
