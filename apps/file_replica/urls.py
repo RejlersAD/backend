@@ -16,6 +16,7 @@ urlpatterns = [
     path('agent/scans/<uuid:scan_id>/heartbeat/', views.agent_heartbeat),
     path('agent/scans/<uuid:scan_id>/complete/', views.agent_complete),
     path('agent/entries/<uuid:entry_id>/content/', views.agent_content),
+    path('managed/departments/', views.DepartmentCatalogueView.as_view()),
     path('managed/overview/', views.managed_overview),
     path('managed/standard/import/', views.managed_import_standard),
     path('managed/setup-all/', views.managed_setup_all),

@@ -19,12 +19,13 @@ from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, Va
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.core.project_models import Project
 from apps.project_control.access import can_write_enterprise_project
 from .models import ReplicaEntry, ReplicaExtraction, ReplicaScan, ReplicaScope, ReplicaSource, ReplicaVersion
 from .paths import config_hash, included, included_entries_query, normalize_path, path_key
-from . import managed
+from . import departments, managed
 from .models import ReplicaAccessGrant, ReplicaChange, ReplicaJob
 from .permissions import (ReplicaAdminPermission, action_allowed, can_edit_scope, can_upload_scope, is_replica_admin,
                           visible_entries, visible_scopes)
@@ -145,7 +146,7 @@ class ScopeViewSet(TeamFolderMixin, mixins.ListModelMixin, mixins.RetrieveModelM
     pagination_class = ReplicaPagination
     http_method_names = ['get', 'patch', 'post', 'delete', 'head', 'options']  # post/delete: access, setup actions only
     permission_action = None  # set per @action where the RBAC route guard needs it (e.g. placement = read)
-    team_actions = frozenset({'list', 'retrieve', 'placement'})
+    team_actions = frozenset({'list', 'retrieve', 'placement', 'departments'})
 
     def _team_scopes(self, request):
         from .models import ReplicaScope
@@ -227,6 +228,18 @@ class ScopeViewSet(TeamFolderMixin, mixins.ListModelMixin, mixins.RetrieveModelM
         from .placement import suggest_many
         code = managed.BAD_NAME_CHARS.sub('-', (scope.project.code or '').strip()) if scope.project_id else ''
         return Response({'suggestions': suggest_many(scope, [n[:255] for n in names], code)})
+
+    @action(detail=True, methods=['get', 'post'])
+    def departments(self, request, pk=None):
+        """The project's departments; POST {departments: [names]} adds or removes their folders (see departments.py)."""
+        scope = self.get_object()
+        if scope.source.mode != 'managed' or scope.source.purpose != 'projects' or not scope.project_id:
+            raise ValidationError('Departments apply only to RADAI-managed project folders.')
+        if not departments.can_choose(request.user, scope):
+            raise PermissionDenied('The project owner, its project manager, a folder editor or an administrator chooses the departments.')
+        if request.method == 'POST':
+            return Response(departments.change(scope, request.data.get('departments'), request.user))
+        return Response({'departments': departments.state(scope)})
 
     @action(detail=True, methods=['get'])
     def audit(self, request, pk=None):
@@ -783,10 +796,24 @@ def managed_project_visibility(request, project_id):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, ReplicaAdminPermission])
 def managed_setup_project(request, project_id):
-    """Set up (or complete) one project's folder from the standard."""
+    """Set up (or complete) one project's folder from the standard, optionally for chosen departments only."""
     project = get_object_or_404(Project, pk=project_id, is_deleted=False)
+    if request.data.get('departments') is not None:
+        known = departments.names(departments.standard())
+        departments.save_choice(project, departments.validate(request.data['departments'], known), known)
     result = managed.setup_project(project, request.user)
     return Response(result, status=200 if result['status'] == 'completed' else 409)
+
+
+class DepartmentCatalogueView(APIView):
+    """The standard's departments, offered to anyone signed in who is creating a project (names and folder counts)."""
+    permission_classes = [IsAuthenticated]
+
+    def module_grant_waived(self, request):
+        return True
+
+    def get(self, request):
+        return Response(departments.catalogue())
 
 
 class JobViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):

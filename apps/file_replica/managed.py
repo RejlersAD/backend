@@ -338,8 +338,10 @@ def standard_folders(scope=None):
     if not scope:
         return None
     raw = read_bytes(get_entry(scope, _join(scope.relative_path, FOLDER_CSV)))
-    if raw is None:
-        return None
+    return None if raw is None else parse_folders(raw)
+
+
+def parse_folders(raw):
     text = raw.decode('utf-8-sig', errors='replace')
     paths = []
     for row in csv.DictReader(io.StringIO(text)):
@@ -399,6 +401,7 @@ def _use_default_standard():
 
 def setup_project(project, actor=None):
     """Create or complete a project's folder from the standard. Safe to run again: adds only what is missing.
+    Only the departments chosen for the project are built (all of them when none were chosen; see departments.py).
 
     Returns a summary dict; raises nothing for a missing standard (status 'no_standard').
     """
@@ -409,6 +412,8 @@ def setup_project(project, actor=None):
         folders = standard_folders(std) if std else None
     if not folders:
         return {'status': 'no_standard', 'detail': 'Import the Project Setup Standard first.'}
+    from .departments import project_folders
+    folders = project_folders(project, folders)
     source = projects_source()
     with transaction.atomic():
         scope = project_scope(project)
@@ -432,16 +437,7 @@ def setup_project(project, actor=None):
             summary['folders'] += int(created)
         # 1b. Standard templates: 'Standard Templates/<discipline>' -> '5. Engineering/<discipline>/00 Templates',
         #     'Standard Templates/Common' -> '2. Project Management/Templates'. README.md files are skipped.
-        disciplines = _live(scope).filter(is_directory=True, parent_path__iexact=_join(root, ENGINEERING_FOLDER))
-        targets = {d.name.casefold(): _join(d.relative_path, '00 Templates') for d in disciplines}
-        targets['common'] = _join(root, f'{PM_FOLDER}/Templates')
-        tpl_root = _join(std.relative_path, STANDARD_TEMPLATES)
-        for item in _standard_files(std, STANDARD_TEMPLATES):
-            rel = item.relative_path[len(tpl_root) + 1:]
-            group, _, inner = rel.partition('/')
-            if not inner or item.name.casefold() == 'readme.md' or group.casefold() not in targets:
-                continue
-            summary['files'] += _copy_missing(scope, _join(targets[group.casefold()], inner), item, actor)
+        summary['files'] += copy_templates(scope, std, actor)
         # 2. Deliverables register (stamped with the project's details)
         number = BAD_NAME_CHARS.sub('-', project.code or str(project.pk))
         register = get_entry(std, _join(std.relative_path, REGISTER_TEMPLATE))
@@ -483,6 +479,26 @@ def setup_project(project, actor=None):
                                                     setup_completed_at=timezone.now())
     _audit(scope, actor, 'setup', root, folders_created=summary['folders'], files_created=summary['files'])
     return {'status': 'completed', 'scope': str(scope.pk), 'folder': root, **summary}
+
+
+def copy_templates(scope, std, actor=None, only=None):
+    """Copy missing standard templates for the disciplines the project has (or just those in `only`)."""
+    root = scope.relative_path
+    disciplines = _live(scope).filter(is_directory=True, parent_path__iexact=_join(root, ENGINEERING_FOLDER))
+    targets = {d.name.casefold(): _join(d.relative_path, '00 Templates') for d in disciplines}
+    targets['common'] = _join(root, f'{PM_FOLDER}/Templates')
+    if only is not None:
+        wanted = {name.casefold() for name in only}
+        targets = {name: path for name, path in targets.items() if name in wanted}
+    tpl_root = _join(std.relative_path, STANDARD_TEMPLATES)
+    copied = 0
+    for item in _standard_files(std, STANDARD_TEMPLATES):
+        rel = item.relative_path[len(tpl_root) + 1:]
+        group, _, inner = rel.partition('/')
+        if not inner or item.name.casefold() == 'readme.md' or group.casefold() not in targets:
+            continue
+        copied += _copy_missing(scope, _join(targets[group.casefold()], inner), item, actor)
+    return copied
 
 
 def _copy_missing(scope, path, standard_entry, actor):

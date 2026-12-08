@@ -82,6 +82,7 @@ class ScopeSerializer(serializers.ModelSerializer):
     source_purpose = serializers.CharField(source='source.purpose', read_only=True)
     can_edit = serializers.SerializerMethodField()
     can_upload = serializers.SerializerMethodField()
+    can_choose_departments = serializers.SerializerMethodField()
     my_role = serializers.SerializerMethodField()
 
     def _role(self, obj):
@@ -98,6 +99,11 @@ class ScopeSerializer(serializers.ModelSerializer):
     def get_can_edit(self, obj):
         return self._role(obj) in ('admin', 'editor')
 
+    def get_can_choose_departments(self, obj):
+        from .departments import can_choose
+        request = self.context.get('request')
+        return bool(request and can_choose(request.user, obj, editor=self.get_can_edit(obj)))
+
     def get_can_upload(self, obj):
         return self._role(obj) in ('admin', 'editor', 'contributor')
 
@@ -106,7 +112,7 @@ class ScopeSerializer(serializers.ModelSerializer):
         fields = ['id', 'source', 'relative_path', 'project', 'project_code', 'project_name', 'access_enabled',
                   'source_mode', 'source_status', 'source_last_heartbeat', 'source_last_success_at',
                   'source_scan_state', 'in_inventory_scope', 'source_purpose', 'setup_status', 'setup_detail',
-                  'setup_completed_at', 'can_edit', 'can_upload', 'my_role']
+                  'setup_completed_at', 'can_edit', 'can_upload', 'can_choose_departments', 'my_role']
         read_only_fields = ['id', 'source', 'relative_path', 'setup_status', 'setup_detail', 'setup_completed_at']
 
     def get_source_scan_state(self, obj):
