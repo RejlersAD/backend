@@ -2,3 +2,6 @@
 !test_email_company_formats.py
 !test_tender_evaluator.py
 !test_analysis_dispatch.py
+!test_qualification_statement.py
+!test_compliance_matrix.py
+!test_evidence_dedup.py
