@@ -76,20 +76,23 @@ class WorkbookReaderTests(TestCase):
     def test_duplicate_normalized_identity_and_missing_keys_abort(self):
         with self.assertRaisesRegex(ValueError, 'Duplicate POC'):
             read_workbook(workbook_bytes(rows=[{}, {'PROJECT ID': '\t00042'}]))
-        with self.assertRaisesRegex(ValueError, 'both project and subproject'):
+        with self.assertRaisesRegex(ValueError, 'contains no project rows'):
             read_workbook(workbook_bytes(rows=[{'PROJECT SUB ID': None}]))
 
-    def test_data_row_with_both_identifiers_missing_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, 'POC row 9 requires both'):
-            read_workbook(workbook_bytes(rows=[{}, {'PROJECT ID': None, 'PROJECT SUB ID': None}]))
+    def test_data_row_with_both_identifiers_missing_is_reported_for_review(self):
+        parsed = read_workbook(workbook_bytes(rows=[{}, {'PROJECT ID': None, 'PROJECT SUB ID': None}]))
+        self.assertEqual(parsed['row_count'], 1)
+        self.assertIn({'sheet': 'POC', 'cell': 'A9', 'field': 'project_code',
+                       'code': 'missing_project_identity'}, parsed['warnings'])
 
-    def test_untitled_financial_rows_cannot_be_silently_dropped(self):
+    def test_untitled_financial_rows_are_reported_for_review(self):
         for value in (0, 123, '=SUM(A1:A2)'):
             with self.subTest(value=value):
                 def financial_row(workbook, sheet, columns):
                     sheet.cell(9, columns['Modified Contract Value (AED)'], value)
-                with self.assertRaisesRegex(ValueError, 'POC row 9 requires both'):
-                    read_workbook(workbook_bytes(mutate=financial_row))
+                parsed = read_workbook(workbook_bytes(mutate=financial_row))
+                self.assertIn({'sheet': 'POC', 'cell': 'A9', 'field': 'project_code',
+                               'code': 'missing_project_identity'}, parsed['warnings'])
 
     def test_blank_and_explicit_summary_rows_are_not_projects(self):
         def summary(workbook, sheet, columns):
@@ -98,7 +101,7 @@ class WorkbookReaderTests(TestCase):
             sheet.cell(10, columns['PROJECT TITLE'], 'TOTAL:')
             sheet.cell(10, columns['Modified Contract Value (AED)'], '=SUM(A1:A2)')
         self.assertEqual(read_workbook(workbook_bytes(mutate=summary))['row_count'], 1)
-        with self.assertRaisesRegex(ValueError, 'both project and subproject'):
+        with self.assertRaisesRegex(ValueError, 'contains no project rows'):
             read_workbook(workbook_bytes(rows=[{'PROJECT ID': None, 'PROJECT SUB ID': None,
                                                'PROJECT TITLE': 'TOTAL'}]))
 
@@ -135,7 +138,9 @@ class WorkbookReaderTests(TestCase):
             for col, label in enumerate(['Project ID', 'Project Sub ID', 'Project Title', date(2026, 10, 1)], 1):
                 forecast.cell(7, col, label)
             forecast.cell(3, 4, 'REVENUE PER MONTH (AED)')
-            for n, values in [(8, ['99', '99', 'Unmatched', 999]), (12, ['00042', '00042-1', 'Sample project', 10])]:
+            for n, values in [(8, ['99', '99', 'Unmatched', 999]),
+                              (9, ['99', '99', 'Another unmatched placeholder', 888]),
+                              (12, ['00042', '00042-1', 'Sample project', 10])]:
                 for col, value in enumerate(values, 1):
                     forecast.cell(n, col, value)
         parsed = read_workbook(workbook_bytes(mutate=forecast))
@@ -143,7 +148,22 @@ class WorkbookReaderTests(TestCase):
         self.assertEqual(row['extra']['forecast_source_row'], 12)
         self.assertEqual(row['extra']['forecasts'][0]['revenue_aed'], '10.00000000')
         self.assertEqual(parsed['reconciliation']['forecast']['matched'], 1)
-        self.assertEqual(parsed['reconciliation']['forecast']['unmatched'][0]['project_code'], '99')
+        self.assertEqual(len(parsed['reconciliation']['forecast']['unmatched']), 2)
+        self.assertTrue(all(item['project_code'] == '99'
+                            for item in parsed['reconciliation']['forecast']['unmatched']))
+
+    def test_forecast_accepts_identity_and_period_headers_on_row_eight(self):
+        def forecast(workbook, sheet, columns):
+            forecast = workbook.create_sheet('Delivery Rolling Forecast')
+            for col, label in enumerate(['Project ID', 'Project Sub ID', 'Project Title', date(2026, 10, 1)], 1):
+                forecast.cell(8, col, label)
+            forecast.cell(3, 4, 'REVENUE PER MONTH (AED)')
+            for col, value in enumerate(['00042', '00042-1', 'Sample project', 10], 1):
+                forecast.cell(9, col, value)
+        parsed = read_workbook(workbook_bytes(mutate=forecast))
+        row = parsed['rows'][0]
+        self.assertEqual(row['extra']['forecast_source_row'], 9)
+        self.assertEqual(row['extra']['forecasts'][0]['revenue_aed'], '10.00000000')
 
     def test_resource_secondary_header_changes_metric_units(self):
         def resource_section(workbook, sheet, columns):
@@ -173,6 +193,7 @@ class WorkbookReaderTests(TestCase):
             forecast = workbook.create_sheet('Delivery Rolling Forecast')
             for col, label in enumerate(['Project ID', 'Project Sub ID', 'Project Title', date(2026, 10, 1)], 1):
                 forecast.cell(7, col, label)
+            forecast.cell(3, 4, 'REVENUE PER MONTH (AED)')
             for col, value in enumerate(['00042', '00042-1', 'Sample project', 10], 1):
                 forecast.cell(8, col, value)
             # A past edit far outside the data keeps the declared dimension
@@ -187,6 +208,6 @@ class WorkbookReaderTests(TestCase):
     def test_genuinely_oversized_sheet_content_is_still_rejected(self):
         def oversize(workbook, sheet, columns):
             forecast = workbook.create_sheet('Delivery Rolling Forecast')
-            forecast.cell(10001, 1, 'too many rows')
+            forecast.cell(100001, 1, 'too many rows')
         with self.assertRaisesRegex(ValueError, 'Delivery Rolling Forecast exceeds the supported'):
             read_workbook(workbook_bytes(mutate=oversize))

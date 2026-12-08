@@ -295,7 +295,12 @@ def ensure_paragraph_style(document, name, outline_level, size_pt, bold=True, ba
 
 
 def repeat_header_row(table):
-    trpr = table.rows[0]._tr.get_or_add_trPr()
+    repeat_header_row_at(table, 0)
+
+
+def repeat_header_row_at(table, index):
+    """Mark a top row as a header row repeated on every page (rows from the top, in order)."""
+    trpr = table.rows[index]._tr.get_or_add_trPr()
     node = OxmlElement('w:tblHeader')
     node.set(qn('w:val'), 'true')
     trpr.append(node)

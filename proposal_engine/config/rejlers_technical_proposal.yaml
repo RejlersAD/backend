@@ -51,6 +51,13 @@ facts:
       pattern: '(?:RFT|Tender|Enquiry|Inquiry)\s*(?:No\.?|Number|Ref(?:erence)?\.?)\s*[:.#]?\s*\[?\s*([A-Z0-9/\-]*\d[A-Z0-9/\-]{4,})',
       label: Tender reference,
     }
+  # The title as the Request for Tender states it ("RFT Title: [ THE STUDY & FEED ... ]").
+  rft_title:
+    {
+      # The bracketed form field may wrap onto the next line in the PDF text.
+      pattern: 'RFT\s+Title\s*:\s*\[\s*([^\]]{5,200}?)\s*\]',
+      label: Tender title,
+    }
   # The client as the tender itself names it (e.g. ADNOC Onshore); used on the cover, letter and
   # definitions instead of the CRM client record when found. The most frequent mention wins.
   company_name:
@@ -142,11 +149,74 @@ sections:
     parts:
       - key: statement
         heading: QUALIFICATION STATEMENT
+        # Approved Rejlers layout (Q-101505 Rev 0): RFT title and number, the compliance
+        # sentence, Technical and Commercial Qualifications tables, then the signatory.
+        mode: qualification
+        # As the company form: RFT title and number above a centred black heading.
+        heading_style: { align: center, color: "000000" }
+        layout:
+          compliance: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT"
+          exceptions: ", except for the following qualifications:"
+          tables: [Technical Qualifications, Commercial Qualifications]
+          columns: [No., Ref. No., Qualification, Justification]
+          none: "No qualifications."
+          signed_by: "Signed by:"
+          # One page: at most this many rows per table.
+          max_rows: { technical: 4, commercial: 2 }
+        # Approved Rejlers qualifications (wording as Q-101505 Rev 0). A rule applies only when
+        # the tender's own documents (RFT, SOW/TOR, bulletins, clarifications; not reference
+        # standards) contain its trigger, or, for `requires`, when the opportunity record holds
+        # the value. Each states the tender requirement (Ref. No.), the Bidder's position and its
+        # scope/schedule/cost consequence, and the justification. {tokens}: package, packages,
+        # subject, project_duration_months, lump_sum.
+        rules:
+          - key: undefined_quantity
+            table: technical
+            trigger: '\b(?:exact\s+)?(?P<subject>(?:number|quantity|location|extent)\s+of\s+(?:the\s+)?[a-z][a-z \-]{2,40}?)\s+(?:is|are)\s+(?:not\s+(?:yet\s+)?(?:known|defined|finali[sz]ed)|unknown|to\s+be\s+(?:confirmed|determined|finali[sz]ed))'
+            reference: "{package}"
+            qualification: "The Bidder understands that the {subject} is not known at this stage. Accordingly, the Bidder will prepare typical deliverables for this package; additional deliverables required once the {subject} is confirmed shall be addressed as a variation to scope, schedule and fee."
+            justification: "As the {subject} is not defined in the tender."
+          - key: existing_information
+            table: technical
+            trigger: '\b(?:drawings?|data\s*sheets?|datasheets?|as[- ]built\s+\w+|documents?|information|data)\s+(?:is|are)\s+not\s+(?:yet\s+)?available\b|\bnot\s+available\b[^.]{0,60}\b(?:new\s+drawings?|site\s+(?:visit|survey|verification))'
+            reference: "{package}"
+            qualification: "The Bidder's man-hour estimate is based on the existing drawings, datasheets and as-built information being provided by COMPANY. Where such information is not available, site verification and the preparation of new drawings shall be carried out on COMPANY's instruction, compensated at the agreed man-hour rates and the schedule extended accordingly."
+            justification: "The extent of missing existing information cannot be determined at bid stage."
+          - key: company_furnished
+            table: technical
+            trigger: '^(?:the\s+)?(?P<subject>[A-Za-z][^.:;"]{4,70}?)\s+(?:will|shall)\s+be\s+(?:provided|made\s+avail\w*|furnished|shared)\s+by\s+COMPANY\b'
+            reference: "{package}"
+            qualification: "The Bidder's schedule and man-hours assume that the {subject} will be provided by COMPANY at kick-off. Any delay in provision shall extend the affected activities by the same period."
+            justification: "The tender makes COMPANY responsible for providing this input."
+          - key: schedule
+            table: technical
+            requires: project_duration_months
+            reference: "Overall Project Schedule"
+            qualification: "Considering the number of packages and the quantum of work, the Bidder proposes a {project_duration_months}-month schedule as a realistic timeline."
+            justification: "As a realistic timeline."
+          - key: third_party_costs
+            table: commercial
+            trigger: '\bthird[- ]party\s+(?:costs?|charges|fees)\b'
+            reference: "Schedule of Fees"
+            qualification: "The Bidder has proposed a separate {lump_sum}line item for the third-party costs, as these are not covered in the man-hour rates, and has included a summary sheet for the {packages} packages."
+            justification: "For clarity."
         guidance: >-
-          State that Rejlers' bid is in compliance with the tender requirements, then list only
-          the qualifications or clarifications the tender text itself makes necessary (unclear
-          scope, missing data, assumptions the tender invites). Each listed item must cite the
-          excerpt that causes it. If nothing requires qualification, say so in one sentence.
+          A qualification statement lists the Bidder's assumptions, exclusions and clarifications
+          so COMPANY understands how the proposal's scope, schedule and price are to be read.
+          Include only items the tender text itself makes necessary: quantities, locations or data
+          that are not known or not available, inputs COMPANY must provide, schedule assumptions,
+          and costs the man-hour rates do not cover (third-party costs, optional or reimbursable
+          scope). Never list an ordinary requirement Rejlers will simply comply with.
+          Write each item as a clear contractual statement in the Bidder's voice, for example
+          "The Bidder understands that ... Accordingly, the Bidder will ..." or "The Bidder
+          proposes ...". Each item must name the tender requirement it qualifies (reference: the
+          package project number, document or clause as the tender names it), state the Bidder's
+          position, state its consequence for scope, schedule or cost (quantified when the tender
+          gives the figures), and give a short justification (e.g. "As the number of wells are
+          unknown.", "For clarity."). Scope, deliverable and schedule items are technical; fees,
+          rates, payment and third-party costs are commercial. At most 4 technical and 2
+          commercial items, each qualification under 70 words, so the statement fits one page.
+          Every item must cite the excerpt that causes it. Return no item rather than a generic one.
         categories: [technical, submission, qualification, commercial]
         keywords:
           [

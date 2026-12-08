@@ -16,7 +16,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Emu, Pt, RGBColor
 
-from .docxkit import clear_body, fill_tokens, open_template, repeat_header_row, replace_text
+from .docxkit import clear_body, fill_tokens, open_template, repeat_header_row_at, replace_text
 
 DEFAULT_AUTHORED_CONFIG = Path(__file__).parent / 'config' / 'rejlers_technical_proposal.yaml'
 TEMPLATE_KEYS = ('body', 'divider', 'cover', 'standard_content')
@@ -56,6 +56,7 @@ BODY_SPACING = Pt(6)
 BULLET_INDENT, BULLET_HANG = Pt(36), Pt(18)
 TABLE_HEADER_FILL = 'DCE6F1'
 TABLE_FONT = Pt(10)
+MIN_COLUMN_WIDTH = Emu(int(0.45 * 914400))   # about 0.45 inch
 LIST_STEP = Pt(18)
 ALIGNMENT = {'left': WD_ALIGN_PARAGRAPH.LEFT, 'center': WD_ALIGN_PARAGRAPH.CENTER,
              'right': WD_ALIGN_PARAGRAPH.RIGHT, 'justify': WD_ALIGN_PARAGRAPH.JUSTIFY}
@@ -217,6 +218,24 @@ def _bullets(document, items, block=None):
         _write_runs(paragraph, item, item_runs[index] if index < len(item_runs) else None)
 
 
+def _anchor_to_page_bottom(document, paragraph):
+    """Place the paragraph in a frame at the foot of the text area (a form's fixed signature
+    area). Consecutive paragraphs with the same frame properties form one frame."""
+    properties = paragraph._p.get_or_add_pPr()
+    frame = OxmlElement('w:framePr')
+    frame.set(qn('w:w'), str(int(_usable_width(document)) // 635))   # EMU -> twips
+    frame.set(qn('w:wrap'), 'around')
+    frame.set(qn('w:hAnchor'), 'margin')
+    frame.set(qn('w:vAnchor'), 'margin')
+    frame.set(qn('w:xAlign'), 'left')
+    frame.set(qn('w:yAlign'), 'bottom')
+    # Schema order: pStyle, keepNext, keepLines, pageBreakBefore, framePr, ...
+    leading = [child for child in properties if child.tag in
+               {qn('w:pStyle'), qn('w:keepNext'), qn('w:keepLines'), qn('w:pageBreakBefore')}]
+    properties.insert(properties.index(leading[-1]) + 1 if leading else 0, frame)
+    return paragraph
+
+
 def _usable_width(document):
     section = document.sections[-1]
     try:
@@ -236,7 +255,19 @@ def _column_widths(document, columns, rows, width):
         average = sum(len(text) for text in texts) / max(len(texts), 1)
         weights.append(max(4.0, min(60.0, average * 0.7 + longest * 0.3)))
     share = sum(weights)
-    return [Emu(int(total * weight / share)) for weight in weights]
+    widths = [int(total * weight / share) for weight in weights]
+    # An index column ("No.", "1.") still needs room for its text and the cell margins.
+    floor = int(MIN_COLUMN_WIDTH)
+    short = [index for index, value in enumerate(widths) if value < floor]
+    if short and len(short) < width:
+        missing = sum(floor - widths[index] for index in short)
+        wide = [index for index in range(width) if index not in short]
+        spare = sum(widths[index] for index in wide)
+        for index in short:
+            widths[index] = floor
+        for index in wide:
+            widths[index] -= int(missing * widths[index] / spare)
+    return [Emu(value) for value in widths]
 
 
 def _fix_widths(table, widths):
@@ -275,23 +306,40 @@ def _table(document, columns, rows, block=None):
     header = block.get('header', True) is not False
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
     width = max([len(columns)] + [len(row) for row in rows]) or 1
-    table = document.add_table(rows=1 if header else 0, cols=width)
+    # Full-width rows above the column header (e.g. "RFT No: ..." / "RFT Title: ..."), as in the
+    # approved qualification statement layout.
+    captions = [str(text) for text in block.get('caption_rows') or [] if str(text).strip()]
+    table = document.add_table(rows=len(captions) + (1 if header else 0), cols=width)
     style = _style(document, 'Table Grid')
     if style:
         table.style = style
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
-    widths = _column_widths(document, columns if header else [], rows, width)
+    shares = block.get('column_shares') or []   # fixed proportions (company forms), else by content
+    if len(shares) == width and all(isinstance(value, (int, float)) and value > 0 for value in shares):
+        total = _usable_width(document)
+        widths = [Emu(int(total * value / sum(shares))) for value in shares]
+    else:
+        widths = _column_widths(document, columns if header else [], rows, width)
+    fill = block.get('header_fill', TABLE_HEADER_FILL)   # a falsy value: unshaded header (company forms)
     if header:
-        for index, (cell, text) in enumerate(zip(table.rows[0].cells, columns + [''] * (width - len(columns)))):
+        for index, (cell, text) in enumerate(zip(table.rows[len(captions)].cells, columns + [''] * (width - len(columns)))):
             _cell_text(cell, text, bold=True, runs=column_runs[index] if index < len(column_runs) else None)
-            _shade(cell, TABLE_HEADER_FILL)
-        repeat_header_row(table)
+            if fill:
+                _shade(cell, fill)
+            if block.get('header_align') in ALIGNMENT:
+                cell.paragraphs[0].alignment = ALIGNMENT[block['header_align']]
+    for row_index in range(len(captions) + (1 if header else 0)):   # repeated on every page
+        repeat_header_row_at(table, row_index)
     for row_index, row in enumerate(rows):
         cells = table.add_row().cells
         for column, (cell, text) in enumerate(zip(cells, list(row) + [''] * (width - len(row)))):
             _cell_text(cell, text, runs=cell_runs.get(f'{row_index}:{column}'))
     _fix_widths(table, widths)
+    for index, caption in enumerate(captions):   # merged after the widths are set: spans add up
+        cells = table.rows[index].cells
+        merged = cells[0].merge(cells[-1]) if width > 1 else cells[0]
+        _cell_text(merged, caption, bold=True)
     _spacing(document.add_paragraph(), Pt(0), Pt(4))
     return table
 
@@ -301,11 +349,13 @@ def write_blocks(document, blocks, *, numbered):
         kind = block.get('type')
         intro = {key: block[key] for key in ('runs', 'align', 'indent') if key in block}
         if kind == 'part':
-            _heading(document, block['text'], 1, numbered)
+            _heading(document, block['text'], 1, numbered, block if block.get('runs') or block.get('align') else None)
         elif kind == 'heading':
             _heading(document, block['text'], int(block.get('level') or 2), numbered, block)
         elif kind == 'paragraph' and block.get('text'):
-            _body(document, block['text'], block)
+            paragraph = _body(document, block['text'], block)
+            if block.get('anchor') == 'page_bottom':
+                _anchor_to_page_bottom(document, paragraph)
         elif kind == 'bullets' and block.get('items'):
             if block.get('text'):
                 _body(document, block['text'], intro)
@@ -492,26 +542,125 @@ def letter_document(config, facts, path):
     return path
 
 
+# The printed Compliance Matrix stays within 3-4 pages: one summary row per tender document and
+# the most specific open requirements for COMPANY to confirm. The full requirement-by-requirement
+# matrix stays in the version content and the internal review summary.
+MAX_SUMMARY_ROWS = 28
+MAX_CONFIRM_ROWS = 24
+CONFIRM_TEXT_CHARS = 230
+_PROJECT_CODE = re.compile(r'\b[A-Z]\d{4,6}[A-Z]?\b')
+_SPECIFIC = re.compile(r'\b(?:submit|provide|within|days?|weeks?|months?|minimum|maximum|number|site visit|'
+                       r'survey|drawings?|datasheets?|report|workshop|HAZOP|HAZID|deliverables?)\b|\d', re.I)
+
+
+def _document_label(requirement):
+    """'Project No.: P14460B' for a package document, else the file name without extension."""
+    name = Path(requirement.get('source_file') or '').name
+    code = _PROJECT_CODE.search(name) or _PROJECT_CODE.search(str(requirement.get('source_path') or ''))
+    return f'Project No.: {code.group(0)}' if code else re.sub(r'\.(?:pdf|docx?|xlsx?)$', '', name, flags=re.I)[:70]
+
+
+def _authority(requirement):
+    authority = requirement.get('authority') or ''
+    if requirement.get('amended_by_authority'):
+        authority += f" (amended by {', '.join(requirement['amended_by_authority'])})"
+    return authority or '-'
+
+
+def _shorten(text, limit=CONFIRM_TEXT_CHARS):
+    text = ' '.join(str(text or '').split())
+    return text if len(text) <= limit else text[:limit].rsplit(' ', 1)[0].rstrip(',;:') + ' …'
+
+
+def _specificity(requirement):
+    text = ' '.join(str(requirement.get('requirement_text') or '').split())
+    words = len(text.split())
+    complete = text.endswith(('.', ')')) and not re.search(r'\b(?:in|of|the|with|and|or|to|a|an)\.?$', text, re.I)
+    return ((10 if complete else 0) + min(len(_SPECIFIC.findall(text)), 5)
+            - (3 if words > 60 else 0) - (2 if words < 10 else 0))
+
+
+def _section_number(label):
+    match = re.match(r'\s*(\d+(?:\.\d+)*)\.?\s', str(label))
+    return match.group(1) if match else str(label)
+
+
 def compliance_content(requirements, traceability, labels):
-    rows = []
-    for index, requirement in enumerate(requirements, 1):
+    """Client-facing Compliance Matrix: a summary per tender document, then the specific
+    requirements to be confirmed with COMPANY (at most MAX_CONFIRM_ROWS)."""
+    documents = {}
+    for requirement in requirements:
+        key = (_document_label(requirement), _authority(requirement))
+        entry = documents.setdefault(key, {'total': 0, 'addressed': 0, 'sections': set(), 'open': []})
         links = traceability.get(requirement['id']) or []
-        where = ', '.join(sorted({labels.get(key, key) for key in links})) or '—'
-        source = Path(requirement.get('source_file') or '').name
+        entry['total'] += 1
+        if links:
+            entry['addressed'] += 1
+            entry['sections'].update(_section_number(labels.get(link, link)) for link in links)
+        else:
+            entry['open'].append(requirement)
+    ordered = sorted(documents.items(), key=lambda pair: (-pair[1]['total'], pair[0][0]))
+    if len(ordered) > MAX_SUMMARY_ROWS:   # the smallest documents share one row
+        head, tail = ordered[:MAX_SUMMARY_ROWS - 1], ordered[MAX_SUMMARY_ROWS - 1:]
+        merged = {'total': sum(e['total'] for _, e in tail), 'addressed': sum(e['addressed'] for _, e in tail),
+                  'sections': set().union(*(e['sections'] for _, e in tail)), 'open': []}
+        ordered = head + [((f'Other tender documents ({len(tail)})', '-'), merged)]
+    summary = []
+    for index, ((label, authority), entry) in enumerate(ordered, 1):
+        open_count = entry['total'] - entry['addressed']
+        status = ('Complied' if not open_count else
+                  f"Complied; {open_count} to be confirmed" if entry['addressed'] else 'To be confirmed')
+        sections = sorted(entry['sections'], key=lambda value: [int(part) if part.isdigit() else 0
+                                                                 for part in value.split('.')])
+        summary.append([str(index), label, authority, str(entry['total']),
+                        ('Section ' + ', '.join(sections)) if sections else '-', status])
+
+    # Round-robin across documents, most specific first, so the list covers every package;
+    # near-duplicates (the same requirement restated in another document) are listed once.
+    queues = [sorted(entry['open'], key=_specificity, reverse=True) for _, entry in ordered if entry['open']]
+    picked, seen = [], set()
+    while queues and len(picked) < MAX_CONFIRM_ROWS:
+        for queue in list(queues):
+            while queue and len(picked) < MAX_CONFIRM_ROWS:
+                candidate = queue.pop(0)
+                key = re.sub(r'[^a-z0-9]', '', str(candidate.get('requirement_text') or '').casefold())[:50]
+                if key not in seen:
+                    seen.add(key)
+                    picked.append(candidate)
+                    break
+            if not queue:
+                queues.remove(queue)
+    confirm = []
+    for index, requirement in enumerate(picked, 1):
+        reference = _document_label(requirement)
         if requirement.get('page'):
-            source += f", p. {requirement['page']}"
-        # Bulletin and clarification files are often named "Attachment-1": name the authority.
-        if (requirement.get('authority_tier') or 0) >= 3 and requirement.get('authority'):
-            source = f"{requirement['authority']}: {source}"
-        if requirement.get('amended_by_authority'):
-            source += f" (amended by {', '.join(requirement['amended_by_authority'])})"
-        rows.append([str(index), requirement['requirement_text'][:400], source,
-                     where, 'Addressed' if links else 'To be confirmed'])
-    return {'blocks': [
-        {'type': 'paragraph', 'text': 'The table lists each requirement identified in the tender documents and the '
-                                      'proposal section that responds to it.'},
-        {'type': 'table', 'columns': ['No.', 'Tender requirement', 'Tender source', 'Response in', 'Status'], 'rows': rows},
-    ]}
+            reference += f", p. {requirement['page']}"
+        confirm.append([str(index), reference, _shorten(requirement.get('requirement_text')),
+                        'To be confirmed with COMPANY'])
+    total = len(requirements)
+    open_total = sum(entry['total'] - entry['addressed'] for _, entry in ordered)
+    blocks = [
+        {'type': 'paragraph', 'text': (
+            f'The Bidder has reviewed the {total} requirements identified in the tender documents, including the '
+            f'Tender Bulletins, and confirms compliance subject to the Qualification Statement (Section 1). '
+            f'Table 7.1 summarises compliance per tender document.')},
+        {'type': 'paragraph', 'text': 'Table 7.1 - Compliance summary per tender document',
+         'runs': [{'text': 'Table 7.1 - Compliance summary per tender document', 'bold': True}]},
+        {'type': 'table', 'columns': ['No.', 'Tender document', 'Authority', 'Items', 'Addressed in', 'Status'],
+         'rows': summary, 'column_shares': [6, 31, 17, 9, 17, 20]},
+    ]
+    if confirm:
+        blocks += [
+            {'type': 'paragraph', 'text': (
+                f'{open_total} requirement(s) are not yet answered explicitly in this proposal. The most specific of '
+                f'them are listed in Table 7.2; the Bidder requests COMPANY to confirm these items at clarification '
+                f'stage or project kick-off. No change to scope, schedule or price is assumed until confirmed.')},
+            {'type': 'paragraph', 'text': 'Table 7.2 - Requirements to be confirmed with COMPANY',
+             'runs': [{'text': 'Table 7.2 - Requirements to be confirmed with COMPANY', 'bold': True}]},
+            {'type': 'table', 'columns': ['No.', 'Ref. No.', 'Tender requirement', 'Status'],
+             'rows': confirm, 'column_shares': [6, 24, 52, 18]},
+        ]
+    return {'blocks': blocks}
 
 
 def letter_file_blocks(path):

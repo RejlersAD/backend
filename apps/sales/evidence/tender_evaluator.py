@@ -1,15 +1,22 @@
 """Rules-only Go / No-Go evaluation projection from unified source evidence."""
 
 import re
-from .tender_facts import source_facts, fact_diagnostics, source_coverage, written_number_conflicts
+from .tender_facts import (source_facts, fact_diagnostics, source_coverage, written_number_conflicts,
+                           decision_sources)
 from .rejlers_review import build_rejlers_review, WEIGHTS
 from ..email_extraction import DATE_TOKEN, _date_value
 
 
 CLARIFY = 'Further client clarification required'
+# Stored evaluations from another version are rebuilt rather than served.
+EVALUATION_VERSION = 'tender_evaluation_v2_decision_sources'
+FACT_LIMIT = 40
 
 def build_tender_evaluation(deal, compiled):
-    diagnostics = compiled.get('evidence_debug') or []
+    all_sources = compiled.get('evidence_debug') or []
+    # Facts and the recommendation rest on the tender's own documents; the
+    # inventory and coverage below still list every source.
+    diagnostics = decision_sources(all_sources)
     evidence = [item for source in diagnostics for item in source.get('extracted', [])]
     fields = (compiled.get('unified_evidence') or {}).get('selected') or {}
 
@@ -64,12 +71,14 @@ def build_tender_evaluation(deal, compiled):
                          'purpose': document_purpose(row.get('source_name', '')),
                          'status': row.get('parse_status', 'unknown'),
                          'reason': row.get('parse_reason', '')}
-                        for row in diagnostics]
+                        for row in all_sources]
     for key, claims in (('submission_details', [item for item in evidence if item.get('kind') == 'deadline']),
                         ('key_risks', risks)):
         if not project_facts[key]:
             project_facts[key] = source_links(claims)
     field_diagnostics = fact_diagnostics(project_facts, diagnostics)
+    # Conflicts are judged on every value above; the review carries the leading ones.
+    project_facts = {key: rows[:FACT_LIMIT] for key, rows in project_facts.items()}
     def fact_value(key):
         values = project_facts[key]
         distinct = {}
@@ -81,7 +90,12 @@ def build_tender_evaluation(deal, compiled):
             short, long = sorted(distinct.values(), key=len)
             if long.casefold().startswith(short.casefold() + ' (') and long.endswith(')'):
                 return short
-        return '; '.join(distinct.values()) or CLARIFY
+        ranked = list(distinct.values())
+        # Clarification responses list reference projects and their clients;
+        # the leading (labelled, tender-own) value names this opportunity.
+        if key in {'project_name', 'client'} and len(ranked) > 2:
+            ranked = ranked[:1]
+        return '; '.join(ranked[:3]) or CLARIFY
     project = fact_value('project_name')
     client = fact_value('client')
     reference = field_value('tender_reference', field_value('rfq_reference'))
@@ -147,10 +161,13 @@ def build_tender_evaluation(deal, compiled):
                                           if key in {'project_name', 'client_name', 'client_reference', 'rfq_reference', 'submission_date'}}
 
     return {
+        'evaluation_version': EVALUATION_VERSION,
+        'evidence_scope': {'decision_sources': len(diagnostics), 'all_sources': len(all_sources)},
         'opportunity_summary': {
             'project_name': project, 'client_name': client, 'client_reference': field_value('tender_reference'),
             'rfq_reference': field_value('rfq_reference'), 'country': 'Further client clarification required',
-            'location': '; '.join(item['finding'] for item in project_facts['locations']) or 'Further client clarification required',
+            'location': '; '.join(list(dict.fromkeys(item['finding'] for item in project_facts['locations']))[:3])
+                        or 'Further client clarification required',
             'industry': 'Further client clarification required',
             'project_type': field_value('scope_type'), 'contract_type': fact_value('contract_type'),
             'submission_date': deadline, 'project_start_date': 'Further client clarification required',

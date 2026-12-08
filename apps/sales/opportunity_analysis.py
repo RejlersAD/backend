@@ -9,7 +9,8 @@ import re
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from django.db import transaction
+from django.core.cache import cache
+from django.db import connection, transaction
 from django.db.models import F, Q, Prefetch
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
@@ -22,12 +23,16 @@ from .evidence.evidence_engine import (build_unified_evidence, document_evidence
                                        email_evidence_records, resolved_value)
 from .evidence.revision_detector import revision_metadata
 from .evidence.opportunity_evidence import extract_opportunity_evidence
-from .evidence.tender_evaluator import build_tender_evaluation
+from .evidence.tender_evaluator import EVALUATION_VERSION, build_tender_evaluation
 from .models import Deal, OpportunityWorkspaceUpload
 from .opportunity_workspace import _actor, require_access, download_workspace_file
 
 VERSION = 'opportunity_sales_review_v5_management_briefing'
 REVIEW_VERSION = 'opportunity_sow_evidence_v4'
+# Re-reading the same bytes gives the same result; a retry skips these files.
+PERMANENT_SOURCE_FAILURES = ('source_too_large', 'unsupported_format', 'some_pages_have_no_text')
+# Result keys the analysis page reads; extraction diagnostics stay server-side.
+PROJECTED_RESULT_KEYS = ('sections', 'item_counts', 'relationships', 'deadline_dates', 'review_note', 'manager_review')
 logger = logging.getLogger(__name__)
 
 
@@ -249,18 +254,27 @@ def request_analysis(deal, actor, retry=False):
     with transaction.atomic():
         # Serialize first creation and concurrent refreshes per opportunity.
         Deal.objects.select_for_update().get(pk=deal.pk)
-        report, _ = Report.objects.get_or_create(opportunity=deal, requested_by=actor)
+        # The stored result can be very large; it is not needed to queue work,
+        # and loading it under the opportunity lock stalls every other request.
+        report = Report.objects.defer('result').filter(opportunity=deal, requested_by=actor).first()
+        if report is None:
+            report = Report.objects.create(opportunity=deal, requested_by=actor)
         sources = inventory(deal, actor)
         current = snapshot(deal, actor, sources)
         if report.dirty or report.snapshot != current:
+            # Files were added, changed or removed. The worker re-reads only those;
+            # unchanged files keep their extracted text and claims.
             report.dirty, report.status, report.result = True, 'queued', {}
             report.next_attempt_at, report.error_code = timezone.now(), ''
             report.save()
-        elif retry and report.status in {'failed', 'partial', 'blocked'}:
+        elif retry and report.status not in {'queued', 'running'}:
+            # No file changed: retry only work that can succeed on another attempt,
+            # then rebuild the decision from the stored extraction.
             Chunk.objects.filter(source__report=report).filter(
                 Q(status='failed') | Q(status='ready', error_code='invalid_evidence')
             ).update(status='queued', attempts=0, error_code='')
-            Source.objects.filter(report=report, status='failed').update(status='queued', diagnostic='')
+            Source.objects.filter(report=report, status='failed').exclude(
+                diagnostic__in=PERMANENT_SOURCE_FAILURES).update(status='queued', diagnostic='')
             report.status = 'queued'
             report.next_attempt_at, report.error_code = timezone.now(), ''
             report.save()
@@ -276,7 +290,7 @@ def analysis_projection(deal, actor, offset=None):
     authority(deal, actor)
     from apps.rbac.data_visibility_config import is_admin_user
     admin_diagnostics = is_admin_user(actor)
-    report = Report.objects.filter(opportunity=deal, requested_by=actor).first()
+    report = Report.objects.defer('result').filter(opportunity=deal, requested_by=actor).first()
     base = {'opportunity_id': str(deal.pk),
             'coverage_note': 'Includes current RADAI files, tracked SharePoint uploads, accessible linked emails and '
                              'their retained direct attachments. Untracked SharePoint changes and nested attachments '
@@ -328,10 +342,11 @@ def analysis_projection(deal, actor, offset=None):
                          'evidence_extracted': len(claims), 'evidence_rejected': len(rejected),
                          'evidence_unresolved': sum(item.get('status') in {'likely', 'manual_review_required', 'conflict'} for item in claims),
                          'evidence_verified': sum(item.get('status') == 'verified' for item in claims)})
-    projected_result = {} if stale else report.result
+    projected_result = {} if stale else _stored_result(report, PROJECTED_RESULT_KEYS + (
+        ('unified_evidence',) if admin_diagnostics else ()))
     if not stale and isinstance(projected_result, dict) and projected_result:
         # Source facts remain visible independently of internal assessment status.
-        evaluation = build_tender_evaluation(deal, projected_result)
+        evaluation = _current_evaluation(deal, report, projected_result)
         cited_ids = {str(fact.get('source_id'))
                      for facts in evaluation['opportunity_summary']['project_facts'].values()
                      for fact in facts if fact.get('source_id') is not None}
@@ -373,6 +388,30 @@ def analysis_projection(deal, actor, offset=None):
             'result': projected_result, 'error_code': report.error_code,
             'source_gaps': source_gaps,
             'sources': page, 'next_offset': offset + 25 if offset is not None and not stale and rows.count() > offset + 25 else None}
+
+
+def _stored_result(report, keys):
+    """Read only the named top-level result keys; extraction diagnostics can be very large."""
+    if connection.vendor == 'postgresql':
+        row = Report.objects.filter(pk=report.pk).values_list(*[f'result__{key}' for key in keys]).first() or ()
+        return {key: value for key, value in zip(keys, row) if value is not None}
+    stored = Report.objects.values_list('result', flat=True).get(pk=report.pk) or {}
+    return {key: stored[key] for key in keys if key in stored}
+
+
+def _current_evaluation(deal, report, stored):
+    """Serve the decision the worker stored; rebuild one stored under older rules."""
+    evaluation = ((stored.get('manager_review') or {}).get('tender_evaluation')) or {}
+    if evaluation.get('evaluation_version') == EVALUATION_VERSION:
+        return dict(evaluation)
+    key = 'sales-analysis-evaluation:' + digest((str(report.pk), report.snapshot, EVALUATION_VERSION,
+                                                 stored.get('item_counts'), stored.get('deadline_dates')))
+    evaluation = cache.get(key)
+    if evaluation is None:
+        full = Report.objects.values_list('result', flat=True).get(pk=report.pk) or {}
+        evaluation = build_tender_evaluation(deal, full)
+        cache.set(key, evaluation, 60 * 60 * 24)
+    return dict(evaluation)
 
 
 def due_analysis_ids():
@@ -572,6 +611,15 @@ def _compile(report):
                            'not legal interpretation or approval. Multiple dates may refer to different milestones.'}
 
 
+def _extraction_signature(report):
+    """Identity of everything _compile reads: each source and the state of each chunk."""
+    return digest({
+        'sources': list(report.sources.order_by('pk').values_list('pk', 'identity', 'status', 'diagnostic')),
+        'chunks': list(Chunk.objects.filter(source__report=report).order_by('pk').values_list(
+            'pk', 'status', 'attempts', 'error_code')),
+    })
+
+
 def _manager_review(report, deal, compiled):
     """Build a rules-only, source-cited review; never infer an internal go/no-go."""
     evidence = {}
@@ -653,7 +701,9 @@ def run_analysis_step(report_id):
     """One durable extraction/provider unit per task; leases recover worker loss."""
     token, now = uuid4(), timezone.now()
     with transaction.atomic():
-        report = Report.objects.select_for_update().filter(pk=report_id, status__in=['queued', 'running']).first()
+        # Steps never read the stored result; save() then writes only loaded fields.
+        report = Report.objects.select_for_update().defer('result').filter(
+            pk=report_id, status__in=['queued', 'running']).first()
         if (not report or (report.lease_until and report.lease_until > now)
                 or (report.next_attempt_at and report.next_attempt_at > now)):
             return False
@@ -667,7 +717,7 @@ def run_analysis_step(report_id):
         current = snapshot(deal, actor, available)
         if report.dirty or report.snapshot != current:
             with transaction.atomic():
-                locked = Report.objects.select_for_update().get(pk=report.pk)
+                locked = Report.objects.select_for_update().defer('result').get(pk=report.pk)
                 if locked.lease_token != token:
                     return False
                 effective, suppressed = unique_sources(available, locked.suppressed_sources)
@@ -713,7 +763,16 @@ def run_analysis_step(report_id):
                 claims = []
                 chunk_error = ''
             else:
-                final = _compile(report)
+                signature = _extraction_signature(report)
+                stored = Report.objects.values_list('result', flat=True).get(pk=report.pk) or {}
+                if stored.get('extraction_signature') == signature and 'evidence_debug' in stored:
+                    # Nothing was read or re-read since the last compile: refresh
+                    # only the decision from the stored extraction.
+                    final = {key: value for key, value in stored.items() if key != 'manager_review'}
+                else:
+                    final = _compile(report)
+                    final['extraction_signature'] = signature
+                del stored
                 final['manager_review'] = _manager_review(report, deal, final)
         # Nothing generated with stale access/content/configuration is published.
         actor = _actor(report.requested_by_id)
@@ -721,7 +780,7 @@ def run_analysis_step(report_id):
         authority(deal, actor)
         latest = snapshot(deal, actor, inventory(deal, actor))
         with transaction.atomic():
-            locked = Report.objects.select_for_update().get(pk=report.pk)
+            locked = Report.objects.select_for_update().defer('result').get(pk=report.pk)
             if locked.lease_token != token:
                 return False
             if locked.dirty or latest != report.snapshot:

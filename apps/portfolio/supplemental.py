@@ -438,7 +438,7 @@ def _report_block(sheet, source, label, warnings, *, business=False):
         if not title:
             raise ValueError(f'Report {label!r} has no total before a blank label.')
         facts = _facts(sheet, source, number, mapping, warnings)
-        if _normal(title) == 'total':
+        if _normal(title) in {'total', 'total (incl. pt)'}:
             total, end = facts, number
             break
         key = _text(sheet.cell(number, anchor.column - 1).value) if business else title
@@ -447,10 +447,13 @@ def _report_block(sheet, source, label, warnings, *, business=False):
         entries.append({'key': key, 'label': title, 'source_row': number, **facts})
     if end is None:
         raise ValueError(f'Report {label!r} has no total.')
-    # Direct costs use the same named keys but a separately located block.
-    if _normal(sheet.cell(end + 1, anchor.column).value) == 'direct costs':
+    # Direct costs use the same named keys but a separately located block. Newer
+    # reports place an additional "TOTAL (excl. PT)" row before that block.
+    direct_cost_row = next((number for number in range(end + 1, min(end + 3, sheet.max_row) + 1)
+                            if _normal(sheet.cell(number, anchor.column).value) == 'direct costs'), None)
+    if direct_cost_row is not None:
         by_label = {entry['label']: entry for entry in entries}
-        for number in range(end + 2, sheet.max_row + 1):
+        for number in range(direct_cost_row + 1, sheet.max_row + 1):
             title = _text(sheet.cell(number, anchor.column).value)
             if not title:
                 break
