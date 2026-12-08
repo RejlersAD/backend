@@ -16,7 +16,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Emu, Pt, RGBColor
 
-from .docxkit import clear_body, fill_tokens, open_template, repeat_header_row, replace_text
+from .docxkit import clear_body, fill_tokens, open_template, repeat_header_row_at, replace_text
 
 DEFAULT_AUTHORED_CONFIG = Path(__file__).parent / 'config' / 'rejlers_technical_proposal.yaml'
 TEMPLATE_KEYS = ('body', 'divider', 'cover', 'standard_content')
@@ -56,6 +56,7 @@ BODY_SPACING = Pt(6)
 BULLET_INDENT, BULLET_HANG = Pt(36), Pt(18)
 TABLE_HEADER_FILL = 'DCE6F1'
 TABLE_FONT = Pt(10)
+MIN_COLUMN_WIDTH = Emu(int(0.45 * 914400))   # about 0.45 inch
 LIST_STEP = Pt(18)
 ALIGNMENT = {'left': WD_ALIGN_PARAGRAPH.LEFT, 'center': WD_ALIGN_PARAGRAPH.CENTER,
              'right': WD_ALIGN_PARAGRAPH.RIGHT, 'justify': WD_ALIGN_PARAGRAPH.JUSTIFY}
@@ -217,6 +218,24 @@ def _bullets(document, items, block=None):
         _write_runs(paragraph, item, item_runs[index] if index < len(item_runs) else None)
 
 
+def _anchor_to_page_bottom(document, paragraph):
+    """Place the paragraph in a frame at the foot of the text area (a form's fixed signature
+    area). Consecutive paragraphs with the same frame properties form one frame."""
+    properties = paragraph._p.get_or_add_pPr()
+    frame = OxmlElement('w:framePr')
+    frame.set(qn('w:w'), str(int(_usable_width(document)) // 635))   # EMU -> twips
+    frame.set(qn('w:wrap'), 'around')
+    frame.set(qn('w:hAnchor'), 'margin')
+    frame.set(qn('w:vAnchor'), 'margin')
+    frame.set(qn('w:xAlign'), 'left')
+    frame.set(qn('w:yAlign'), 'bottom')
+    # Schema order: pStyle, keepNext, keepLines, pageBreakBefore, framePr, ...
+    leading = [child for child in properties if child.tag in
+               {qn('w:pStyle'), qn('w:keepNext'), qn('w:keepLines'), qn('w:pageBreakBefore')}]
+    properties.insert(properties.index(leading[-1]) + 1 if leading else 0, frame)
+    return paragraph
+
+
 def _usable_width(document):
     section = document.sections[-1]
     try:
@@ -236,7 +255,19 @@ def _column_widths(document, columns, rows, width):
         average = sum(len(text) for text in texts) / max(len(texts), 1)
         weights.append(max(4.0, min(60.0, average * 0.7 + longest * 0.3)))
     share = sum(weights)
-    return [Emu(int(total * weight / share)) for weight in weights]
+    widths = [int(total * weight / share) for weight in weights]
+    # An index column ("No.", "1.") still needs room for its text and the cell margins.
+    floor = int(MIN_COLUMN_WIDTH)
+    short = [index for index, value in enumerate(widths) if value < floor]
+    if short and len(short) < width:
+        missing = sum(floor - widths[index] for index in short)
+        wide = [index for index in range(width) if index not in short]
+        spare = sum(widths[index] for index in wide)
+        for index in short:
+            widths[index] = floor
+        for index in wide:
+            widths[index] -= int(missing * widths[index] / spare)
+    return [Emu(value) for value in widths]
 
 
 def _fix_widths(table, widths):
@@ -275,23 +306,40 @@ def _table(document, columns, rows, block=None):
     header = block.get('header', True) is not False
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
     width = max([len(columns)] + [len(row) for row in rows]) or 1
-    table = document.add_table(rows=1 if header else 0, cols=width)
+    # Full-width rows above the column header (e.g. "RFT No: ..." / "RFT Title: ..."), as in the
+    # approved qualification statement layout.
+    captions = [str(text) for text in block.get('caption_rows') or [] if str(text).strip()]
+    table = document.add_table(rows=len(captions) + (1 if header else 0), cols=width)
     style = _style(document, 'Table Grid')
     if style:
         table.style = style
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
-    widths = _column_widths(document, columns if header else [], rows, width)
+    shares = block.get('column_shares') or []   # fixed proportions (company forms), else by content
+    if len(shares) == width and all(isinstance(value, (int, float)) and value > 0 for value in shares):
+        total = _usable_width(document)
+        widths = [Emu(int(total * value / sum(shares))) for value in shares]
+    else:
+        widths = _column_widths(document, columns if header else [], rows, width)
+    fill = block.get('header_fill', TABLE_HEADER_FILL)   # a falsy value: unshaded header (company forms)
     if header:
-        for index, (cell, text) in enumerate(zip(table.rows[0].cells, columns + [''] * (width - len(columns)))):
+        for index, (cell, text) in enumerate(zip(table.rows[len(captions)].cells, columns + [''] * (width - len(columns)))):
             _cell_text(cell, text, bold=True, runs=column_runs[index] if index < len(column_runs) else None)
-            _shade(cell, TABLE_HEADER_FILL)
-        repeat_header_row(table)
+            if fill:
+                _shade(cell, fill)
+            if block.get('header_align') in ALIGNMENT:
+                cell.paragraphs[0].alignment = ALIGNMENT[block['header_align']]
+    for row_index in range(len(captions) + (1 if header else 0)):   # repeated on every page
+        repeat_header_row_at(table, row_index)
     for row_index, row in enumerate(rows):
         cells = table.add_row().cells
         for column, (cell, text) in enumerate(zip(cells, list(row) + [''] * (width - len(row)))):
             _cell_text(cell, text, runs=cell_runs.get(f'{row_index}:{column}'))
     _fix_widths(table, widths)
+    for index, caption in enumerate(captions):   # merged after the widths are set: spans add up
+        cells = table.rows[index].cells
+        merged = cells[0].merge(cells[-1]) if width > 1 else cells[0]
+        _cell_text(merged, caption, bold=True)
     _spacing(document.add_paragraph(), Pt(0), Pt(4))
     return table
 
@@ -301,11 +349,13 @@ def write_blocks(document, blocks, *, numbered):
         kind = block.get('type')
         intro = {key: block[key] for key in ('runs', 'align', 'indent') if key in block}
         if kind == 'part':
-            _heading(document, block['text'], 1, numbered)
+            _heading(document, block['text'], 1, numbered, block if block.get('runs') or block.get('align') else None)
         elif kind == 'heading':
             _heading(document, block['text'], int(block.get('level') or 2), numbered, block)
         elif kind == 'paragraph' and block.get('text'):
-            _body(document, block['text'], block)
+            paragraph = _body(document, block['text'], block)
+            if block.get('anchor') == 'page_bottom':
+                _anchor_to_page_bottom(document, paragraph)
         elif kind == 'bullets' and block.get('items'):
             if block.get('text'):
                 _body(document, block['text'], intro)

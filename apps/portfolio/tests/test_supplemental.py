@@ -224,6 +224,18 @@ class SupplementalWorkbookTests(TestCase):
         self.assertIsNone(summary['detail_reconciliation']['backlog_aed']['known_total'])
         self.assertIn('summary_detail_mismatch', {item['code'] for item in parsed['warnings']})
 
+    def test_report_summary_accepts_inclusive_and_exclusive_pt_totals(self):
+        def mutate(workbook, sheet, columns):
+            report = add_report(workbook, sheet, columns)
+            report.insert_rows(5, 1)
+            for col in (2, 10, 18):
+                report.cell(4, col, 'TOTAL (incl. PT)')
+                report.cell(5, col, 'TOTAL (excl. PT)')
+        parsed = read_workbook(workbook_bytes(mutate=mutate))
+        summary = parsed['reconciliation']['executive_summary']
+        self.assertEqual(Decimal(summary['totals']['actual_revenue_aed']), 10)
+        self.assertEqual(Decimal(summary['totals']['direct_cost_aed']), 15)
+
     def test_capacity_uses_dates_and_manhours_not_headcount(self):
         def mutate(workbook, sheet, columns):
             capacity = add_capacity(workbook, sheet, columns)
