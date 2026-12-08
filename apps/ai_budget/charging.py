@@ -10,7 +10,6 @@ Nothing here ever breaks an AI call except BudgetExceeded, which is the intended
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from decimal import Decimal
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +75,8 @@ def usage_of(provider, result):
         in_t = getattr(usage, 'input_tokens', None) or getattr(usage, 'prompt_tokens', None) or 0
         out_t = getattr(usage, 'output_tokens', None) or getattr(usage, 'completion_tokens', None) or 0
         return int(in_t or 0), int(out_t or 0), model
-    meta = getattr(result, 'usage_metadata', None)
-    if meta is not None:
-        return int(getattr(meta, 'prompt_token_count', 0) or 0), int(getattr(meta, 'candidates_token_count', 0) or 0), model
-    return 0, 0, model
+    from apps.pid_checker_v2.services.token_accounting import read_gemini_usage
+    return (*read_gemini_usage(result), model)
 
 
 def after_call(provider, model, result):
@@ -91,10 +88,9 @@ def after_call(provider, model, result):
         in_t, out_t, reported = usage_of(provider, result)
         if not in_t and not out_t:
             return
-        from apps.pid_checker_v2.services.token_accounting import price_lookup
+        from apps.pid_checker_v2.services.token_accounting import compute_cost_usd, read_cache_usage
         name = str(model or reported or '')
-        price = price_lookup({'anthropic': 'claude'}.get(provider, provider), name)
-        cost = (Decimal(in_t) * Decimal(str(price.get('input', 0))) + Decimal(out_t) * Decimal(str(price.get('output', 0)))) / Decimal(1_000_000)
+        cost = compute_cost_usd(provider, name, in_t, out_t, *read_cache_usage(result))
         from .services import record
         record(project=_project(ctx), user=_user(ctx), provider=provider, model=name,
                usage={'input_tokens': in_t, 'output_tokens': out_t, 'cost_usd': str(cost)},

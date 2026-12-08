@@ -1008,7 +1008,7 @@ class ProjectModelsAndUsageTests(TestCase):
         from apps.pid_checker_v2.services.token_accounting import price_lookup
         self.assertEqual(price_lookup('gemini', 'gemini-2.5-flash')['input'], 0.30)
         self.assertEqual(price_lookup('openai', 'gpt-5-mini-2025-08-07')['output'], 2.00)
-        self.assertEqual(price_lookup('gemini', 'gemini-9-unknown')['input'], 0.50)
+        self.assertEqual(price_lookup('gemini', 'gemini-9-unknown')['input'], 1.50)
 
 
 class ProjectInvitationTests(TestCase):

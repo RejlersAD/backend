@@ -6,6 +6,7 @@
 - Project-dedicated API keys: administrators only (keys stay an administrator matter).
 """
 from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied
 
 ADMIN_ROLES = ('super_admin', 'admin', 'ict_admin')
 BUDGET_MANAGER_ROLE = 'ai_budget_manager'
@@ -30,6 +31,11 @@ def is_platform_admin(user):
 
 def can_manage_budgets(user):
     return is_platform_admin(user) or BUDGET_MANAGER_ROLE in _active_roles(user)
+
+
+def require_budget_manager(user):
+    if not can_manage_budgets(user):
+        raise PermissionDenied('Only administrators and AI budget managers can change AI budgets.')
 
 
 def can_view_project_budget(user, project):

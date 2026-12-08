@@ -179,11 +179,6 @@ def _forget_gemini_cache(model, system_prompt):
     cache.delete(_gemini_cache_key(model, system_prompt))
 
 
-def _openai_cached(resp):
-    details = getattr(getattr(resp, 'usage', None), 'prompt_tokens_details', None)
-    return int(getattr(details, 'cached_tokens', 0) or 0)
-
-
 class ChatConfigurationError(ValueError):
     """Raised for missing/invalid BYOK provider or key."""
 
@@ -283,8 +278,9 @@ def answer_question(
     _, messages = _build_messages(question, context, history or [], project_instructions)
     system_prompt = _system_prompt(context, general_chat=general_chat) + (skill_prompt or '')
 
-    from .token_accounting import UsageMeter, read_openai_usage, read_claude_usage
+    from .token_accounting import UsageMeter, read_cache_usage, read_claude_usage, read_gemini_usage, read_openai_usage
     meter = UsageMeter(feature='radai_chat')
+    earlier_cached = earlier_written = 0
     cached_t = cache_written_t = 0  # CAG: prompt tokens served from the provider's cache
     gemini_cache = None             # explicit Gemini context cache: 'created', 'hit', 'refused' or 'expired'
     web_sources, web_searches = [], 0
@@ -353,12 +349,12 @@ def answer_question(
                         on_delta(piece)
             answer = ''.join(parts).strip()
             in_t, out_t = read_openai_usage(final)
-            cached_t = _openai_cached(final)
+            cached_t, cache_written_t = read_cache_usage(final)
         else:
             resp = client.chat.completions.create(**request)
             answer = (resp.choices[0].message.content or '').strip()
             in_t, out_t = read_openai_usage(resp)
-            cached_t = _openai_cached(resp)
+            cached_t, cache_written_t = read_cache_usage(resp)
     elif provider == 'gemini':
         from google import genai
         from google.genai import types
@@ -398,10 +394,8 @@ def answer_question(
             _forget_gemini_cache(resolved_model, system_prompt)
             gemini_cache = 'expired'
             answer, final = generate(plain)
-        usage = getattr(final, 'usage_metadata', None)
-        in_t = int(getattr(usage, 'prompt_token_count', 0) or 0)
-        out_t = int(getattr(usage, 'candidates_token_count', 0) or 0)
-        cached_t = int(getattr(usage, 'cached_content_token_count', 0) or 0)
+        in_t, out_t = read_gemini_usage(final)
+        cached_t, cache_written_t = read_cache_usage(final)
     else:
         import anthropic
         if byok_key:
@@ -428,18 +422,19 @@ def answer_question(
 
         resp = create(messages)
         in_t, out_t = read_claude_usage(resp)
-        claude_usage = getattr(resp, 'usage', None)
-        cached_t = int(getattr(claude_usage, 'cache_read_input_tokens', 0) or 0)
-        cache_written_t = int(getattr(claude_usage, 'cache_creation_input_tokens', 0) or 0)
+        cached_t, cache_written_t = read_cache_usage(resp)
         # A long server-tool turn can pause; send it back unchanged and the server resumes it.
         continuation = list(messages)
         for _ in range(WEB_SEARCH_MAX_CONTINUATIONS):
             if getattr(resp, 'stop_reason', None) != 'pause_turn':
                 break
+            # Metered call by call: the long-prompt price depends on the size of each prompt.
+            meter.add(provider, resolved_model, in_t, out_t, cached_tokens=cached_t, cache_write_tokens=cache_written_t)
+            earlier_cached, earlier_written = earlier_cached + cached_t, earlier_written + cache_written_t
             continuation = continuation + [{'role': 'assistant', 'content': resp.content}]
             resp = create(continuation)
-            more_in, more_out = read_claude_usage(resp)
-            in_t, out_t = in_t + more_in, out_t + more_out
+            in_t, out_t = read_claude_usage(resp)
+            cached_t, cache_written_t = read_cache_usage(resp)
         # Anthropic returns a list of content blocks; only text blocks are the answer.
         answer = ''.join(
             getattr(b, 'text', '') for b in getattr(resp, 'content', []) if getattr(b, 'type', 'text') == 'text'
@@ -447,9 +442,9 @@ def answer_question(
         if web_search:
             web_sources, web_searches = _web_sources(resp)
 
-    meter.add(provider, resolved_model, in_t, out_t)
+    meter.add(provider, resolved_model, in_t, out_t, cached_tokens=cached_t, cache_write_tokens=cache_written_t)
     usage_summary = meter.summary()
-    cached, written = cached_t, cache_written_t
+    cached, written = earlier_cached + cached_t, earlier_written + cache_written_t
     if cached or written:  # CAG: how much of the prompt the provider served from its cache
         usage_summary = {**usage_summary, 'cached_input_tokens': cached, 'cache_write_tokens': written}
     if provider == 'gemini' and gemini_cache:
