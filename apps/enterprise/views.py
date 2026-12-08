@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 
 from . import access as acl
 from .audit import audit, client_ip
+from .enforcement import forget_policy
 from .models import (EDITION_CHOICES, ORG_ADMIN_ROLES, TEAM_ROLES, WORKSPACE_ROLES,
                      OrganizationAdmin, OrganizationPolicy, Team, TeamMembership,
                      TeamWorkspaceAccess)
@@ -424,6 +425,7 @@ class EditionView(EnterpriseAPIView):
             setattr(edition, field, value)
         edition.updated_by = request.user
         edition.save()
+        forget_policy(self.org)
         audit(request, 'update', 'EnterpriseEdition', self.org, f'{self.org.name} edition',
               {'from': {k: None if v is None else str(v) for k, v in before.items()},
                'to': {k: None if v is None else str(v) for k, v in changes.items()}})
@@ -458,6 +460,7 @@ class PolicyView(EnterpriseAPIView):
             policy.save()
             audit(request, 'update', 'EnterprisePolicy', self.org, f'{self.org.name} policy',
                   {'changes': {k: {'from': before[k], 'to': v} for k, v in changes.items() if before[k] != v}})
+        forget_policy(self.org)
         return Response(policy_payload(policy, full=True))
 
 
@@ -639,7 +642,8 @@ class OrgModelsView(EnterpriseAPIView):
             raise PermissionDenied('Only organization admins, security officers or auditors can see this.')
         from apps.core.ai_workspace_views import chat_models, merge_models
         from apps.core.ai_model_catalog import CLOUD_PROVIDERS, latest_chat_models
-        configured = chat_models()
+        # "Auto" is a way of choosing, not a model: approving it alone would leave chat with no model.
+        configured = [row for row in chat_models() if row['provider'] != 'auto']
         real = [row for row in configured if row['provider'] in CLOUD_PROVIDERS]
         newest = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': row['label']}
                   for row in latest_chat_models(real)]

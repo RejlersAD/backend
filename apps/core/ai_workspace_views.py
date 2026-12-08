@@ -69,11 +69,31 @@ def chat_models(user=None, with_restriction=False):
     cloud_models.extend(extra_cloud_chat_models())
     enabled = cloud_models + enabled
     # Team & Enterprise: an organization's approved-model list narrows what members can use.
-    from apps.enterprise.enforcement import filter_chat_models
-    enabled, restricted = filter_chat_models(user, enabled)
+    enabled, restricted = approved_chat_models(user, enabled)
     if len(enabled) > 1:  # with a choice, RADAI can pick and fall back by itself
         enabled.insert(0, dict(AUTO_MODEL))
     return (enabled, restricted) if with_restriction else enabled
+
+
+def approved_chat_models(user, configured):
+    """(models, restricted): one row per provider that the organization's approved-model list allows.
+
+    The list may approve a newer model than the provider's configured one (the settings page offers both). Then
+    that approved model stands in for the provider, instead of the whole provider disappearing from chat.
+    """
+    from apps.enterprise.enforcement import filter_chat_models
+    kept, restricted = filter_chat_models(user, configured)
+    if not restricted:
+        return kept, False
+    from .ai_model_catalog import latest_chat_models
+    rows = []
+    for row in configured:
+        if row in kept:
+            rows.append(row)
+            continue
+        newest = [{key: item[key] for key in ('provider', 'model_id', 'label')} for item in latest_chat_models([row])]
+        rows += filter_chat_models(user, newest)[0][:1]
+    return rows, True
 
 
 AUTO_MODEL = {'provider': 'auto', 'model_id': 'auto', 'label': 'Auto (RADAI picks)'}
@@ -311,7 +331,7 @@ class AIWorkspaceModelsView(APIView):
                          'default_model': models[0]['model_id'] if models else None,
                          'scope': 'project' if workspace else 'general',
                          'project_choice': bool(workspace and workspace.chat_models),
-                         'web_search': web_search_status(request.user, pool)})
+                         'web_search': web_search_status(request.user, pool, workspace)})
 
 
 def whole_number(value, field):
@@ -364,14 +384,26 @@ class AIWorkspaceUsageView(APIView):
         return Response(data)
 
 
-def web_search_status(user, models):
-    """Whether this user may turn on web search, and why not when they can't."""
-    from apps.enterprise.enforcement import web_search_allowed
+def web_search_status(user, models, workspace=None):
+    """Whether this user may turn on web search, and why not (code + reason) when they can't."""
+    from apps.enterprise.enforcement import web_search_allowed, web_search_blocker
     if not web_search_allowed(user):
-        return {'allowed': False, 'reason': 'Web search is off for your organization. An admin can turn it on in Teams & Governance.'}
+        code, reason = web_search_blocker(user)
+        return {'allowed': False, 'code': code, 'reason': reason}
     if not any(row['provider'] == 'anthropic' for row in models):
-        return {'allowed': False, 'reason': 'Web search needs a Claude model, and none is configured.'}
-    return {'allowed': True, 'reason': '', 'providers': ['anthropic']}
+        everything, restricted = chat_models(user, with_restriction=True)
+        if workspace and any(row['provider'] == 'anthropic' for row in everything):
+            return {'allowed': False, 'code': 'project_models', 'reason':
+                    "Web search needs a Claude model, and this project's models don't include one. The project owner can add Claude."}
+        if restricted:
+            return {'allowed': False, 'code': 'approved_models', 'reason':
+                    "Web search needs a Claude model. Check that Claude is set up and on your organization's approved AI models."}
+        return {'allowed': False, 'code': 'no_claude', 'reason':
+                'Web search needs a Claude model, and none is configured. An administrator can add a Claude key in AI API keys.'}
+    state = provider_cooldown('anthropic') if not workspace_keys(workspace).get('anthropic') else None
+    notice = (f"Claude did not answer last time: {UNAVAILABLE_LABELS.get(state['reason'], 'Unavailable').lower()}. "
+              'Web search may fail until that is fixed.') if state else ''
+    return {'allowed': True, 'code': '', 'reason': '', 'notice': notice, 'providers': ['anthropic']}
 
 
 def role_for(user, workspace):
@@ -1352,7 +1384,9 @@ def send_conversation(request, row, workspace=None, on_delta=None):
         if not any(row['provider'] == selected_provider and row['model_id'] == selected_model for row in models):
             raise ValidationError({'model': 'Choose an available chat model.'})
         if selected_provider in ('auto', 'free') and str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on'):
-            selected_provider = 'anthropic'  # web search runs on Claude only; chat_candidates keeps it there
+            # Web search runs on Claude only: use the first Claude model ("auto"/"free" is not a Claude model name).
+            selected_provider = 'anthropic'
+            selected_model = next((row['model_id'] for row in pool if row['provider'] == 'anthropic'), '')
         from .ai_skills import resolve_skill, skill_prompt
         skill = None
         if request.data.get('skill_id'):
@@ -1361,7 +1395,7 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                 raise ValidationError({'skill_id': 'Unknown skill.'})
         use_web = str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on')
         if use_web:
-            status_row = web_search_status(request.user, pool)
+            status_row = web_search_status(request.user, pool, workspace)
             if not status_row['allowed']:
                 raise ValidationError({'web_search': status_row['reason']})
             if selected_provider != 'anthropic':

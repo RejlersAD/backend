@@ -84,6 +84,37 @@ def web_search_allowed(user):
     return bool((active_policy(user) or {}).get('allow_web_search'))
 
 
+def web_search_blocker(user):
+    """(code, reason) why the organization does not allow web search, for someone web_search_allowed() refused."""
+    from django.apps import apps
+    off = 'disabled', 'Web search needs Teams & Governance, which is switched off on this server.'
+    if not apps.is_installed('apps.enterprise'):
+        return off
+    from . import access as acl
+    if not acl.enterprise_enabled():
+        return off
+    org = acl.organization_for(user)
+    if not org:
+        return 'no_organization', 'Web search needs an organization, and your account is not linked to an active one.'
+    if acl.effective_edition(org) != 'enterprise':
+        if acl.edition_for(org).edition == 'enterprise':
+            return 'expired', ("Your organization's Enterprise edition has expired, so web search is paused. "
+                               'A platform administrator can renew it in Teams & Governance.')
+        return 'edition', ('Web search needs the Enterprise edition. A platform administrator can change the edition '
+                           'in Teams & Governance, then turn web search on.')
+    return 'policy', 'Web search is off for your organization. An admin can turn it on in Teams & Governance.'
+
+
+def forget_policy(org):
+    """Make a saved policy or edition apply to everyone in the organization now, not when the cache expires."""
+    from apps.rbac.models import UserProfile
+    try:
+        cache.delete_many([_policy_key(pk) for pk in
+                           UserProfile.objects.filter(organization=org).values_list('user_id', flat=True)])
+    except Exception:  # the cache still expires by itself within a minute
+        logger.exception('Enterprise policy cache could not be cleared.')
+
+
 # ---------------------------------------------------------------- session idle timeout
 def check_idle(user, background=False):
     """Raise AuthenticationFailed when the user has been inactive longer than the policy allows.
