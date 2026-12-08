@@ -353,6 +353,118 @@
           "optional": false
         }
       ]
+    },
+    "line_list_residue_yield": {
+      "separator": "-",
+      "fields": [
+        {
+          "key": "size",
+          "label": "LINE SIZE (IN)",
+          "regex": "\\d\\d",
+          "lookup": {},
+          "optional": true
+        },
+        {
+          "key": "unit",
+          "label": "UNIT",
+          "regex": "\\d\\d\\d\\d",
+          "lookup": {},
+          "optional": false
+        },
+        {
+          "key": "fluid_code",
+          "label": "FLUID",
+          "regex": "[A-Z0-9][A-Z0-9]",
+          "lookup": {
+            "AD": "AMINE DRAIN",
+            "AF": "ACID GAS FLARE",
+            "AY": "ACCIDENTAL OILY WATER SEWER",
+            "BA": "BOILER WATER BLOWDOWN",
+            "BD": "BLOWDOWN",
+            "CBD": "COLD BLOWDOWN",
+            "CC": "CLOSED CHEMICAL SEWER",
+            "CF": "COLD FLARE",
+            "CH": "CHEMICALS",
+            "CY": "ACID SEWER",
+            "DA": "DRY PROCESS AIR",
+            "DW": "DRINKING WATER",
+            "FC": "FRESH CAUSTIC",
+            "FCWR": "FRESH COOLING WATER RETURN",
+            "FCWS": "FRESH COOLING WATER SUPPLY",
+            "FG": "FUEL GAS",
+            "FL": "FLUSHING OIL",
+            "FLG": "FLUE GAS",
+            "FO": "REFINERY FUEL OIL",
+            "FS": "FOAMING SOLUTION",
+            "FW": "FIREWATER",
+            "HBW": "H.P. BOILER FEEDWATER",
+            "HC": "H.P. CONDENSATE",
+            "HD": "HYDROCARBON DRAIN",
+            "HF": "HIGH PRESSURE FLARE",
+            "HS": "H.P. STEAM",
+            "HY": "HYDROGEN",
+            "IA": "INSTRUMENT AIR",
+            "LBW": "L.P. BOILER FEEDWATER",
+            "LC": "L.P. CONDENSATE",
+            "LF": "LOW PRESSURE FLARE",
+            "LO": "LUBE OIL",
+            "LS": "L.P. STEAM",
+            "MBW": "M.P. BOILER FEEDWATER",
+            "MC": "M.P. CONDENSATE",
+            "MS": "M.P. STEAM",
+            "NG": "NATURAL GAS",
+            "NY": "SANITARY SEWER",
+            "P": "GENERAL PROCESS",
+            "PA": "PROCESS SERVICE AIR / COMBUSTION AIR",
+            "PC": "PURE CONDENSATE",
+            "PW": "PROCESS WATER",
+            "RC": "RECOVERED CONDENSATE",
+            "SC": "SPENT CAUSTIC",
+            "SWR": "SEAWATER RETURN",
+            "SWS": "SEAWATER SUPPLY",
+            "SWW": "SANITARY WASTE WATER",
+            "SWY": "SEAWATER DRAIN",
+            "SY": "OILY SEWER",
+            "TC": "TREATED CONDENSATE",
+            "TCWR": "TEMPERED COOLING WATER RETURN",
+            "TCWS": "TEMPERED COOLING WATER SUPPLY",
+            "TG": "TAIL GAS",
+            "TWW": "TREATED WASTE WATER",
+            "TY": "SLUDGE CONCENTRATE",
+            "UA": "SERVICE AIR",
+            "UN": "NITROGEN",
+            "UW": "UTILITY WATER",
+            "VA": "VENT GAS ATMOSPHERIC",
+            "WA": "SOUR WATER",
+            "WAD": "SOUR WATER DRAIN",
+            "WD": "DEMINERALIZED WATER",
+            "WW": "WASTE WATER",
+            "WY": "NON-OILY SEWER"
+          },
+          "optional": false
+        },
+        {
+          "key": "sequence_no",
+          "label": "LINE SEQUENCE NUMBER",
+          "regex": "\\d\\d\\d\\d",
+          "lookup": {},
+          "optional": false
+        },
+        {
+          "key": "piping_class",
+          "label": "MATERIAL CLASS",
+          "regex": "\\d\\d\\d\\d\\d[A-Z0-9][A-Z0-9]",
+          "lookup": {},
+          "optional": false
+        },
+        {
+          "key": "insulation",
+          "label": "INSUL CODE",
+          "regex": "[A-Z0-9]",
+          "lookup": {},
+          "optional": true
+        }
+      ]
     }
   }
 }

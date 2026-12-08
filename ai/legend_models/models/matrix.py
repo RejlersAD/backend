@@ -47,6 +47,24 @@ def parse_matrix(grid: SheetGrid) -> dict:
     return {'categories': categories, 'combos': combos}
 
 
+def holdout(matrix: dict, params: dict):
+    """(train combos, train labels, test combos, test labels): the sheet's combinations plus made-up invalid ones."""
+    from sklearn.model_selection import train_test_split
+
+    valid = sorted({combo for cats in matrix['combos'].values() for combo in cats.values()})
+    rng = random.Random(params.get('random_state', 42))
+    negatives = set()
+    while len(negatives) < int(len(valid) * float(params.get('negative_ratio', 2.0))):
+        cand = ''.join(rng.choices(string.ascii_uppercase, k=rng.randint(2, 4)))
+        if cand not in valid:
+            negatives.add(cand)
+    X_tr, X_ev, y_tr, y_ev = train_test_split(
+        valid + sorted(negatives), [1] * len(valid) + [0] * len(negatives),
+        test_size=float(params.get('eval_fraction', 0.25)),
+        random_state=params.get('random_state', 42), stratify=[1] * len(valid) + [0] * len(negatives))
+    return X_tr, y_tr, X_ev, y_ev
+
+
 class InstrumentMatrixModel(BaseLegendModel):
     format_type = config.FORMAT_MATRIX
 
@@ -57,26 +75,10 @@ class InstrumentMatrixModel(BaseLegendModel):
     def fit(self, grid: SheetGrid, params: dict) -> dict:
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.linear_model import LogisticRegression
-        from sklearn.model_selection import train_test_split
         from sklearn.pipeline import Pipeline
 
         self.matrix = parse_matrix(grid)
-        valid = sorted({combo for cats in self.matrix['combos'].values() for combo in cats.values()})
-        rng = random.Random(params.get('random_state', 42))
-
-        # synthetic negatives: random letter strings of matching length
-        negatives = set()
-        n_neg = int(len(valid) * float(params.get('negative_ratio', 2.0)))
-        while len(negatives) < n_neg:
-            cand = ''.join(rng.choices(string.ascii_uppercase, k=rng.randint(2, 4)))
-            if cand not in valid:
-                negatives.add(cand)
-
-        X = valid + sorted(negatives)
-        y = [1] * len(valid) + [0] * len(negatives)
-        X_tr, X_ev, y_tr, y_ev = train_test_split(
-            X, y, test_size=float(params.get('eval_fraction', 0.25)),
-            random_state=params.get('random_state', 42), stratify=y)
+        X_tr, y_tr, X_ev, y_ev = holdout(self.matrix, params)
 
         self.pipeline = Pipeline([
             ('tfidf', TfidfVectorizer(analyzer='char',
@@ -85,7 +87,7 @@ class InstrumentMatrixModel(BaseLegendModel):
         ])
         self.pipeline.fit(X_tr, y_tr)
         acc = float(self.pipeline.score(X_ev, y_ev))
-        return {'combo_accuracy': round(acc, 4), 'n_valid_combos': len(valid),
+        return {'combo_accuracy': round(acc, 4), 'n_valid_combos': sum(y_tr) + sum(y_ev),
                 'n_first_letters': len(self.matrix['combos'])}
 
     def predict_combo(self, letters: str) -> dict:

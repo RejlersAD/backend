@@ -1,14 +1,19 @@
 {
   "image_size": 32,
-  "augmentations": [
-    "orig",
-    "flip_h",
-    "rot_p10",
-    "rot_m10"
+  "features": "ink",
+  "angles": [
+    -10,
+    -5,
+    0,
+    5,
+    10
+  ],
+  "scales": [
+    1,
+    0.67
   ],
   "classifier": "knn",
-  "knn_k": 3,
+  "knn_k": 1,
   "knn_weights": "distance",
-  "distance": "cosine",
-  "eval_fraction": 0.3
+  "distance": "cosine"
 }

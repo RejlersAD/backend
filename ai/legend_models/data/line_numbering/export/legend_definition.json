@@ -41,8 +41,7 @@
         "TW": "TREATED WATER",
         "UA": "PLANT AIR",
         "UW": "UTILITY WATER",
-        "VG": "VENT GAS",
-        "XN": "XYLENE"
+        "VG": "VENT GAS"
       },
       "optional": false
     },

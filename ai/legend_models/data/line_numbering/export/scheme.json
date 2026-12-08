@@ -6,7 +6,8 @@
       "placeholder": "XX",
       "meaning": "PIPE SIZE",
       "field_key": "pipe_size",
-      "codes": {}
+      "codes": {},
+      "optional": false
     },
     {
       "placeholder": "XX",
@@ -41,21 +42,23 @@
         "TW": "TREATED WATER",
         "UA": "PLANT AIR",
         "UW": "UTILITY WATER",
-        "VG": "VENT GAS",
-        "XN": "XYLENE"
-      }
+        "VG": "VENT GAS"
+      },
+      "optional": false
     },
     {
       "placeholder": "XXXX",
       "meaning": "LINE CLASSIFICATION",
       "field_key": "line_classification",
-      "codes": {}
+      "codes": {},
+      "optional": false
     },
     {
       "placeholder": "XXXX",
       "meaning": "LINE NUMBER",
       "field_key": "line_number",
-      "codes": {}
+      "codes": {},
+      "optional": false
     },
     {
       "placeholder": "X",
@@ -66,7 +69,8 @@
         "H": "HEAT CONSERVATION",
         "P": "PERSONNEL  PROTECTION",
         "T": "TRACING"
-      }
+      },
+      "optional": false
     }
   ],
   "unmapped_sections": []

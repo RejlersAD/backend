@@ -20,6 +20,8 @@ DEFAULT_WORKBOOK = os.environ.get(
     str(REPO_ROOT / 'Documents' / 'Process' / 'Legends' / 'Legend_Phase1.xlsx'),
 )
 
+DEFAULT_WORKBOOKS = [DEFAULT_WORKBOOK, str(REPO_ROOT / 'Documents' / 'Process' / 'Legends' / 'LEGEND_PHASE2.xlsx')]
+
 # Directory where extracted per-sheet datasets and local model exports land.
 WORK_DIR = Path(os.environ.get('LEGEND_WORK_DIR', str(REPO_ROOT / 'ai' / 'legend_models' / 'data')))
 
@@ -120,12 +122,13 @@ MODEL_PARAMS = {
     },
     FORMAT_SYMBOLS: {
         'image_size': 32,               # px, grayscale square
-        'augmentations': ['orig', 'flip_h', 'rot_p10', 'rot_m10'],  # soft-coded augmentation set
+        'features': 'ink',              # compare the drawn lines only, wherever they sit in the picture
+        'angles': [-10, -5, 0, 5, 10],  # each symbol and its mirror image is learned at these angles
+        'scales': [1, 0.67],            # small print on a drawing has thinner, paler lines
         'classifier': 'knn',            # 'knn' | 'centroid'
-        'knn_k': 3,
+        'knn_k': 1,
         'knn_weights': 'distance',      # exact glyph must outvote near-duplicate augmentations
         'distance': 'cosine',
-        'eval_fraction': 0.3,
     },
     FORMAT_MATRIX: {
         'ngram_range': [1, 3],          # char n-grams over letter combinations
@@ -151,15 +154,76 @@ MODEL_PARAMS = {
 # classifier learns "size / fluid_code / serial / …" across every format.
 LEGENDS_DIR = REPO_ROOT / 'Documents' / 'Process' / 'Legends'
 
+# Line numbers that no legend workbook describes: 2"-2610-HD-1002-11051XR-E, or 2610-HD-1002-11051XR-E in the line list.
+# Parts: the project's Process_Line_List.xlsx columns. Fluid codes and class naming: piping material specification
+# 5652-SP-PU-001, Appendix 1 and section 3. 'patterns' are the forms a part takes (9 digit, A letter, X either).
+RESIDUE_YIELD_FLUIDS = {
+    'AD': 'AMINE DRAIN', 'AF': 'ACID GAS FLARE', 'AY': 'ACCIDENTAL OILY WATER SEWER', 'BA': 'BOILER WATER BLOWDOWN',
+    'BD': 'BLOWDOWN', 'CBD': 'COLD BLOWDOWN', 'CC': 'CLOSED CHEMICAL SEWER', 'CF': 'COLD FLARE', 'CH': 'CHEMICALS',
+    'CY': 'ACID SEWER', 'DA': 'DRY PROCESS AIR', 'DW': 'DRINKING WATER', 'FC': 'FRESH CAUSTIC',
+    'FCWR': 'FRESH COOLING WATER RETURN', 'FCWS': 'FRESH COOLING WATER SUPPLY', 'FG': 'FUEL GAS',
+    'FL': 'FLUSHING OIL', 'FLG': 'FLUE GAS', 'FO': 'REFINERY FUEL OIL', 'FS': 'FOAMING SOLUTION', 'FW': 'FIREWATER',
+    'HBW': 'H.P. BOILER FEEDWATER', 'HC': 'H.P. CONDENSATE', 'HD': 'HYDROCARBON DRAIN', 'HF': 'HIGH PRESSURE FLARE',
+    'HS': 'H.P. STEAM', 'HY': 'HYDROGEN', 'IA': 'INSTRUMENT AIR', 'LBW': 'L.P. BOILER FEEDWATER',
+    'LC': 'L.P. CONDENSATE', 'LF': 'LOW PRESSURE FLARE', 'LO': 'LUBE OIL', 'LS': 'L.P. STEAM',
+    'MBW': 'M.P. BOILER FEEDWATER', 'MC': 'M.P. CONDENSATE', 'MS': 'M.P. STEAM', 'NG': 'NATURAL GAS',
+    'NY': 'SANITARY SEWER', 'P': 'GENERAL PROCESS', 'PA': 'PROCESS SERVICE AIR / COMBUSTION AIR',
+    'PC': 'PURE CONDENSATE', 'PW': 'PROCESS WATER', 'RC': 'RECOVERED CONDENSATE', 'SC': 'SPENT CAUSTIC',
+    'SWR': 'SEAWATER RETURN', 'SWS': 'SEAWATER SUPPLY', 'SWW': 'SANITARY WASTE WATER', 'SWY': 'SEAWATER DRAIN',
+    'SY': 'OILY SEWER', 'TC': 'TREATED CONDENSATE', 'TCWR': 'TEMPERED COOLING WATER RETURN',
+    'TCWS': 'TEMPERED COOLING WATER SUPPLY', 'TG': 'TAIL GAS', 'TWW': 'TREATED WASTE WATER',
+    'TY': 'SLUDGE CONCENTRATE', 'UA': 'SERVICE AIR', 'UN': 'NITROGEN', 'UW': 'UTILITY WATER',
+    'VA': 'VENT GAS ATMOSPHERIC', 'WA': 'SOUR WATER', 'WAD': 'SOUR WATER DRAIN', 'WD': 'DEMINERALIZED WATER',
+    'WW': 'WASTE WATER', 'WY': 'NON-OILY SEWER',
+}
+RESIDUE_YIELD_LINES = {
+    'key': 'line_list_residue_yield',
+    'title': 'Residue Yield line numbers',
+    'separator': '-',
+    'example': 'XX-9999-AA-9999-99999AA-A',
+    'segments': [
+        {'field_key': 'size', 'meaning': 'LINE SIZE (IN)', 'placeholder': '99', 'patterns': ['9', '99', '9/9'],
+         'codes': {}, 'optional': True},
+        {'field_key': 'unit', 'meaning': 'UNIT', 'placeholder': '9999', 'codes': {}, 'optional': False},
+        {'field_key': 'fluid_code', 'meaning': 'FLUID', 'placeholder': 'AA', 'codes': RESIDUE_YIELD_FLUIDS,
+         'optional': False},
+        {'field_key': 'sequence_no', 'meaning': 'LINE SEQUENCE NUMBER', 'placeholder': '9999',
+         'patterns': ['999', '9999'], 'codes': {}, 'optional': False},
+        {'field_key': 'piping_class', 'meaning': 'MATERIAL CLASS', 'placeholder': '99999AA',
+         'patterns': ['99999AA', '99999AA', '99999A', '99999AAA', '9999A9A', '999A9', '999A9A'],
+         'codes': {}, 'optional': False},
+        {'field_key': 'insulation', 'meaning': 'INSUL CODE', 'placeholder': 'A', 'patterns': ['A', 'A', 'AA'],
+         'codes': {}, 'optional': True},
+    ],
+}
+
 COMBINED_MODELS = {
     # The "Line List" model — one model for every line-list format.
     'line_list': {
-        'description': 'Phase 1 (Line Numbering) + Phase 2 (Line Number, Line Number Seq 2) line-list schemes',
+        'description': 'Phase 1 (Line Numbering) + Phase 2 (Line Number, Line Number Seq 2) + Residue Yield line numbers',
         'sources': [
             {'workbook': LEGENDS_DIR / 'Legend_Phase1.xlsx', 'sheet': 'Line Numbering'},
             {'workbook': LEGENDS_DIR / 'LEGEND_PHASE2.xlsx', 'sheet': 'Line Number'},
             {'workbook': LEGENDS_DIR / 'LEGEND_PHASE2.xlsx', 'sheet': 'Line Number Seq 2'},
+            {'scheme': RESIDUE_YIELD_LINES},
         ],
+        'params': {
+            'synthetic_samples': 8000,
+            'context_window': 2,
+            # How real line numbers differ from the legend (shares of the training tags).
+            'variation': {
+                'sizes': ['1/2', '3/4', '1', '2', '3', '4', '6', '8', '10', '12', '14', '16', '18', '20', '24', '30', '36'],
+                'unknown_code': 0.2,
+                'short_class': 0.15,
+                'without_last': {'Line Numbering': 0.4},
+                'without_last_two': {'Line Number Seq 2': 0.25},
+                'without_first': {'Line Number': 0.2},
+                # 8"-41-SW-64541-B2AU16-V: the serial is all digits and the class has six characters
+                'patterns': {'Line Number': {'serial': ['99999'], 'piping_class': ['A9AA99', 'XXXXXX'],
+                                             'coating': ['A', 'AA']},
+                             'Line Number Seq 2': {'piping_class': ['9999'], 'sequence_no': ['999999', '99999']}},
+            },
+        },
         'field_map': {
             # Phase 1: XX-XX-XXXX-XXXX-X
             'Line Numbering': {
@@ -193,12 +257,24 @@ COMBINED_MODELS = {
     },
 }
 
+# ── Release gate (benchmark.py, orchestrate.py) ─────────────────────────────
+# minimum: lowest benchmark score a model needs to be @champion.
+# allowed_drop: how much any single check may fall against the model in use.
+GATES = {
+    FORMAT_NUMBERING: {'minimum': 0.95, 'allowed_drop': 0.01},
+    FORMAT_COMBINED: {'minimum': 0.95, 'allowed_drop': 0.01},
+    FORMAT_MATRIX: {'minimum': 0.90, 'allowed_drop': 0.01},
+    FORMAT_CODEBOOK: {'minimum': 0.90, 'allowed_drop': 0.01},
+    FORMAT_SYMBOLS: {'minimum': 0.85, 'allowed_drop': 0.15},
+}
+MIN_GAIN = 0.005                                # a new model must beat the current one by more than this
+IN_USE = {'line_list'}                          # models RADAI itself calls (apps/designiq/linelist_model_service.py)
+
 # ── MLflow naming (soft-coded) ──────────────────────────────────────────────
-EXPERIMENT_PREFIX = 'legend'                    # experiment per sheet: legend/<sheet_key>
-ORCHESTRATOR_EXPERIMENT = 'legend_orchestrator' # single meta-run tying all sheets together
-ROUTER_MODEL_NAME = 'legend_format_router'      # registered name of the format router model
+FLEET_EXPERIMENT = 'legend_fleet'               # one run per cycle, one nested run per model
 MODEL_NAME_TEMPLATE = 'legend_{sheet_key}'      # registered model name per sheet
-CHAMPION_ALIAS = 'champion'
+CHAMPION_ALIAS = 'champion'                     # approved for use
+CHALLENGER_ALIAS = 'challenger'                 # newest model that did not pass the gate
 EXPORT_DIRNAME = 'export'                       # artifact sub-path inside each run
 
 
@@ -217,10 +293,6 @@ def sheet_enabled(title: str) -> bool:
 
 def sheet_format_hint(title: str) -> str | None:
     return SHEET_REGISTRY.get(title, {}).get('format_hint')
-
-
-def experiment_name(key: str) -> str:
-    return f'{EXPERIMENT_PREFIX}/{key}'
 
 
 def model_name(key: str) -> str:
