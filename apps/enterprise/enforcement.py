@@ -68,13 +68,15 @@ def filter_chat_models(user, models):
     """Keep only models on the organization's approved list (an empty list approves all).
 
     Entries may be a bare model id ("claude-sonnet-4-6") or "provider:model" ("ollama:qwen3:8b").
+    "free" approves every free source: their models rotate, so they can't be listed one by one.
     Returns (models, restricted) where restricted is True when the policy removed any model.
     """
     allowed = set((active_policy(user) or {}).get('allowed_chat_models') or [])
     if not allowed:
         return models, False
     kept = [row for row in models
-            if row['model_id'] in allowed or f"{row['provider']}:{row['model_id']}" in allowed]
+            if row['model_id'] in allowed or f"{row['provider']}:{row['model_id']}" in allowed
+            or (row.get('free') and 'free' in allowed)]
     return kept, len(kept) < len(models)
 
 

@@ -647,7 +647,9 @@ class OrgModelsView(EnterpriseAPIView):
         real = [row for row in configured if row['provider'] in CLOUD_PROVIDERS]
         newest = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': row['label']}
                   for row in latest_chat_models(real)]
-        return Response({'models': merge_models(configured, newest)})
+        from apps.core.ai_free_chat import FREE_CHOICE, free_rows
+        free = [dict(FREE_CHOICE)] if free_rows(configured) else []  # one entry approves every free source
+        return Response({'models': free + merge_models(configured, newest)})
 
 
 class AuditLogExportView(EnterpriseAPIView):
