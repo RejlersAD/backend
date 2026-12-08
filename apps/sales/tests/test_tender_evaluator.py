@@ -5,8 +5,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from unittest.mock import patch
 from uuid import uuid4
 
-from apps.sales.evidence.tender_evaluator import build_tender_evaluation, CLARIFY
-from apps.sales.evidence.tender_facts import source_coverage
+from apps.sales.evidence.tender_evaluator import build_tender_evaluation, CLARIFY, EVALUATION_VERSION
+from apps.sales.evidence.tender_facts import source_coverage, decision_sources
 from apps.sales.evidence.rejlers_review import build_rejlers_review
 from apps.sales.tests.test_private_attachments import PrivateFixtures
 from apps.sales.tests.test_opportunity_workspace import CONFIG
@@ -341,3 +341,76 @@ class TenderFactsPipelineTests(PrivateFixtures, TestCase):
         self.assertEqual(evaluation['source_documents'][source_id]['provider'], 'radai')
         self.assertTrue(evaluation['source_documents'][source_id]['file_id'].startswith('radai-'))
         self.assertEqual(evaluation['capability_assessment']['assessment'], 'Unknown')
+
+    def test_refresh_without_new_files_rebuilds_only_the_decision(self):
+        from apps.sales.private_attachments import upload_private_file
+        from apps.sales.analysis_models import OpportunityAnalysis
+        from apps.sales import opportunity_analysis as analysis
+        import pymupdf
+        document = pymupdf.open()
+        document.new_page().insert_textbox((36, 36, 559, 806), SOW, fontsize=10)
+        content = document.tobytes()
+        document.close()
+        upload_private_file(self.opportunity, self.actor, 'tender',
+                            SimpleUploadedFile('Scope of Work.pdf', content, content_type='application/pdf'), uuid4())
+        analysis.request_analysis(self.opportunity, self.actor)
+        report = OpportunityAnalysis.objects.get(opportunity=self.opportunity)
+        for _ in range(12):
+            analysis.run_analysis_step(report.pk)
+            report.refresh_from_db()
+            if report.status in {'ready', 'partial', 'failed', 'blocked'}:
+                break
+        self.assertIn(report.status, {'ready', 'partial'}, report.error_code)
+        self.assertTrue(report.result['extraction_signature'])
+        # The stored decision is served as is; page loads do not rebuild it.
+        with patch.object(analysis, 'build_tender_evaluation', side_effect=AssertionError('rebuilt on load')):
+            stored = analysis.analysis_projection(self.opportunity, self.actor)
+        self.assertEqual(stored['result']['manager_review']['recommendation'], 'conditional_go')
+        # Refresh with no new or changed file: no file is re-read, nothing re-compiled.
+        with patch.object(analysis, '_extract_source', side_effect=AssertionError('file re-read')), \
+                patch.object(analysis, '_compile', side_effect=AssertionError('extraction recompiled')):
+            queued = analysis.request_analysis(self.opportunity, self.actor, retry=True)
+            self.assertEqual(queued['status'], 'queued')
+            self.assertEqual(queued['result']['manager_review']['recommendation'], 'conditional_go')
+            self.assertTrue(analysis.run_analysis_step(report.pk))
+        report.refresh_from_db()
+        self.assertIn(report.status, {'ready', 'partial'})
+        evaluation = report.result['manager_review']['tender_evaluation']
+        self.assertEqual(evaluation['evaluation_version'], EVALUATION_VERSION)
+
+
+class DecisionSourceTests(SimpleTestCase):
+    def source(self, name, text, source_id):
+        return {'source_name': name, 'source_id': source_id, 'chunks': [('Page 1', text)], 'extracted': []}
+
+    def test_reference_standards_do_not_supply_decision_facts(self):
+        standard = ('Scope:\nThis standard applies to all ADNOC Group companies and contractors.\n'
+                    'Deliverables:\nMonthly HSE statistics report.\n')
+        compiled = {'unified_evidence': {'selected': {}}, 'evidence_debug': [
+            self.source('02_Tender/Attachment 10 ADNOC HSE Requirements/HSE-GA-ST05 - Contractor HSE Management.pdf',
+                        standard, 1),
+            self.source('02_Tender/Doc/8. SOW - P14462/P14462-14-99-93-0601-1.pdf', SOW, 2),
+        ]}
+        result = build_tender_evaluation(FakeDeal(), compiled)
+        facts = result['opportunity_summary']['project_facts']
+        self.assertTrue(facts['scope'])
+        self.assertEqual({row['source_id'] for key in ('scope', 'deliverables') for row in facts[key]}, {2})
+        self.assertEqual(result['evidence_scope'], {'decision_sources': 1, 'all_sources': 2})
+        self.assertEqual(len(result['source_inventory']), 2)
+        self.assertEqual(result['decision']['recommendation'], 'CONDITIONAL_GO')
+
+    def test_all_sources_are_used_when_none_is_a_tender_document(self):
+        compiled = {'evidence_debug': [self.source('Notes.pdf', SOW, 1)]}
+        self.assertEqual(decision_sources(compiled['evidence_debug']), compiled['evidence_debug'])
+        self.assertEqual(build_tender_evaluation(FakeDeal(), compiled)['decision']['recommendation'],
+                         'CONDITIONAL_GO')
+
+    def test_form_placeholders_do_not_lead_a_fact(self):
+        text = 'Scope of Work: [Attached in ARIBA]\nScope of Work: Study and FEED for laboratory modifications.\n'
+        result = build_tender_evaluation(FakeDeal(), compiled_with(text))
+        self.assertEqual(first_value(result, 'scope'), 'Study and FEED for laboratory modifications.')
+
+    def test_many_reference_project_names_do_not_become_the_project_name(self):
+        text = SOW + ''.join(f'Project Name: Reference project {index}\n' for index in range(5))
+        result = build_tender_evaluation(FakeDeal(), compiled_with(text))
+        self.assertEqual(result['opportunity_summary']['project_name'], 'ADNOC L&S ERP Transformation')

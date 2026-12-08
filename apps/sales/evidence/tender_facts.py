@@ -1,6 +1,7 @@
 """Source-first tender facts; no internal capability or commercial assumptions."""
 import re
 from email.utils import parsedate_to_datetime
+from pathlib import PurePosixPath
 from zoneinfo import ZoneInfo
 
 from ..email_extraction import DATE_TOKEN, _date_value
@@ -44,6 +45,33 @@ HEADINGS = [(key, re.compile(r'^(?:\d+(?:\.\d+)*[.)]?\s+)?(?:'
             for key, label in LABELS.items()]
 INLINE = [(key, re.compile(r'^(?:' + label + r')\s*[:=]\s*(.+)$', re.I))
           for key, label in LABELS.items()]
+
+
+# A tender package attaches company-wide reference standards (HSE, QA/QC,
+# drafting rules, as-built drawings) that apply to every contract. Their text
+# does not state this opportunity's scope, deliverables or terms, and at volume
+# it buries the tender's own facts. Decision facts therefore come from the
+# opportunity's own tender documents and correspondence whenever any exist.
+DECISION_DOCUMENT = re.compile(
+    r'\b(?:rf[tpq]|itt|request\s+for\s+(?:tender|proposal|quotation)|invitation\s+to\s+tender|'
+    r'sow|scope|statement\s+of\s+work|terms\s+of\s+reference|tor|work\s+order|'
+    r'tender\s+bulletin|tb[-\s]?\d+|tq[-\s]?\d+|technical\s+quer(?:y|ies)|clarifications?|'
+    r'boq|bill\s+of\s+quantit(?:y|ies)|pricing|price\s+schedule|commercial\s+bid|'
+    r'evaluation\s+criteria|qualification|bid\s+submission)\b', re.I)
+
+
+def is_decision_source(source):
+    name = str(source.get('source_name') or '').replace('\\', '/')
+    if (source.get('provider') in {'email_intake', 'email_attachment'}
+            or name.casefold().endswith(('.msg', '.eml'))):
+        return True
+    # The file name, or the folder holding it (e.g. "8. SOW - P14462/P14462-14-99-93-0601-1.pdf").
+    return any(DECISION_DOCUMENT.search(part) for part in PurePosixPath(name).parts[-2:])
+
+
+def decision_sources(diagnostics):
+    focused = [source for source in diagnostics if is_decision_source(source)]
+    return focused or list(diagnostics)
 
 
 def source_facts(diagnostics):
@@ -152,44 +180,101 @@ def source_facts(diagnostics):
                                          r'[A-Za-z0-9 &/()+-]*(?:Transformation|Program|Project)', line)):
                     add('project_name', line, raw.strip(), source, location)
             flush()
+    # Labelled values first; form placeholders ("[To be Advised in ARIBA]") and
+    # bare cross-references ("As specified in Appendix-4") last, so the leading
+    # fact states the requirement itself. Nothing is discarded.
     for rows in facts.values():
-        rows.sort(key=lambda item: item['matched_rule'] != 'section_or_label')
+        rows.sort(key=lambda item: (_is_placeholder_value(item['value']) or bool(CROSS_REFERENCE.match(item['value'])),
+                                    item['matched_rule'] != 'section_or_label'))
     return facts
+
+
+CROSS_REFERENCE = re.compile(r'^\W*(?:as\s+(?:specified|per|stated|detailed)|attached|refer(?:\s+to)?|see)\b', re.I)
+
+
+def _is_placeholder_value(value):
+    """Detect form-field placeholders, legal boilerplate, and non-substantive text.
+
+    These values are not real contradictory signals — they are template text,
+    form-field prompts, or standard clauses repeated across reference documents
+    (HSE standards, quality specs, etc.). Treating them as conflicting evidence
+    would block a valid tender analysis on noise rather than substance.
+    """
+    v = value.strip()
+    if not v:
+        return True
+    lv = v.casefold()
+    # Form-field placeholders and known non-values
+    placeholders = {
+        'tbd', 'tbc', 'n/a', 'na', 'none', 'not available', 'not provided',
+        'unknown', 'to be advised', 'to be advised in ariba', 'as per ariba',
+        'the name of the project', 'name of the project', 'to be determined',
+        'to be confirmed', 'not specified', 'not stated',
+    }
+    if lv in placeholders:
+        return True
+    # Bracketed placeholders like [To be Advised in ARIBA], [As Per ARIBA]
+    if re.fullmatch(r'\s*\[.*\]\s*', v):
+        return True
+    # Generic legal boilerplate: long sentences about juridical persons, wages,
+    # natural persons employing workers — repeated across HSE reference docs.
+    if len(v) > 100 and any(term in lv for term in
+                            ('juridical', 'natural person', 'employing one or more workers',
+                             'in return for a wage')):
+        return True
+    return False
 
 
 def fact_diagnostics(facts, diagnostics):
     incomplete = any(source.get('parse_status') in {'partial', 'failed', 'blocked'}
                      for source in diagnostics)
-    scalar = {'project_name', 'client', 'contract_type', 'commercial_model', 'payment_terms',
-              'submission_details', 'clarification_deadline'}
+    # Scalar fields whose genuine contradictions block a conditional recommendation.
+    # Reference-document noise is removed before this function is called, so
+    # conflicting identity values in decision sources still require review.
+    # submission_details and clarification_deadline are frequently
+    # populated with non-date text from reference documents (procedures,
+    # checklists, standards) that happen to match the label pattern; they are
+    # reported as clarifications, not as blockers.
+    scalar = {'project_name', 'client', 'contract_type', 'commercial_model', 'payment_terms'}
     rows = []
     for key, values in facts.items():
-        distinct = {re.sub(r'\s+', ' ', item['value']).casefold() for item in values}
+        # Only substantive values count toward contradiction detection.
+        # Placeholder/boilerplate text from reference documents must not
+        # masquerade as conflicting evidence.
+        substantive = [item for item in values if not _is_placeholder_value(item['value'])]
+        distinct = {re.sub(r'\s+', ' ', item['value']).casefold() for item in substantive}
         if key == 'client' and len(distinct) == 2:
             short, long = sorted(distinct, key=len)
             if long.startswith(short + ' (') and long.endswith(')'):
                 distinct = {short}
         if key in {'submission_details', 'clarification_deadline'}:
-            distinct = {_date_value(match[0]) or match[0] for item in values
-                        for match in re.finditer(DATE_TOKEN, item['value'], re.I)} or distinct
+            # Only valid, normalized dates count as distinct evidence.
+            # Invalid dates (e.g. '30-99-92') must not masquerade as conflicting deadlines.
+            dates = set()
+            for item in substantive:
+                for match in re.finditer(DATE_TOKEN, item['value'], re.I):
+                    dv = _date_value(match[0])
+                    if dv:
+                        dates.add(dv)
+            distinct = dates or distinct
         contradictory = key in scalar and len(distinct) > 1
         if contradictory:
             for item in values:
                 item['verification_status'] = 'Conflicting Evidence'
                 item['status'] = 'manual_review_required'
         reason = ('Contradictory source values require review.' if contradictory else
-                  'Source evidence located in the tender document.' if values else
+                  'Source evidence located in the tender document.' if substantive else
                   'Source extraction is incomplete; retry or review the document before asking the client.' if incomplete else
                   'No supported source evidence found for this field.')
         rows.append({'field': key.replace('_', ' ').title(), 'key': key,
-                     'status': 'Clarification Required' if contradictory or not values else 'Extracted',
-                     'evidence_found': bool(values), 'reason': reason,
-                     'value': '; '.join(item['value'] for item in values),
-                     'source': '; '.join(dict.fromkeys(item['source_file'] for item in values)),
+                     'status': 'Clarification Required' if contradictory or not substantive else 'Extracted',
+                     'evidence_found': bool(substantive), 'reason': reason,
+                     'value': '; '.join(item['value'] for item in values[:40]),
+                     'source': '; '.join(dict.fromkeys(item['source_file'] for item in values[:40])),
                      'confidence': values[0]['confidence'] if values else 0,
                      'verification_status': 'Conflicting Evidence' if contradictory else
-                     'Source Confirmed' if values else 'Pending Verification',
-                     'contradictory': contradictory, 'incomplete': incomplete and not values})
+                     'Source Confirmed' if substantive else 'Pending Verification',
+                     'contradictory': contradictory, 'incomplete': incomplete and not substantive})
     return rows
 
 

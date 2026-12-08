@@ -431,6 +431,11 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
                            'citations': [item['id'] for item in rows]})
         return {'blocks': blocks, 'cited': {item['id'] for item in items}, 'findings': [] if items else [
             finding('ERROR', 'SECTION_NOT_DRAFTED', f'{label}: the approved standard text is missing')]}
+    if part.get('mode') == 'qualification':
+        # Approved Rejlers qualification statement layout, with or without AI.
+        from .qualification_statement import draft_qualification
+
+        return draft_qualification(part, pool, standard, facts, config, reviewer_note)
     if author.get('mode') == 'deterministic':
         # No AI: approved standard text and quoted tender clauses only (DEC-TP-001).
         from .deterministic_authoring import draft_part_deterministic
@@ -545,7 +550,14 @@ def draft_section(section, pool, standard, facts, config, reviewer_note='', prev
         for part, future in futures:
             outcomes.append((part, future.result()))
     for part, outcome in outcomes:
-        blocks.append({'type': 'part', 'text': part['heading']})
+        # A company form may put lines above its heading and style the heading itself
+        # (the qualification statement: RFT title and number, then a centred black heading).
+        blocks.extend(outcome.get('lead_blocks') or [])
+        style = part.get('heading_style') or {}
+        blocks.append({'type': 'part', 'text': part['heading'],
+                       **({'align': style['align']} if style.get('align') else {}),
+                       **({'runs': [{'text': part['heading'], 'bold': True, 'color': style['color']}]}
+                          if style.get('color') else {})})
         kept = previous.get(part['heading']) if outcome.get('provider_failed') else None
         if outcome.get('provider_failed'):
             ai_failed += 1
@@ -584,6 +596,8 @@ def proposal_facts(quote, pool, config, version):
     facts = {
         'quote_ref': deal.deal_code, 'client': quote.client.company_name, 'tender_title': deal.deal_name,
         'company': config['company']['name'], 'revision': revision,
+        # The bid's own planned duration (opportunity record); never read from the tender.
+        'project_duration_months': deal.project_duration_months,
         'date': today.strftime('%d %B %Y'),
         'revision_line': f'REV {revision}, {_ordinal(today.day)} {today.strftime("%B %Y").upper()}',
     }
@@ -834,8 +848,14 @@ def validate_section_blocks(original, edited, generated=False):
                 raise ValidationError({'blocks': f'{label}: cell formatting refers to a missing cell.'})
             if formatted_cells:
                 record['cell_runs'] = formatted_cells
+            if source is not None:   # a company form's table layout is kept through edits
+                for key in ('caption_rows', 'header_fill', 'header_align', 'column_shares'):
+                    if key in source:
+                        record[key] = source[key]
         if runs:
             record['runs'] = runs
+        if kind == 'paragraph' and source is not None and source.get('anchor') == 'page_bottom':
+            record['anchor'] = 'page_bottom'   # a form's fixed signature area is kept through edits
         _paragraph_format(block, record, label)
         if kind != 'heading':
             if generated:

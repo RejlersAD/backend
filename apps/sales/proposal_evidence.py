@@ -10,6 +10,7 @@ Evidence uploaded before this layout stays in the Internal folder and is still e
 """
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 
@@ -197,10 +198,61 @@ def folder_evidence(deal, section_key):
             and not str(upload.source_path or '').startswith((EVIDENCE_PREFIX, PDF_MARK))]
 
 
-def evidence_uploads(deal, section_keys):
+OFFICE_EXTENSIONS = {'.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx', '.rtf', '.odt', '.odp', '.ods'}
+
+
+def _base_name(name):
+    """'FEED Experience List .pptx' -> 'feed experience list' (case and spacing ignored)."""
+    return ' '.join(Path(str(name or '')).stem.split()).casefold()
+
+
+# A PDF saved under the Office file's Windows short (8.3) name: 'ORGCHA~1.DOC.pdf' for
+# 'Org. Chart Q-101505.docx'. Prefix: the name's first characters, spaces and dots removed.
+SHORT_NAME_PDF = re.compile(r'^(?P<prefix>[A-Z0-9_\-$!#%&@^`{}\']{1,6})~\d{1,6}\.(?P<ext>[A-Z]{3})\.pdf$', re.I)
+_SHORT_NAME_DROPPED = re.compile(r'[\s.]')
+
+
+def _short_name_key(name):
+    """('ORGCHARTQ-101505', 'DOC') for 'Org. Chart Q-101505.docx': the parts an 8.3 name keeps."""
+    path = Path(str(name or ''))
+    return _SHORT_NAME_DROPPED.sub('', path.stem).upper(), path.suffix[1:4].upper()
+
+
+def without_office_duplicates(uploads):
+    """(printed, skipped): an Office file is skipped only when the same section also holds its PDF:
+    a PDF with the same base file name ('Experience.pptx' + 'Experience.pdf'), or one saved under
+    the Office file's Windows short name ('ORGCHA~1.DOC.pdf'), when exactly one Office file in
+    the section fits that short name. Every other file is kept."""
+    uploads = list(uploads)
+    office = [upload for upload in uploads if Path(upload.name).suffix.lower() in OFFICE_EXTENSIONS]
+    pdfs = [upload for upload in uploads if Path(upload.name).suffix.lower() == '.pdf']
+    pdf_names = {_base_name(upload.name) for upload in pdfs}
+    duplicates = {id(upload) for upload in office if _base_name(upload.name) in pdf_names}
+    for pdf in pdfs:
+        match = SHORT_NAME_PDF.match(Path(pdf.name).name)
+        if not match:
+            continue
+        prefix, extension = match.group('prefix').upper(), match.group('ext').upper()
+        fits = [upload for upload in office
+                if _short_name_key(upload.name)[1] == extension and _short_name_key(upload.name)[0].startswith(prefix)]
+        if len(fits) == 1:   # ambiguous short names leave every file in place
+            duplicates.add(id(fits[0]))
+    printed = [upload for upload in uploads if id(upload) not in duplicates]
+    skipped = [upload for upload in uploads if id(upload) in duplicates]
+    return printed, skipped
+
+
+def evidence_uploads(deal, section_keys, skipped=None):
     """Current evidence documents per section, for a build: uploaded in the section, then those
-    uploaded straight into its topic folders."""
-    return {key: list(_uploads(deal, key)) + folder_evidence(deal, key) for key in section_keys}
+    uploaded straight into its topic folders. An Office file whose PDF version is also there is
+    left out (the PDF is printed); pass `skipped` (a dict) to receive those per section."""
+    result = {}
+    for key in section_keys:
+        printed, duplicates = without_office_duplicates(list(_uploads(deal, key)) + folder_evidence(deal, key))
+        result[key] = printed
+        if duplicates and skipped is not None:
+            skipped[key] = duplicates
+    return result
 
 
 def covering_letter(deal):

@@ -117,9 +117,9 @@ def _date_value(value):
     return None
 
 
-def _columns(sheet):
+def _columns(sheet, row=HEADER_ROW):
     headers = {}
-    for col, cell in enumerate(sheet[HEADER_ROW], 1):
+    for col, cell in enumerate(sheet[row], 1):
         if cell.value is not None:
             headers.setdefault(_normal(cell.value), []).append(col)
     return headers
@@ -138,7 +138,15 @@ def _forecast(workbook, formulas, rows, warnings):
         warnings.append({'sheet': name, 'code': 'optional_sheet_missing'})
         return {'matched': 0, 'unmatched': [], 'review_rows': []}
     sheet, source = workbook[name], formulas[name]
-    headers = _columns(sheet)
+    identity_labels = ('Project ID', 'Project Sub ID', 'Project Title')
+    header_rows = []
+    for row in (HEADER_ROW, HEADER_ROW + 1):
+        candidate = _columns(sheet, row)
+        if all(len(candidate.get(_normal(label), [])) == 1 for label in identity_labels):
+            header_rows.append((row, candidate))
+    if len(header_rows) != 1:
+        raise ValueError('Delivery Rolling Forecast must contain one identity header row at row 7 or 8.')
+    forecast_header_row, headers = header_rows[0]
     mapping = {key: _single(headers, label) for key, label in (
         ('project_code', 'Project ID'), ('subproject_code', 'Project Sub ID'), ('title', 'Project Title'))}
     identities = {(r['project_code'], r['subproject_code']): r for r in rows}
@@ -158,17 +166,17 @@ def _forecast(workbook, formulas, rows, warnings):
     for index, (start, metric) in enumerate(anchors):
         end = anchors[index + 1][0] if index + 1 < len(anchors) else sheet.max_column + 1
         for col in range(start, end):
-            period = _date_value(sheet.cell(HEADER_ROW, col).value)
+            period = _date_value(sheet.cell(forecast_header_row, col).value)
             # Later sections (EDDR / overclaim) have their own meaning; the
             # manhours block ends at the first nonempty non-date header.
-            if metric == 'manhours' and col > start and sheet.cell(HEADER_ROW, col).value and not period:
+            if metric == 'manhours' and col > start and sheet.cell(forecast_header_row, col).value and not period:
                 break
             if period:
                 period_columns.append((col, metric, period))
     if len({(metric, period) for _, metric, period in period_columns}) != len(period_columns):
         raise ValueError('Delivery Rolling Forecast contains duplicate dated columns for a metric.')
     matched, unmatched, review, seen = 0, [], [], set()
-    for number in range(HEADER_ROW + 1, sheet.max_row + 1):
+    for number in range(forecast_header_row + 1, sheet.max_row + 1):
         code = _text(sheet.cell(number, mapping['project_code']).value)
         sub = _text(sheet.cell(number, mapping['subproject_code']).value)
         title = _text(sheet.cell(number, mapping['title']).value)
@@ -179,13 +187,13 @@ def _forecast(workbook, formulas, rows, warnings):
                            'title': title, 'reason': 'incomplete_forecast_identity'})
             continue
         identity = (code, sub)
-        if identity in seen:
-            raise ValueError(f'Duplicate forecast project/subproject identity at row {number}.')
-        seen.add(identity)
         target = identities.get(identity)
         if target is None:
             unmatched.append({'source_row': number, 'project_code': code, 'subproject_code': sub, 'title': title})
             continue
+        if identity in seen:
+            raise ValueError(f'Duplicate forecast project/subproject identity at row {number}.')
+        seen.add(identity)
         forecast = []
         warning_start = len(warnings)
         for col, metric, period in period_columns:
