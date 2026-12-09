@@ -149,3 +149,26 @@ def dispatch_proposal_builds():
 def build_technical_proposal(job_id):
     from .proposal_engine_service import run_build_job
     return run_build_job(job_id)
+
+
+@shared_task(ignore_result=True, soft_time_limit=30, time_limit=45)
+def dispatch_planning_setups():
+    """Re-dispatch due tender-to-Planning setups (DEC-TP-002); SQL rows are the source of truth."""
+    from .planning_setup import due_setup_ids
+    dispatched, started = 0, monotonic()
+    for job_id in due_setup_ids():
+        if monotonic() - started >= 20:
+            break
+        try:
+            setup_planning_from_tender.delay(str(job_id))
+            dispatched += 1
+        except Exception:
+            break  # rows remain due for the next Beat tick
+    return {'dispatched': dispatched}
+
+
+@shared_task(ignore_result=True, acks_late=True, reject_on_worker_lost=True,
+             soft_time_limit=1500, time_limit=1740)   # copying up to 200 tender files
+def setup_planning_from_tender(job_id):
+    from .planning_setup import run_setup
+    return run_setup(job_id)

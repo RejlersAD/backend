@@ -1731,6 +1731,14 @@ class QuoteViewSet(viewsets.ModelViewSet):
             raise ValidationError({'detail': 'The plan uses the saved source selection only.'})
         return Response(preview_plan(request.user, pk), headers={'Cache-Control': 'no-store, private'})
 
+    @action(detail=True, methods=['get'], url_path='workspace/tender-scope')
+    def technical_proposal_workspace_tender_scope(self, request, pk=None):
+        """Persisted tender scope of the proposal (DEC-TP-002): latest in full, plus history."""
+        from .tender_scope import scope_projection
+        if request.query_params:
+            raise ValidationError({'detail': 'The tender scope takes no parameters.'})
+        return Response(scope_projection(request.user, pk), headers={'Cache-Control': 'no-store, private'})
+
     @action(detail=True, methods=['get'], url_path=r'workspace/jobs/(?P<job_id>[^/]+)')
     def technical_proposal_workspace_job(self, request, pk=None, job_id=None):
         """Standard build job status; `latest` returns the proposal's most recent job."""
@@ -2050,12 +2058,27 @@ class QuoteViewSet(viewsets.ModelViewSet):
             description=f'Quote sent to client - Total: {quote.total_amount} {quote.currency}',
             performed_by=request.user
         )
-        
+
+        # DEC-TP-002 Phase 2: freeze the connected plan as BL0-BID. Best effort under a
+        # savepoint, so a Planning problem never blocks or rolls back the submission.
+        from .planning_setup import record_bid_plan_snapshot
+        snapshot, snapshot_reason = None, 'failed'
+        try:
+            with transaction.atomic():
+                snapshot, snapshot_reason = record_bid_plan_snapshot(quote, request.user)
+        except Exception:
+            logger.exception('BL0-BID snapshot failed for proposal %s', quote.pk)
+        if snapshot is not None or snapshot_reason == 'failed':
+            _audit(quote.deal, request.user, 'bid_plan_snapshot_recorded' if snapshot else 'bid_plan_snapshot_failed',
+                   data={'proposal_id': str(quote.id), 'snapshot_id': str(snapshot.pk) if snapshot else None,
+                         'reason': snapshot_reason})
+
         return Response({
             'success': True,
             'quote_id': str(quote.id),
             'status': quote.status,
-            'sent_date': quote.sent_date
+            'sent_date': quote.sent_date,
+            'bid_plan_snapshot': {'id': str(snapshot.pk) if snapshot else None, 'status': snapshot_reason},
         })
     
     @action(detail=True, methods=['post'])

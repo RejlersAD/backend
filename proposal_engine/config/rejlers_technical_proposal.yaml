@@ -45,6 +45,14 @@ letter:
     - "{validity_sentence} We hope this proposal meets all your requirements and look forward to receiving your feedback."
     - "Yours sincerely,"
 
+qualification_statement:
+  # Approved wording and table layout of the Q-101505 Rev 0 Qualification Statement.
+  intro: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT, except for the following qualifications:"
+  intro_none: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT."
+  columns: [No., Ref. No., Qualification, Justification]
+  widths: [8, 24, 44, 24]
+  none: None
+
 facts:
   rft_number:
     {
@@ -70,6 +78,14 @@ facts:
     {
       pattern: 'valid(?:ity)?[^.]{0,60}?\b(\d{2,3})\s*(?:\(\w[\w\s-]*\)\s*)?(?:calendar\s+)?days',
       label: Offer validity,
+      bulletin_overrides: true,
+    }
+  # The overall completion period the tender sets (DEC-TP-002): one duration that the proposal
+  # and Planning must agree with (DURATION_MISMATCH). A Tender Bulletin may change it.
+  completion_period:
+    {
+      pattern: '(?:\b(?:completion|contract|project|overall|total|execution)\s+(?:period|duration|time|schedule)|\bduration\s+of\s+the\s+(?:contract|works?|services|project|assignment)|\bschedule\s+shall\s+not\s+exceed)[^.]{0,80}?\b(\d{1,4}\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(?:days|weeks|months))\b',
+      label: Completion period,
       bulletin_overrides: true,
     }
 

@@ -90,3 +90,42 @@ class ProposalBuildJob(models.Model):
                 name='sales_proposal_build_active_uq',
             ),
         ]
+
+
+class QuoteTenderScope(models.Model):
+    """The tender as a generation understood it, persisted per proposal (DEC-TP-002).
+
+    Immutable and append-only: facts with provenance, completion period, scope packages,
+    disciplines, drafted deliverables and requirement counts, with the build's frozen
+    source selection. One row per distinct content (`scope_hash`); other modules (Planning)
+    read the latest row instead of a proposal version.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    quote = models.ForeignKey('sales.Quote', on_delete=models.CASCADE, related_name='tender_scopes')
+    version = models.PositiveIntegerField()
+    scope_hash = models.CharField(max_length=64)
+    source_snapshot = models.CharField(max_length=64, blank=True)
+    source_keys = models.JSONField(default=list)
+    content = models.JSONField()
+    build_job = models.ForeignKey(
+        ProposalBuildJob, null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
+    proposal_version = models.ForeignKey(
+        QuoteTechnicalProposalVersion, null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='tender_scopes_created',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-version']
+        constraints = [
+            models.UniqueConstraint(fields=['quote', 'version'], name='sales_tender_scope_version_uq'),
+            models.UniqueConstraint(fields=['quote', 'scope_hash'], name='sales_tender_scope_hash_uq'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError('A tender scope is immutable; record a new one.')
+        return super().save(*args, **kwargs)
