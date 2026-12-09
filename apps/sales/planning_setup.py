@@ -55,14 +55,14 @@ CATEGORIES = (('mdr', re.compile(r'\bmdr\b|master deliverable', re.I)),
 
 def queue_setup(quote, actor, scope):
     """Commit a setup job for a newly recorded scope (inside the caller's transaction), or None."""
-    from .bid_preparation import TENDER_SCOPE_ORIGIN
+    from .bid_preparation import AUTOMATIC_ORIGINS
     from .models import BidPreparation, PlanningSetupJob
 
     deal = quote.deal
     if deal.bid_decision not in GO_DECISIONS or deal.stage not in ACTIVE_STAGES:
         return None
     row = BidPreparation.objects.filter(opportunity=deal).first()
-    if row is not None and (row.source_basis or {}).get('origin') != TENDER_SCOPE_ORIGIN:
+    if row is not None and (row.source_basis or {}).get('origin') not in AUTOMATIC_ORIGINS:
         return None   # connected by hand: the reviewer's plan is never changed automatically
     job = PlanningSetupJob.objects.create(quote=quote, tender_scope=scope, requested_by=actor)
     transaction.on_commit(lambda: _dispatch(job.pk))
@@ -123,7 +123,7 @@ def _detail(error):
 
 def run_setup(job_id):
     """Claim and run one setup job. Safe to call repeatedly (lease, idempotent connection and copies)."""
-    from .bid_preparation import PreparationConflict, TENDER_SCOPE_ORIGIN, _adapter, connect_from_tender_scope
+    from .bid_preparation import AUTOMATIC_ORIGINS, PreparationConflict, _adapter, connect_from_tender_scope
     from .models import BidPreparation, Quote
 
     job = _claim(job_id)
@@ -140,7 +140,7 @@ def run_setup(job_id):
         created = row is None
         if created:
             row = connect_from_tender_scope(deal.pk, actor, scope)
-        elif (row.source_basis or {}).get('origin') != TENDER_SCOPE_ORIGIN:
+        elif (row.source_basis or {}).get('origin') not in AUTOMATIC_ORIGINS:
             return _finish(job, 'skipped', 'manually_connected',
                            message='A Planning project was connected by hand; it is not changed automatically.')
         project = _adapter().require_project(actor, deal, row.planning_project_id, write=True)

@@ -363,6 +363,82 @@ def connect_from_tender_scope(deal_id, actor, scope):
     return preparation
 
 
+GO_DECISION_ORIGIN = 'go_decision'
+# Connections the system made itself; tender-scope setup may add files to these, never to a
+# Planning project that a reviewer connected by hand.
+AUTOMATIC_ORIGINS = frozenset({TENDER_SCOPE_ORIGIN, GO_DECISION_ORIGIN})
+
+
+@transaction.atomic
+def connect_at_go_decision(deal_id, actor):
+    """Create and connect the Planning project when a Go decision is recorded (DEC-TP-002 amendment).
+
+    Same rules as a reviewer's "create" connection, checked for `actor` (the decision maker).
+    Only when the opportunity states its duration: otherwise nothing is created here and the
+    tender-scope setup connects the project later from the tender completion period.
+    Returns (BidPreparation or None, outcome); raises PermissionDenied or PreparationConflict.
+    """
+    from uuid import NAMESPACE_URL, uuid5
+
+    actor = _actor(actor, lock=True)
+    deal = _deal(deal_id, actor, write=True, lock=True)
+    if BidPreparation.objects.filter(opportunity=deal).exists():
+        return None, 'already_connected'
+    if not (deal.project_duration_months and deal.project_duration_months > 0):
+        return None, 'duration_unknown'
+    _require_connection_scope(deal, actor)
+    if not client_permits_proposal_preparation(deal.client):
+        raise PermissionDenied('This client is not currently permitted for new proposals.')
+    if not _allowed_to_connect(deal, actor):
+        raise PermissionDenied('An approved Go decision, an active proposal stage and opportunity update access '
+                               'are required.')
+    if not all(module_action_allowed(actor, 'planning_package', action) for action in ('read', 'create')):
+        raise PermissionDenied('You do not have access to create a Planning workspace.')
+    decided_at = deal.bid_decided_at.isoformat() if deal.bid_decided_at else ''
+    request_id = uuid5(NAMESPACE_URL, f'radai-go-decision:{deal.pk}:{decided_at}')
+    request_hash = digest({'deal_id': str(deal.pk), 'origin': GO_DECISION_ORIGIN, 'decided_at': decided_at})
+    prior = _prior(actor, request_id, 'connect', request_hash)
+    if prior:
+        return prior.preparation, 'replayed'
+    project = _create_project(actor, deal, {})
+    preparation = BidPreparation.objects.create(
+        opportunity=deal, planning_project=project, created_by=actor,
+        reason=f'Created at the {deal.get_bid_decision_display()} decision (DEC-TP-002 amendment)', source_basis={
+            'duration_months': str(project.duration_months), 'duration_basis': 'opportunity',
+            'opportunity_name': deal.deal_name, 'opportunity_updated_at': deal.updated_at.isoformat(),
+            'client_id': str(deal.client_id), 'origin': GO_DECISION_ORIGIN, 'bid_decision': deal.bid_decision})
+    BidPreparationCommand.objects.create(actor=actor, request_id=request_id, action='connect',
+                                         request_hash=request_hash, preparation=preparation)
+    _audit(deal, actor, 'bid_preparation_connected', reason=preparation.reason,
+           data={'preparation_id': str(preparation.pk), 'planning_project_id': str(project.pk),
+                 'mode': GO_DECISION_ORIGIN})
+    return preparation, 'created'
+
+
+def link_enterprise_project(opportunity, project, actor):
+    """At award conversion, attach the opportunity's Planning project to the new enterprise Project.
+
+    Returns the linked PlanningProject, or None when there is nothing to link (no connected,
+    active Planning project, or it already belongs to an enterprise project).
+    """
+    from apps.planning_intelligence.services.audit import record_event
+    from apps.planning_intelligence.models import PlanningProject
+
+    row = BidPreparation.objects.filter(opportunity=opportunity).first()
+    if row is None:
+        return None
+    planning = PlanningProject.objects.select_for_update().filter(pk=row.planning_project_id, is_deleted=False).first()
+    if planning is None or planning.enterprise_project_id:
+        return None
+    if PlanningProject.objects.filter(enterprise_project=project).exists():
+        return None
+    planning.enterprise_project = project
+    planning.save(update_fields=['enterprise_project', 'updated_at'])
+    record_event(project=planning, actor=actor, action='enterprise_project.linked', entity=planning,
+                 after={'enterprise_project_id': project.pk, 'source_opportunity': opportunity.deal_code})
+    return planning
+
+
 def _source(quote, actor, technical_id, *, lock=False):
     preparation, project = _connection(quote.deal, actor, lock=lock)
     if not preparation:

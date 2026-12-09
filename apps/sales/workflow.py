@@ -227,7 +227,29 @@ def record_bid_decision(opportunity, actor, decision, reason='', expected_decisi
             'decision_authority': decision_authority,
         },
     )
+    if decision in {'bid', 'conditional_bid'}:
+        _connect_planning_at_go(opportunity, actor)
     return opportunity
+
+
+def _connect_planning_at_go(opportunity, actor):
+    """Connect the Planning project at a Go decision; never blocks or rolls back the decision."""
+    from rest_framework.exceptions import APIException
+    from .bid_preparation import connect_at_go_decision
+
+    try:
+        with transaction.atomic():
+            row, outcome = connect_at_go_decision(opportunity.pk, actor)
+    except PermissionDenied:
+        row, outcome = None, 'not_permitted'
+    except (ValidationError, APIException):
+        row, outcome = None, 'not_eligible'
+    except Exception:
+        logging.getLogger(__name__).exception('Planning connection at Go decision failed for %s', opportunity.pk)
+        row, outcome = None, 'failed'
+    if row is None and outcome != 'already_connected':
+        _audit(opportunity, actor, 'bid_preparation_auto_skipped',
+               data={'trigger': 'go_decision', 'reason': outcome})
 
 
 @transaction.atomic
@@ -509,8 +531,11 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
     handover.project = project
     handover.status = 'closed'
     handover.save(update_fields=['project', 'status', 'updated_at'])
+    from .bid_preparation import link_enterprise_project
+    planning = link_enterprise_project(opportunity, project, actor)
     _audit(opportunity, actor, 'project_converted', from_stage=old, to_stage='converted', data={
         'project_id': project.id, 'project_code': project.code,
+        'planning_project_id': planning.pk if planning else None,
     })
     return opportunity, project, True
 
