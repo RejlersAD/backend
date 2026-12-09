@@ -341,7 +341,8 @@ class BidDecisionAccessTests(TestCase):
         }, format='json')
         self.assertEqual(second.status_code, 400, second.data)
         self.assert_decided('bid', 'proposal')
-        self.assertEqual(OpportunityAuditEvent.objects.filter(opportunity=self.deal).count(), 1)
+        # A Go also records its Planning connection outcome; the stale request adds no decision audit.
+        self.assertEqual(OpportunityAuditEvent.objects.filter(opportunity=self.deal, event_type='bid_decision').count(), 1)
 
     def test_audit_failure_rolls_back_the_bid_decision(self):
         # Fail persistence, not the imported helper: a lazily loaded domain

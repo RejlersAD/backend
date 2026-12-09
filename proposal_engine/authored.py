@@ -107,6 +107,9 @@ def _write_runs(paragraph, text, runs=None, *, upper=False, bold=None, size=None
 def _format(paragraph, block):
     if block and block.get('align') in ALIGNMENT:
         paragraph.alignment = ALIGNMENT[block['align']]
+    for key in ('space_before', 'space_after'):   # points; set by template layouts, e.g. the signature block
+        if block and isinstance(block.get(key), (int, float)):
+            setattr(paragraph.paragraph_format, key, Pt(block[key]))
     indent = (block or {}).get('indent') or {}
     if indent:
         paragraph.paragraph_format.left_indent = Pt(indent.get('left') or 0)
@@ -270,8 +273,9 @@ def _column_widths(document, columns, rows, width):
     return [Emu(value) for value in widths]
 
 
-def _fix_widths(table, widths):
-    """Fixed layout with grid and cell widths: LibreOffice and Word both honour the grid."""
+def _fix_widths(table, widths, merged_rows=0):
+    """Fixed layout with grid and cell widths: LibreOffice and Word both honour the grid.
+    The first `merged_rows` rows are one cell spanning the full width."""
     properties = table._tbl.tblPr
     layout = properties.find(qn('w:tblLayout'))
     if layout is None:
@@ -280,7 +284,10 @@ def _fix_widths(table, widths):
     layout.set(qn('w:type'), 'fixed')
     for column, width in zip(table.columns, widths):
         column.width = width
-    for row in table.rows:
+    for index, row in enumerate(table.rows):
+        if index < merged_rows:
+            row.cells[0].width = Emu(sum(int(width) for width in widths))
+            continue
         for cell, width in zip(row.cells, widths):
             cell.width = width
 
@@ -302,8 +309,12 @@ def _cell_text(cell, text, bold=False, runs=None):
 
 
 def _table(document, columns, rows, block=None):
+    """`banner` ([[label, value]…]) adds full-width rows above the header (the qualification
+    tables' RFT No / RFT Title); `widths` are column shares in percent; `header_shade: False`
+    keeps the header row white and centred, as in Q-101505 Rev 0."""
     block = block or {}
     header = block.get('header', True) is not False
+    banner = [line for line in block.get('banner') or [] if isinstance(line, (list, tuple)) and len(line) == 2]
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
     width = max([len(columns)] + [len(row) for row in rows]) or 1
     # Full-width rows above the column header (e.g. "RFT No: ..." / "RFT Title: ..."), as in the
@@ -348,6 +359,8 @@ def write_blocks(document, blocks, *, numbered):
     for block in blocks:
         kind = block.get('type')
         intro = {key: block[key] for key in ('runs', 'align', 'indent') if key in block}
+        if kind == 'part' and block.get('hidden'):
+            continue   # the part carries its own title (e.g. the Qualification Statement)
         if kind == 'part':
             _heading(document, block['text'], 1, numbered, block if block.get('runs') or block.get('align') else None)
         elif kind == 'heading':

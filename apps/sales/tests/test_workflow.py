@@ -126,7 +126,10 @@ class OpportunityWorkflowTests(TestCase):
         self.assertTrue(Estimate.objects.filter(
             project=project, kind='awarded', status='approved', total_amount=Decimal('1235000'),
         ).exists())
-        self.assertEqual(OpportunityAuditEvent.objects.filter(opportunity=self.opportunity).count(), 8)
+        # 8 lifecycle events, plus the Planning connection outcome recorded at the Go decision.
+        events = OpportunityAuditEvent.objects.filter(opportunity=self.opportunity)
+        self.assertEqual(events.count(), 9)
+        self.assertEqual(events.filter(event_type__in={'bid_preparation_connected', 'bid_preparation_auto_skipped'}).count(), 1)
 
     def test_qualification_reports_missing_gate_fields(self):
         incomplete = Deal.objects.create(

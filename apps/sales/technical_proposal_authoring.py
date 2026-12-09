@@ -42,6 +42,14 @@ PACKAGE_SCHEMA = {
         'open_points': _LIST,
     },
 }
+_QUALIFICATION = {'type': 'array', 'items': {
+    'type': 'object', 'additionalProperties': False,
+    'required': ['reference', 'qualification', 'justification', 'citations'],
+    'properties': {'reference': _TEXT, 'qualification': _TEXT, 'justification': _TEXT, 'citations': _LIST}}}
+QUALIFICATION_SCHEMA = {
+    'type': 'object', 'additionalProperties': False, 'required': ['technical', 'commercial', 'open_points'],
+    'properties': {'technical': _QUALIFICATION, 'commercial': _QUALIFICATION, 'open_points': _LIST},
+}
 MAX_PACKAGES = 15
 # Primary tender documents (what the proposal answers); standards/specifications are background only.
 TENDER_SOURCE = re.compile(r'request for tender|\brft\b|scope of work|\bsow\b|terms of reference|\btor\b|bulletin|'
@@ -513,6 +521,40 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
     return {'blocks': blocks, 'cited': cited, 'findings': findings}
 
 
+def _draft_qualifications(part, pool, standard, facts, config, reviewer_note, style):
+    """The Qualification Statement in the Q-101505 Rev 0 layout; the writer supplies only the
+    technical and commercial qualification items, each citing the tender excerpt that causes it.
+    Without the AI writer (deterministic mode) the tables say None and Sales completes them."""
+    from proposal_engine.qualifications import normalise_items, qualification_blocks
+
+    label = part['heading']
+    if config['author'].get('mode') == 'deterministic':
+        return {'blocks': qualification_blocks(facts, config), 'cited': set(), 'findings': [
+            finding('WARN', 'OPEN_POINT', f'{label}: qualifications are not drafted without the AI writer; '
+                                          f'enter any technical or commercial qualifications')]}
+    excerpts = select_excerpts(part, pool, standard, config['author']['excerpt_budget_bytes'])
+    if not excerpts:
+        return {'blocks': qualification_blocks(facts, config), 'cited': set(), 'findings': []}
+    result = _call(_payload(facts, part, excerpts, reviewer_note), QUALIFICATION_SCHEMA,
+                   f"{style}\n{part['guidance']}")
+    if result.get('status') != 'completed':
+        return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
+                'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',
+                f"{label}: could not be drafted ({result.get('error_code') or 'provider unavailable'})")]}
+    allowed = {item['id'] for item in excerpts}
+    proposal = result.get('proposal') or {}
+    technical, dropped_technical = normalise_items(proposal.get('technical'), allowed)
+    commercial, dropped_commercial = normalise_items(proposal.get('commercial'), allowed)
+    findings = []
+    if dropped_technical + dropped_commercial:
+        findings.append(finding('WARN', 'UNSUPPORTED_STATEMENT_REMOVED',
+                                f'{label}: {dropped_technical + dropped_commercial} qualification(s) without a '
+                                f'tender source were removed'))
+    findings.extend(_open_points(label, proposal.get('open_points')))
+    cited = {c for item in technical + commercial for c in item['citations']}
+    return {'blocks': qualification_blocks(facts, config, technical, commercial), 'cited': cited, 'findings': findings}
+
+
 def _previous_parts(blocks):
     """Split a stored section's blocks into {part heading: [blocks after the part marker]}."""
     parts, current = {}, None
@@ -665,6 +707,7 @@ _FONT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 \-]{0,62}$')
 _COLOR = re.compile(r'^#[0-9A-Fa-f]{6}$')
 _ALIGN = ('left', 'center', 'right', 'justify')
 _RUN_KEYS = {'text', 'bold', 'italic', 'underline', 'strike', 'font', 'size', 'color', 'highlight'}
+LAYOUT_KEYS = ('banner', 'widths', 'header_shade', 'space_before', 'space_after')
 
 
 def _edit_text(value, field, limit, required=True):
