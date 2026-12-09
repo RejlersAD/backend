@@ -303,6 +303,66 @@ def _create_project(actor, deal, data):
     return project
 
 
+TENDER_SCOPE_ORIGIN = 'tender_scope'
+DAYS_PER_MONTH = Decimal('30.4375')
+
+
+@transaction.atomic
+def connect_from_tender_scope(deal_id, actor, scope):
+    """Create and connect a Planning project from a recorded tender scope (DEC-TP-002 Phase 2).
+
+    The same rules as a reviewer's "create" connection, checked for `actor`: approved Go decision,
+    active proposal stage, permitted client, one known organization and Planning create access.
+    The duration is the opportunity's, else the tender's completion period. Idempotent per scope.
+    Returns the BidPreparation; raises PermissionDenied, ValidationError or PreparationConflict.
+    """
+    from uuid import NAMESPACE_URL, uuid5
+
+    actor = _actor(actor, lock=True)
+    deal = _deal(deal_id, actor, write=True, lock=True)
+    _require_connection_scope(deal, actor)
+    if not client_permits_proposal_preparation(deal.client):
+        raise PermissionDenied('This client is not currently permitted for new proposals.')
+    if not _allowed_to_connect(deal, actor):
+        raise PermissionDenied('An approved Go decision, an active proposal stage and opportunity update access '
+                               'are required.')
+    if not all(module_action_allowed(actor, 'planning_package', action) for action in ('read', 'create')):
+        raise PermissionDenied('You do not have access to create a Planning workspace.')
+    request_id = uuid5(NAMESPACE_URL, f'radai-planning-setup:{scope.pk}')
+    request_hash = digest({'deal_id': str(deal.pk), 'tender_scope': str(scope.pk), 'scope_hash': scope.scope_hash})
+    prior = _prior(actor, request_id, 'connect', request_hash)
+    if prior:
+        return prior.preparation
+    if BidPreparation.objects.filter(opportunity=deal).exists():
+        raise PreparationConflict('This opportunity already has a preparation workspace.')
+    known = deal.project_duration_months if deal.project_duration_months and deal.project_duration_months > 0 else None
+    data = {}
+    if not known:
+        days = (scope.content.get('completion_period') or {}).get('days')
+        if not days:
+            raise ValidationError({'duration_months': 'Neither the opportunity nor the tender states the duration.'})
+        data['duration_months'] = str((Decimal(days) / DAYS_PER_MONTH).quantize(Decimal('0.0001')))
+    project = _create_project(actor, deal, data)
+    packages = [item['title'] for item in scope.content.get('scope_packages') or [] if item.get('title')]
+    if not project.scope_summary and packages:
+        project.scope_summary = ('Scope packages: ' + '; '.join(packages))[:4000]
+        project.save(update_fields=['scope_summary'])
+    preparation = BidPreparation.objects.create(
+        opportunity=deal, planning_project=project, created_by=actor,
+        reason=f'Created from tender scope {scope.version} (DEC-TP-002)', source_basis={
+            'duration_months': str(project.duration_months),
+            'duration_basis': 'opportunity' if known else 'tender_completion_period',
+            'opportunity_name': deal.deal_name, 'opportunity_updated_at': deal.updated_at.isoformat(),
+            'client_id': str(deal.client_id), 'origin': TENDER_SCOPE_ORIGIN, 'tender_scope_id': str(scope.pk),
+            'tender_scope_version': scope.version, 'scope_hash': scope.scope_hash})
+    BidPreparationCommand.objects.create(actor=actor, request_id=request_id, action='connect',
+                                         request_hash=request_hash, preparation=preparation)
+    _audit(deal, actor, 'bid_preparation_connected', reason=preparation.reason,
+           data={'preparation_id': str(preparation.pk), 'planning_project_id': str(project.pk),
+                 'mode': TENDER_SCOPE_ORIGIN, 'tender_scope_version': scope.version})
+    return preparation
+
+
 def _source(quote, actor, technical_id, *, lock=False):
     preparation, project = _connection(quote.deal, actor, lock=lock)
     if not preparation:

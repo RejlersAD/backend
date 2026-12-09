@@ -734,7 +734,8 @@ SALES_WORKSPACE_MAX_UPLOAD_BYTES = config('SALES_WORKSPACE_MAX_UPLOAD_BYTES', de
 SALES_WORKSPACE_MAX_DOWNLOAD_BYTES = config('SALES_WORKSPACE_MAX_DOWNLOAD_BYTES', default=0, cast=int)
 # Technical proposal builder (DEC-TP-001): 'legacy' keeps the 16-section composer;
 # 'standard' builds the company-standard binder with backend/proposal_engine.
-SALES_PROPOSAL_ENGINE = config('SALES_PROPOSAL_ENGINE', default='standard')  # DEC-TP-001; 'legacy' keeps the previous builder
+# DEC-TP-001: the previous builder stays the default; an environment opts in with 'standard'.
+SALES_PROPOSAL_ENGINE = config('SALES_PROPOSAL_ENGINE', default='legacy')
 SALES_PROPOSAL_STANDARD_CONFIG = config('SALES_PROPOSAL_STANDARD_CONFIG', default='')  # '' = bundled standard
 SALES_PROPOSAL_CONVERTER = config('SALES_PROPOSAL_CONVERTER', default='auto')  # auto | office | libreoffice
 # Per-file limit inside imported ZIPs; 0 keeps the built-in 32 MiB default.
@@ -1283,6 +1284,10 @@ CELERY_BEAT_SCHEDULE['sales-opportunity-zip-imports'] = {
 }
 CELERY_BEAT_SCHEDULE['sales-proposal-builds'] = {
     'task': 'apps.sales.tasks.dispatch_proposal_builds',
+    'schedule': 30.0, 'options': {'expires': 30},
+}
+CELERY_BEAT_SCHEDULE['sales-planning-setups'] = {   # DEC-TP-002 Phase 2
+    'task': 'apps.sales.tasks.dispatch_planning_setups',
     'schedule': 30.0, 'options': {'expires': 30},
 }
 
