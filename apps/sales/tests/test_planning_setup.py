@@ -52,7 +52,10 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
         fees = self.upload('Schedule of Fees.xlsx')
         commercial = self.upload('Scope of Work pricing.xlsx', folder='commercial')
         remote = self.upload('Addendum 1.pdf', provider='sharepoint')
-        scope = self.scope([rft, mdr, fees, commercial, remote])
+        # Pricing inside the RFT folder is excluded even though "RFT" marks a tender source.
+        rft_pricing = self.upload('02_Tender/02_RFT/Doc313450091/RFT/PricingSchedule_Th-F.pdf')
+        unpriced_sof = self.upload('RFT Unpriced SoF.docx')
+        scope = self.scope([rft, mdr, fees, commercial, remote, rft_pricing, unpriced_sof])
 
         job = queue_setup(self.quote, self.actor, scope)
         result = run_setup(job.pk)

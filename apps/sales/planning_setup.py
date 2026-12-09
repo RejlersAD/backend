@@ -42,6 +42,9 @@ TENDER_FOLDERS = {'tender', 'correspondence'}
 # Schedule and deliverable lists are primary planning inputs too; a schedule of fees/rates is pricing.
 PLANNING_INPUT = re.compile(r'deliverable|\bmdr\b|\beddr\b|document register|milestone|timeline|'
                             r'(?<!of )\bschedule\b(?!\s+of\s+(?:fees|rates|prices))', re.I)
+# Pricing is never copied to Planning (DEC-TP-002 item 3), even inside an RFT folder:
+# "PricingSchedule_Th-F.pdf", "Unpriced SoF.docx", "Schedule of Rates.xlsx".
+PRICING = re.compile(r'pric(?:e|es|ed|ing)|\bfees?\b|schedule[\s_-]*of[\s_-]*rates|(?<![a-z])sof(?![a-z])', re.I)
 CATEGORIES = (('mdr', re.compile(r'\bmdr\b|master deliverable', re.I)),
               ('eddr', re.compile(r'\beddr\b|deliverable|document register', re.I)),
               ('schedule_requirements', re.compile(r'schedule|milestone|timeline', re.I)),
@@ -169,6 +172,8 @@ def is_primary_tender_file(upload):
     if upload.folder_key not in TENDER_FOLDERS:
         return False
     text = f'{upload.source_path or ""} {upload.name}'
+    if PRICING.search(text):
+        return False
     return bool(TENDER_SOURCE.search(text) or PLANNING_INPUT.search(text))
 
 
