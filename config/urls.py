@@ -273,21 +273,24 @@ urlpatterns.extend([
 # no-ops whenever DEBUG=False regardless of what triggered the call. Using
 # django.views.static.serve directly bypasses that shortcut's restriction.
 #
-# V-05: private document prefixes that already have an authenticated,
-# authorized retrieval endpoint are never served by this public route.
-PRIVATE_MEDIA_PREFIXES = (
-    'profile_documents/',  # /api/v1/rbac/profile-documents/<id>/content/
-)
-
-
+# V-05: sensitive document stores (apps.core.private_media) are served only
+# with a valid, unexpired signature for that exact path. Signatures are issued
+# by SignedFileSystemStorage.url() from record-scoped APIs — the local
+# equivalent of private S3 objects with presigned URLs.
 def serve_public_media(request, path, document_root=None, show_indexes=False):
-    import posixpath
     from django.http import Http404
     from django.views.static import serve
-    normalized = posixpath.normpath(path.replace('\\', '/')).lstrip('/').lower() + '/'
-    if normalized.startswith(PRIVATE_MEDIA_PREFIXES):
+    from apps.core.private_media import is_private, normalize, signature_valid
+    private = is_private(path) or is_private(path + '/')
+    if private and not (is_private(path) and signature_valid(
+            normalize(path), request.GET.get('exp'), request.GET.get('sig'))):
         raise Http404()
-    return serve(request, path, document_root=document_root, show_indexes=show_indexes)
+    response = serve(request, path, document_root=document_root, show_indexes=show_indexes)
+    if private:
+        response['Cache-Control'] = 'private, max-age=600'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Referrer-Policy'] = 'no-referrer'
+    return response
 
 
 from urllib.parse import urlsplit

@@ -70,7 +70,9 @@ class PayrollEmployeeSerializer(serializers.ModelSerializer):
                         from config.storage_backends import ProfilePhotoStorage
                         url = ProfilePhotoStorage().url(employee.photo_file_path)
                     else:
-                        url = f"{settings.MEDIA_URL.rstrip('/')}/{employee.photo_file_path.lstrip('/')}"
+                        # Storage URL (signed for private photo paths, V-05).
+                        from django.core.files.storage import default_storage
+                        url = default_storage.url(employee.photo_file_path)
                     request = self.context.get('request')
                     return request.build_absolute_uri(url) if request and not url.startswith('http') else url
                 except Exception:

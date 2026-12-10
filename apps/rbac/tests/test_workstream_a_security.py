@@ -237,6 +237,169 @@ class PrivateMediaTests(TestCase):
             response = client.get(f'/media/{path}')
             self.assertEqual(response.status_code, 404, path)
 
+    def test_private_stores_need_valid_unexpired_signature(self):
+        import time
+        import uuid
+        from urllib.parse import urlsplit
+        from django.core.files.base import ContentFile
+        from django.core.files.storage import default_storage
+        from apps.core.private_media import SignedFileSystemStorage, is_private, signed_query
+
+        from django.core.files.storage import storages
+        self.assertIsInstance(storages['default'], SignedFileSystemStorage)
+        for prefix in ('leave_attachments/', 'crs_documents/', 'crs/', 'site_visits/', 'invoice_tracker/',
+                       'invoices/', 'enquiry_attachments/', 'procurement/', 'project-control/',
+                       'employee_photos/', 'profile_photos/', 'avatars/', 'profile_documents/'):
+            self.assertTrue(is_private(f'{prefix}x.pdf'), prefix)
+        token = uuid.uuid4().hex
+        private_name = default_storage.save(f'leave_attachments/wsa-{token}.txt', ContentFile(b'private'))
+        other_name = default_storage.save(f'leave_attachments/wsa-other-{token}.txt', ContentFile(b'other'))
+        public_name = default_storage.save(f'wsa_public_test/{token}.txt', ContentFile(b'public'))
+        client = APIClient()
+        try:
+            signed = default_storage.url(private_name)
+            parts = urlsplit(signed)
+            self.assertIn('sig=', parts.query)
+            ok = client.get(f'{parts.path}?{parts.query}')
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(b''.join(ok.streaming_content), b'private')
+            self.assertEqual(ok['X-Content-Type-Options'], 'nosniff')
+            self.assertEqual(client.get(parts.path).status_code, 404)  # unsigned
+            self.assertEqual(client.get(f'{parts.path}?{parts.query[:-4]}beef').status_code, 404)  # tampered
+            other_path = urlsplit(default_storage.url(other_name)).path
+            self.assertEqual(client.get(f'{other_path}?{parts.query}').status_code, 404)  # another file
+            expired = signed_query(private_name, now=time.time() - 30 * 24 * 3600)
+            self.assertEqual(client.get(f'{parts.path}?{expired}').status_code, 404)  # expired
+            self.assertEqual(client.get(urlsplit(default_storage.url(public_name)).path).status_code, 200)
+        finally:
+            for name in (private_name, other_name, public_name):
+                default_storage.delete(name)
+
+
+class InstrumentIndexOwnershipTests(TestCase):
+    """Instrument Index results and workbook belong to the user who ran the extraction."""
+
+    def test_only_owner_can_poll_or_download(self):
+        import uuid
+        from django.core.cache import cache
+        from apps.pid_analysis.instrument_index_views import _bind_owner
+        from apps.pid_analysis.tasks import II_RESULT_CACHE_KEY_FMT
+
+        owner, other = make_user('ii_owner'), make_user('ii_other')
+        for user in (owner, other):
+            grant(user, 'instrument_index', ('read', 'create', 'export'))
+        upload_id = str(uuid.uuid4())
+        _bind_owner(upload_id, owner)
+        cache.set(f'instrument_index_excel_{upload_id}', b'PK-xlsx', 60)
+        cache.set(II_RESULT_CACHE_KEY_FMT.format(upload_id=upload_id), {'status': 'completed'}, 60)
+        download = f'/api/v1/pid/instrument-index/download-excel/{upload_id}/'
+        status_url = f'/api/v1/pid/instrument-index/status/{upload_id}/'
+        api = APIClient()
+        self.assertIn(api.get(download).status_code, (401, 403))
+        self.assertIn(api.post('/api/v1/pid/instrument-index/analyze/', {}).status_code, (401, 403))
+        api.force_authenticate(other)
+        self.assertEqual(api.get(download).status_code, 404)
+        self.assertEqual(api.get(status_url).status_code, 404)
+        api.force_authenticate(owner)
+        self.assertEqual(api.get(download).status_code, 200)
+        self.assertEqual(api.get(status_url).status_code, 200)
+
+
+class DashboardDisclosureTests(TestCase):
+    """recent_activity items follow the source module grant; statistics endpoint works."""
+
+    def test_recent_activity_hides_ungranted_sources(self):
+        import sys
+        import types
+        from types import SimpleNamespace
+
+        class Rows(list):
+            def order_by(self, *args):
+                return self
+
+        run = SimpleNamespace(id=7, user_id=None, feature_name='pid_upload', status='ok',
+                              timestamp=timezone.now(), execution_time=None)
+        fake = types.ModuleType('apps.mlflow_integration.models')
+        fake.FeatureUsage = SimpleNamespace(objects=SimpleNamespace(filter=lambda **kwargs: Rows([run])))
+        package = types.ModuleType('apps.mlflow_integration')
+        package.models = fake
+        plain, admin = make_user('ra_plain'), make_user('ra_admin')
+        grant(admin, 'admin_dashboard', ('read',))
+        api = APIClient()
+        with patch.dict(sys.modules, {'apps.mlflow_integration': package, 'apps.mlflow_integration.models': fake}):
+            api.force_authenticate(plain)
+            response = api.get('/api/v1/activity/recent/', {'limit': 'x'})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data['results'], [])
+            api.force_authenticate(admin)
+            items = api.get('/api/v1/activity/recent/').data['results']
+        self.assertEqual([item['id'] for item in items], ['feature_7'])
+
+    def test_activity_statistics_uses_success_field(self):
+        user = make_user('stat_user')
+        SystemActivity.objects.create(activity_type='login', user=user, description='ok', success=True)
+        SystemActivity.objects.create(activity_type='login', user=user, description='bad', success=False)
+        api = APIClient()
+        api.force_authenticate(user)
+        response = api.get('/api/v1/activity/activities/statistics/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['by_status'], {'success': 1, 'failure': 1})
+        self.assertEqual(response.data['active_users'], 0)
+
+
+class SessionCredentialRemediationTests(TestCase):
+    """Historical raw session keys: identify, invalidate, transform, verify."""
+
+    def test_sync_from_production_never_copies_session_tables(self):
+        from apps.timesheet.management.commands.sync_from_production import SYNC_TABLE_CONFIG
+        self.assertNotIn('django_session', SYNC_TABLE_CONFIG)
+        self.assertNotIn('user_session', SYNC_TABLE_CONFIG)
+
+    def test_procedure_invalidates_and_irreversibly_transforms(self):
+        from io import StringIO
+        from django.conf import settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.core.management import call_command
+
+        from django.contrib.auth import get_user
+        from django.test import RequestFactory
+
+        def session_user(key):
+            request = RequestFactory().get('/')
+            request.session = SessionStore(session_key=key)
+            return get_user(request)
+
+        staff = make_user('rem_staff', is_staff=True, is_superuser=True)
+        self.client.force_login(staff)
+        raw_key = self.client.cookies[settings.SESSION_COOKIE_NAME].value
+        exposed = UserSession.objects.create(
+            user=staff, session_key=raw_key, ip_address='10.1.1.1', user_agent='synthetic',
+            expires_at=timezone.now() + timedelta(hours=1))
+        modern = session_for(staff, 'other-raw')
+        self.assertEqual(session_user(raw_key).pk, staff.pk)  # the exposed key logs in
+
+        out = StringIO()
+        call_command('remediate_session_credentials', stdout=out)  # dry run
+        self.assertIn('raw session keys: 1', out.getvalue())
+        self.assertNotIn(raw_key, out.getvalue())
+        exposed.refresh_from_db()
+        self.assertEqual(exposed.session_key, raw_key)
+
+        out = StringIO()
+        call_command('remediate_session_credentials', '--apply', stdout=out)
+        self.assertNotIn(raw_key, out.getvalue())
+        exposed.refresh_from_db()
+        modern_key = modern.session_key
+        modern.refresh_from_db()
+        self.assertTrue(exposed.session_key.startswith('revoked:'))
+        self.assertNotIn(raw_key, exposed.session_key)
+        self.assertFalse(exposed.is_active)
+        self.assertEqual((exposed.user_id, exposed.ip_address), (staff.pk, '10.1.1.1'))  # audit kept
+        self.assertEqual(modern.session_key, modern_key)  # fingerprints untouched
+        self.assertFalse(SessionStore().exists(raw_key))
+        # The captured cookie no longer authenticates.
+        self.assertFalse(session_user(raw_key).is_authenticated)
+
 
 class HealthEndpointTests(TestCase):
     """V-06: public health is minimal; diagnostics are administrator-only."""

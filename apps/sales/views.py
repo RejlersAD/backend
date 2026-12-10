@@ -1224,8 +1224,9 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         from django.http import FileResponse
         import io
         from django.conf import settings
+        stream = io.BytesIO(pdf_bytes)
         response = FileResponse(
-            io.BytesIO(pdf_bytes),
+            stream,
             content_type='application/pdf',
             as_attachment=False,
             filename=f"{deal.deal_code}-{letter.letter_type}.pdf"
@@ -1233,9 +1234,11 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         if request.method == 'HEAD':
             # Gunicorn streams FileResponse's iterator even on HEAD. Sending
             # PDF bytes after these headers breaks the development HTTP proxy.
+            # Close only the in-memory stream: HttpResponse.close() would fire
+            # request_finished mid-request and drop the DB connection.
             from django.http import HttpResponse
             headers = dict(response.items())
-            response.close()
+            stream.close()
             response = HttpResponse(headers=headers)
         # This authenticated PDF is embedded by the configured frontend origin.
         # X-Frame-Options: SAMEORIGIN would block that cross-origin iframe.

@@ -134,23 +134,17 @@ class SystemActivityViewSet(viewsets.ReadOnlyModelViewSet):
         )
         
         # By status
-        by_status = dict(
-            activities_24h.values('status')
-            .annotate(count=Count('id'))
-            .values_list('status', 'count')
-        )
-        
+        # SystemActivity records outcome as the boolean `success` field.
+        success_count = activities_24h.filter(success=True).count()
+        failure_count = activities_24h.filter(success=False).count()
+        by_status = {'success': success_count, 'failure': failure_count}
+
         # Success rate
-        total_with_status = activities_24h.filter(
-            status__in=['success', 'failure']
-        ).count()
-        success_count = activities_24h.filter(status='success').count()
+        total_with_status = success_count + failure_count
         success_rate = (success_count / total_with_status * 100) if total_with_status > 0 else 100.0
         
-        # Average duration
-        avg_duration = activities_24h.filter(
-            details__has_key='duration'
-        ).aggregate(Avg('details__duration'))['details__duration__avg'] or 0
+        # Average duration (model field; Avg over a JSON key is not valid SQL)
+        avg_duration = activities_24h.aggregate(avg=Avg('duration_ms'))['avg'] or 0
         
         # Active users
         sessions = UserSession.objects.filter(is_active=True)
