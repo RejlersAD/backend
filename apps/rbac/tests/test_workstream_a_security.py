@@ -271,6 +271,19 @@ class PrivateMediaTests(TestCase):
             expired = signed_query(private_name, now=time.time() - 30 * 24 * 3600)
             self.assertEqual(client.get(f'{parts.path}?{expired}').status_code, 404)  # expired
             self.assertEqual(client.get(urlsplit(default_storage.url(public_name)).path).status_code, 200)
+            # Traversal, case and encoding variants cannot reach a private file unsigned.
+            base = parts.path.split('leave_attachments/')[0]
+            leaf = private_name.split('/', 1)[1]
+            for variant in (f'wsa_public_test/../leave_attachments/{leaf}', f'./leave_attachments/{leaf}',
+                            f'leave_attachments//{leaf}', f'LEAVE_ATTACHMENTS/{leaf}',
+                            f'leave%5Fattachments/{leaf}', f'wsa_public_test/%2e%2e/leave_attachments/{leaf}'):
+                self.assertEqual(client.get(f'{base}{variant}').status_code, 404, variant)
+            # Outside MEDIA_ROOT: Django safe_join refuses (SuspiciousFileOperation -> 400).
+            self.assertIn(client.get(f'{base}../config/settings.py').status_code, (400, 404))
+            # A correctly keyed signature is still refused past the maximum lifetime.
+            from apps.core.private_media import _signature
+            far = int(time.time()) + 30 * 24 * 3600
+            self.assertEqual(client.get(f'{parts.path}?exp={far}&sig={_signature(private_name, far)}').status_code, 404)
         finally:
             for name in (private_name, other_name, public_name):
                 default_storage.delete(name)
