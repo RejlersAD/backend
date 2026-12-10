@@ -35,9 +35,11 @@ class HealthCheckView(APIView):
 class CORSDiagnosticView(APIView):
     """
     CORS diagnostic endpoint to debug CORS configuration.
-    Returns current CORS settings and request origin.
+    Returns current CORS settings and request origin. Administrator-only:
+    it discloses configuration and environment values.
     """
-    permission_classes = [AllowAny]
+    from apps.core.health_check import InfrastructureDiagnosticsPermission
+    permission_classes = [InfrastructureDiagnosticsPermission]
     
     def get(self, request):
         """Return CORS diagnostic information."""
@@ -80,8 +82,9 @@ class UserViewSet(viewsets.ModelViewSet):
     
     def get_permissions(self):
         """Set permissions based on action."""
-        if self.action == 'create':
-            return [AllowAny()]
+        # No public self-registration: accounts are created by authorized user
+        # administrators (the route guard requires user_mgmt create), on every
+        # URL form of this route (V-02).
         return [IsAuthenticated()]
     
     def get_serializer_class(self):

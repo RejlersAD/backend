@@ -51,9 +51,6 @@ class ModuleActionGuardMixin:
         identity = (self.__class__.__module__, self.__class__.__name__)
         operation = getattr(self, 'action', '')
         independent = identity in INDEPENDENT_WORKFLOWS or operation in SELF_SERVICE_ACTIONS.get(identity[1], set())
-        # The invoice preview handler authenticates its legacy iframe token and
-        # calls HasModuleAccess itself after authentication.
-        independent |= identity == ('apps.finance.views', 'InvoiceViewSet') and operation == 'preview'
         module = request_module(request, self)
         action = operation_action(request, self)
         scoped = operation in RECORD_SCOPED_ACTIONS.get(identity, set())

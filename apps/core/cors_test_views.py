@@ -101,23 +101,16 @@ def cors_health_check(request):
     logger.debug("[CORS_HEALTH] Path: %s", request.path)
     
     # Create comprehensive health response
+    # Public endpoint: no server configuration, URLs, debug flags or client
+    # network details are returned.
     health_data = {
         'status': 'success',
         'message': 'CORS is working correctly',
         'timestamp': datetime.datetime.now().isoformat(),
-        'server_info': {
-            'backend_url': config('BACKEND_URL', default='https://aiflowbackend-production.up.railway.app'),
-            'frontend_url': config('FRONTEND_URL', default='https://airflow-frontend.vercel.app'),
-            'cors_emergency_mode': config('CORS_EMERGENCY_MODE', default=True, cast=bool),
-            'django_debug': config('DEBUG', default=False, cast=bool)
-        },
         'request_info': {
             'method': request.method,
             'origin': origin,
-            'user_agent': user_agent,
             'path': request.path,
-            'remote_addr': request.META.get('REMOTE_ADDR', 'UNKNOWN'),
-            'http_host': request.META.get('HTTP_HOST', 'UNKNOWN')
         },
         'cors_test': {
             'preflight_support': True,
@@ -131,8 +124,7 @@ def cors_health_check(request):
     if request.method == 'POST':
         try:
             if request.content_type == 'application/json' and request.body:
-                post_data = json.loads(request.body)
-                health_data['received_data'] = post_data
+                json.loads(request.body)
                 health_data['message'] = 'CORS POST test successful'
             else:
                 health_data['message'] = 'CORS POST test successful (no JSON data)'

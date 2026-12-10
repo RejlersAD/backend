@@ -43,7 +43,6 @@ from .serializers import (
     SalesLetterSerializer, SalesLetterCreateSerializer, SalesLetterRegenerateSerializer,
 )
 from .ai_service import SalesAIService
-from .jwt_query_auth import QueryParamJWTAuthentication
 from .microsoft_graph import SalesMailboxReadError, SalesMicrosoftGraphService
 from .email_permissions import (
     can_create_email_opportunity, require_email_opportunity_access,
@@ -710,9 +709,6 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     
     queryset = Deal.objects.select_related('client', 'owner', 'created_by').prefetch_related('team_members')
     permission_classes = [IsAuthenticated, HasModuleAccess]
-    # Header JWT stays the default; the query-param variant exists so the
-    # letter PDF preview can load inside an <iframe> (no Authorization header).
-    authentication_classes = [QueryParamJWTAuthentication]
     module_required = 'sales'
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ['stage', 'priority', 'client', 'owner']
@@ -1205,10 +1201,10 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['get', 'head'], url_path='letters/(?P<letter_id>[^/]+)/pdf/preview')
     def preview_letter_pdf(self, request, pk=None, letter_id=None):
         """Preview the PDF for a generated letter (inline display)."""
-        # The iframe preview URL carries ?token=<JWT>&v=<epoch>. Only those
-        # params are meaningful here; reject anything else with a field-level
-        # 400 so stray storage/cursor params cannot silently change behavior.
-        allowed_preview_params = {'token', 'access_token', 'v'}
+        # The preview is fetched with the Authorization header; only the
+        # cache-buster `v` is meaningful. Anything else (including a legacy
+        # ?token=) is rejected so credentials are never accepted in the URL.
+        allowed_preview_params = {'v'}
         unknown_preview_params = set(request.query_params) - allowed_preview_params
         if unknown_preview_params:
             raise ValidationError({'detail': 'Provide the letter preview request without extra query parameters.'})

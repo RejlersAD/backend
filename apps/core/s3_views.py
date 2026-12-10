@@ -15,8 +15,9 @@ logger = logging.getLogger(__name__)
 
 
 class S3HealthCheckView(APIView):
-    """Check S3 connection health"""
-    permission_classes = [IsAuthenticated]
+    """Check S3 connection health (administrator-only: discloses bucket details)"""
+    from .health_check import InfrastructureDiagnosticsPermission
+    permission_classes = [InfrastructureDiagnosticsPermission]
     
     def get(self, request):
         """Test S3 connectivity and return bucket info"""
