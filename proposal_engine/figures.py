@@ -213,11 +213,37 @@ def place_figures(blocks, figures, packages, *, scope_heading='SCOPE OF SERVICES
     scope part; other figures go at the end of the engineering execution part. Returns
     (blocks, placed figures).
     """
-    by_code = {str(package.get('key') or '').upper(): number for number, package in enumerate(packages, 1)}
+    # Figures are keyed to the package itself (its code, or the file it came from for a stand-alone
+    # TOR), and each "SCOPE n: TITLE" heading is matched back to its package by title, so a package
+    # left out of the list cannot shift every later figure into the wrong scope.
+    def _name(path):
+        return str(path or '').replace('\\', '/').rsplit('/', 1)[-1].casefold()
+
+    by_code, by_file, by_title = {}, {}, {}
+    for number, package in enumerate(packages, 1):
+        key = str(package.get('key') or '').upper() or f'#{number}'
+        by_code.setdefault(key, key)
+        by_title.setdefault(' '.join(str(package.get('title') or '').upper().split()), key)
+        for item in package.get('items') or []:
+            by_file.setdefault(_name(item.get('source_path') or item.get('source')), key)
+    order = [str(package.get('key') or '').upper() or f'#{number}' for number, package in enumerate(packages, 1)]
+    headings = sum(1 for block in blocks if block.get('type') == 'heading'
+                   and re.match(r'^SCOPE\s+\d+\s*:', str(block.get('text') or '')))
+    if headings != len(order):
+        order = []   # positions only identify packages when every package has its heading
+
+    def _heading_package(text, number):
+        title = ' '.join(text.upper().split())
+        if title in by_title:
+            return by_title[title]
+        named = [key for key in by_code if re.search(rf'\b{re.escape(key)}\b', title)]
+        if len(named) == 1:
+            return named[0]
+        return order[number - 1] if 0 < number <= len(order) else None
     targets = {}
     for figure in figures:
-        number = by_code.get(package_code(figure['source']))
-        targets.setdefault(number, []).append(figure)
+        key = by_code.get(package_code(figure['source'])) or by_file.get(_name(figure['source']))
+        targets.setdefault(key, []).append(figure)
     out, part, package, placed = [], '', None, []
 
     def flush(key):
@@ -241,7 +267,7 @@ def place_figures(blocks, figures, packages, *, scope_heading='SCOPE OF SERVICES
         if kind == 'part':
             part, package = text.upper(), None
         elif starts_package:
-            package = int(starts_package.group(1))
+            package = _heading_package(text[starts_package.end():], int(starts_package.group(1)))
         out.append(block)
     if part.startswith(scope_heading) and package is not None:
         flush(package)

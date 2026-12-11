@@ -17,13 +17,27 @@ _AMENDMENT = re.compile(
     r'(?is)(?:clause\s+)?(?P<clause>\d+(?:\.\d+)*)\s+'
     r'(?P<action>is\s+replaced|is\s+amended|amended|replaced)'
 )
+_PHYSICAL_BOUNDARY = '\u2028'
+_LIST_LINE = re.compile(r'^\s*(?:[•▪●◦\uf0b7]|[-*]\s|\(?[a-z\d]+[.)]\s|Row \d+:)', re.I)
 
 
-def _source_text(source):
+def _source_text(source, *, positioned=False):
     chunks = source.get('chunks')
     if not isinstance(chunks, list):
         return ''
-    return ''.join(str(item.get('text') or '') for item in chunks if isinstance(item, dict))
+    if not positioned:
+        return ''.join(str(item.get('text') or '') for item in chunks if isinstance(item, dict))
+    return ''.join(prefix + str(item.get('text') or '') for prefix, item in _positioned_chunks(chunks))
+
+
+def _positioned_chunks(chunks):
+    previous = ''
+    for item in chunks:
+        if not isinstance(item, dict):
+            continue
+        location = str(item.get('location') or '').split(', part ')[0]
+        yield (_PHYSICAL_BOUNDARY + '\n' if previous and previous != location else ''), item
+        previous = location
 
 
 def _source_type(text, name=''):
@@ -62,35 +76,51 @@ def _clauses(text):
     if not matches:
         return [('', text, 0)]
     rows = []
-    prefix = text[:matches[0].start()].strip()
-    if prefix:
+    prefix = text[:matches[0].start()]
+    if prefix.strip():
         rows.append(('', prefix, 0))
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        rows.append((match.group(1).rstrip('.'), text[match.end():end].strip(), match.start()))
+        rows.append((match.group(1).rstrip('.'), text[match.end():end], match.end()))
     return rows
 
 
-def _statements(text):
+def _join_wrapped_lines(text):
+    """Join conservative PDF line continuations without changing citation offsets."""
+    lines = text.split('\n')
+    pieces = []
+    for before, after in zip(lines, lines[1:]):
+        left, right = before.rstrip(), after.lstrip()
+        continuous = (left and right and left[-1] not in '.!?:;\u2028' and right[0].islower()
+                      and not _LIST_LINE.match(after) and len(left.split()) >= 3)
+        pieces.extend((before, ' ' if continuous else '\n'))
+    return ''.join(pieces) + lines[-1]
+
+
+def _statements(text, *, intelligence=False):
     """Split clauses without truncating obligation sentences crossing storage chunks."""
     for clause, body, offset in _clauses(text):
         if not body:
             continue
         # A dot between digits ("Clause 4.2 is replaced", "1.5 m") does not end a sentence.
-        for match in re.finditer(r'(?:[^.!?\n]|(?<=\d)\.(?=\d))+(?:[.!?](?=\s|$)|\n|$)', body):
-            value = match.group(0).strip(' \t\r\n')
+        if intelligence:
+            body = _join_wrapped_lines(body)
+        for match in re.finditer(r'(?:[^.!?\n\u2028]|\.(?=\S))+(?:[.!?](?=\s|$)|\n|(?=\u2028)|$)', body):
+            raw = match.group(0)
+            value = raw.strip()
             if value:
-                yield clause, value, offset + match.start()
+                yield clause, value, offset + match.start() + len(raw) - len(raw.lstrip())
 
 
-def _location_at(source, offset):
+def _location_at(source, offset, *, positioned=False):
     chunks = source.get('chunks')
     if not isinstance(chunks, list):
         return 'Unknown source location'
     consumed = 0
-    for chunk in chunks:
+    positioned_chunks = _positioned_chunks(chunks) if positioned else (('', chunk) for chunk in chunks)
+    for prefix, chunk in positioned_chunks:
         text = str(chunk.get('text') or '') if isinstance(chunk, dict) else ''
-        next_consumed = consumed + len(text)
+        next_consumed = consumed + len(prefix) + len(text)
         if offset < next_consumed:
             return str(chunk.get('location') or 'Document text')
         consumed = next_consumed
@@ -108,7 +138,7 @@ def _page(location):
     return int(match.group(1)) if match else None
 
 
-def extract_tender_requirements(sources):
+def extract_tender_requirements(sources, *, intelligence=False):
     """Extract every recognized obligation with immutable source coordinates."""
     sources = [item for item in sources if isinstance(item, dict)]
     tender_sources = [
@@ -132,7 +162,7 @@ def extract_tender_requirements(sources):
             continue
         if status == 'partial':
             partial += 1
-        text = _source_text(source)
+        text = _source_text(source, positioned=intelligence)
         # The archive path counts: ADNOC bulletins sit in folders such as "03_TBs/TB-02/".
         source_type = _source_type(text, f"{source.get('source_name') or ''}\n{source.get('source_path') or ''}")
         if source_type == 'Specification':
@@ -140,13 +170,14 @@ def extract_tender_requirements(sources):
         linked = bool(source.get('source_id') and source.get('source_identity'))
         source_ids_by_clause = defaultdict(list)
 
-        for clause, statement, offset in _statements(text):
+        for clause, statement, offset in _statements(text, intelligence=intelligence):
             if not _OBLIGATION.search(statement):
                 continue
             if not linked:
                 unlinked += 1
-                continue
-            location = _location_at(source, offset)
+                if not intelligence:
+                    continue
+            location = _location_at(source, offset, positioned=intelligence)
             item_id = _identifier(source, statement, location, len(requirements) + 1)
             item = {
                 'id': item_id,
@@ -157,6 +188,7 @@ def extract_tender_requirements(sources):
                 'source_version': str(source.get('source_version') or ''),
                 'page': _page(location),
                 'source_location': location,
+                'source_offset': offset,
                 'clause_location': clause,
                 'source_type': source_type,
                 'requirement_type': (

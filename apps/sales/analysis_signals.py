@@ -63,17 +63,22 @@ def refresh_opportunity_analysis(sender, instance, signal=None, raw=False, creat
             from .opportunity_workspace import _actor
             try:
                 company_evidence = False
-                if sender is OpportunityWorkspaceUpload:
+                if sender in (OpportunityWorkspaceUpload, OpportunityDocument):
                     # The Technical Proposal folder's templates and write-back output are not sources;
                     # section evidence filed there is. Its path is set in the upload's transaction,
                     # after this signal, so the stored row decides.
                     from .proposal_engine_service import in_technical_proposal_folder
-                    from .proposal_evidence import is_company_evidence
-                    stored = OpportunityWorkspaceUpload.objects.filter(pk=instance.pk).select_related(
-                        'subfolder__parent__parent').first() or instance
-                    company_evidence = is_company_evidence(stored.folder_key, stored.source_path)
-                    if stored.folder_key == 'proposal' and in_technical_proposal_folder(stored):
-                        if not company_evidence:
+                    from .proposal_evidence import archive_provenance, is_company_evidence
+                    upload_id = instance.pk if sender is OpportunityWorkspaceUpload else instance.head_upload_id
+                    stored = OpportunityWorkspaceUpload.objects.filter(pk=upload_id).select_related(
+                        'subfolder__parent__parent').first()
+                    if stored is None and sender is OpportunityWorkspaceUpload:
+                        stored = instance
+                    if stored is not None:
+                        company_evidence = is_company_evidence(stored.folder_key, stored.source_path)
+                        if company_evidence and archive_provenance(stored.source_path):
+                            return  # draft annex provenance never changes the selected tender source inventory
+                        if stored.folder_key == 'proposal' and in_technical_proposal_folder(stored) and not company_evidence:
                             return
                 mark_dirty(opportunity_id)
                 # Evidence becomes an analysis source only when the reviewer explicitly uses

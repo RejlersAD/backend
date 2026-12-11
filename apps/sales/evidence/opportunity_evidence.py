@@ -53,6 +53,14 @@ def _normal_lines(text):
     return [line for line in lines if line]
 
 
+def _heading(text):
+    if not _SECTION.search(text):
+        return False
+    if _OBLIGATION.search(text) or _DATE.search(text) or re.search(r'[.!?]\s*$', text):
+        return False
+    return bool(_TOC_SUFFIX.search(text)) or len(text) < 90
+
+
 def _passages(text):
     """Build bounded sentence or list-item excerpts without joining unrelated text."""
     lines = _normal_lines(text)
@@ -64,14 +72,14 @@ def _passages(text):
             index += 1
             continue
         # Headings and numbered contents entries are section labels, not claims.
-        if _SECTION.search(line) and (_TOC_SUFFIX.search(line) or len(line) < 90):
+        if _heading(line):
             index += 1
             continue
         current = line
         while index + 1 < len(lines) and len(current) < 1200:
             following = lines[index + 1]
             if (_BOILERPLATE.fullmatch(following) or _TOC_DOTS.search(following)
-                    or _SECTION.search(following) and (_TOC_SUFFIX.search(following) or len(following) < 90)
+                    or _heading(following)
                     or re.match(r'^(?:\d+[.)]|[A-Z][.)]|[o•▪◦])\s+', following)
                     or re.search(r'[.!?]\s*$', current)):
                 break

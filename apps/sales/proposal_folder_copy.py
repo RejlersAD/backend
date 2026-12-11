@@ -138,7 +138,7 @@ def _target(actor, quote_id, request_id):
     return quote
 
 
-def ensure_bid_structure(actor, deal):
+def ensure_bid_structure(actor, deal, *, provision_defaults=False):
     """Sales Proposal Engineering's bid folders (03_Proposal / 04_Internal) and the Technical
     Proposal topic folders, created when missing. Returns {name: subfolder id} for the Proposal folders.
     """
@@ -148,16 +148,23 @@ def ensure_bid_structure(actor, deal):
     from .proposal_folder_update import PROPOSAL_FOLDER
 
     layout = load_config(None)['thomas_layout']
+    create = create_private_subfolder
+    groups = ((PROPOSAL_FOLDER, layout.get('proposal_folders') or [layout['folder']]),
+              (INTERNAL_FOLDER, layout.get('internal_folders') or []))
+    if provision_defaults:
+        from functools import partial
+
+        create = partial(create, provision=True)
+        groups = ((PROPOSAL_FOLDER, [layout['folder']]),)
     ids = {}
-    for key, names in ((PROPOSAL_FOLDER, layout.get('proposal_folders') or [layout['folder']]),
-                       (INTERNAL_FOLDER, layout.get('internal_folders') or [])):
+    for key, names in groups:
         for name in names:
-            folder_id = _subfolder_id(actor, deal, key, (name,), create_private_subfolder)
+            folder_id = _subfolder_id(actor, deal, key, (name,), create)
             if key == PROPOSAL_FOLDER:
                 ids[name] = folder_id
     cache = {}
     for topic in layout.get('topic_folders') or []:
-        _subfolder_id(actor, deal, PROPOSAL_FOLDER, (layout['folder'], topic), create_private_subfolder, cache)
+        _subfolder_id(actor, deal, PROPOSAL_FOLDER, (layout['folder'], topic), create, cache)
     return ids
 
 

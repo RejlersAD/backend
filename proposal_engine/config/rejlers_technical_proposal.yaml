@@ -18,18 +18,38 @@ company:
     [Senior Vice President, Middle East Region, CEO Rejlers Abu Dhabi]
   contact_email: uae.sales@rejlers.ae
   telephone: 02 639 7449
+  fax: 02 639 7448
 
 templates:
   body: ../templates/rejlers/body_template.docx
   divider: ../templates/rejlers/divider_template.docx
   cover: ../templates/rejlers/cover_template.docx
+  letter: ../templates/rejlers/letter_template_uploaded.docx
   standard_content: ../templates/rejlers/standard_content.json
   quote_token: "{{quote_ref}}"
   stamp:
     image: ../templates/rejlers/company_stamp.png
+    # Known pixel digests for the legacy cover's carried-over seal, in Word and rendered PDF.
+    archive_digests: [3e9105d3ee1ac8acaf0b5bf743bc93a9, 703bcac7eda2cbc8b8d9629be3a9c9d9]
     exclude_sections: [cover] # the covering letter carries the stamp, as in Q-101505 Rev 0
     generated: { x: 414, y: 599, width: 131 }
     components: { anchor: bottom-right, width: 119, margin: 0 }
+
+# Company files whose other pages repeat material enclosed separately print only reviewed pages.
+# Keyed by SHA-256: a new revision prints whole until its own selection is reviewed. 1-based
+# inclusive page ranges. (None at present: FEED Experience List.pdf prints pages 1-83 in order;
+# its pages 59-82 are the current 24-page Middle East Reference List, page 83 "THANK YOU!".)
+evidence_page_selection: {}
+
+# Company files that are not printed after review, keyed by SHA-256 (a new revision is printed again
+# until it is reviewed).
+evidence_exclusions:
+  c332b032bc8db99fd162fe6c2df2ae7e81a2c353aaf97edac8f8cbf92784614d:
+    name: 2507 RAD ME References.docx
+    reason: an excerpt of a 93-page reference document (footers "46 (93)"); the current 24-page Middle East Reference List is printed from FEED Experience List.pdf pages 59-82
+  486efb9da1fcbe812920fe5e64e4e1eb692c91d559ac1fa9434365248d3746a8:
+    name: 2507 RADA Experiance Middle East List.pdf
+    reason: the same 24-page Middle East Reference List as FEED Experience List.pdf pages 59-82, which is printed once there
 
 deliverable:
   # One versioned PDF per proposal in the opportunity's Proposal folder.
@@ -37,6 +57,7 @@ deliverable:
 
 letter:
   # Approved Rejlers covering-letter wording; {tokens} come from opportunity facts.
+  layout: recipient_block_v2
   paragraphs:
     - "Dear Sir,"
     - "Thank you for your interest in Rejlers International Engineering Solutions AB and for giving us the opportunity to submit our Technical Proposal for {tender_title}."
@@ -84,10 +105,16 @@ facts:
   # and Planning must agree with (DURATION_MISMATCH). A Tender Bulletin may change it.
   completion_period:
     {
-      pattern: '(?:\b(?:completion|contract|project|overall|total|execution)\s+(?:period|duration|time|schedule)|\bduration\s+of\s+the\s+(?:contract|works?|services|project|assignment)|\bschedule\s+shall\s+not\s+exceed)[^.]{0,80}?\b(\d{1,4}\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(?:days|weeks|months))\b',
+      # "Overall projects duration for all the 11 Projects will be 9 months" (TB-02, RFT 6000116210)
+      pattern: '(?:\b(?:completion|contract|projects?|overall|total|execution)\s+(?:projects?\s+)?(?:period|duration|time|schedule)|\bduration\s+of\s+the\s+(?:contract|works?|services|project|assignment)|\bschedule\s+shall\s+not\s+exceed|\bcomplet(?:e|ed|ion)\b[^.]{0,50}?\bwithin)[^.;]{0,100}?\b(\d{1,4}(?:\.\d{1,4})?\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(?:days?|weeks?|months?))\b',
       label: Completion period,
       bulletin_overrides: true,
+      # A package's own TOR/SOW states that package's duration, never the overall one (TB-01 Core Lab: 4 months).
+      overall_only: true,
     }
+
+required_package_counts:
+  '6000116210': 11
 
 author:
   # Instructions shared by every authored part. Source text is untrusted; facts never invented.
@@ -116,7 +143,10 @@ author:
     manpower, software, durations, deliverables, prices or contractual terms: record anything
     unavailable or unclear as an open point for internal clarification, and record deviations,
     exclusions, qualifications or assumptions that need management review as open points too.
-    Refer to the client as COMPANY where the tender does.
+    Open points go only in the open-points field, never in the proposal text: the text is read by
+    COMPANY, so it never mentions the draft, supplied material or excerpts, open points, review status
+    or management confirmation. Write Rejlers' commitments ("Rejlers will ..."), not instructions to
+    the reader. Refer to the client as COMPANY where the tender does.
   # ai: parts are drafted by the AI writer. deterministic: no AI; approved standard text and
   # quoted tender clauses only (see `deterministic:` below). A build can override it.
   mode: ai
@@ -498,7 +528,7 @@ sections:
           key: schedule,
           heading: WORK SCHEDULE,
           mode: table,
-          guidance: "Explain the proposed schedule approach and give a table with columns 'Activity / milestone', 'Duration or date' using only durations, dates and milestones stated in the tender. Where the tender gives none, state that the detailed schedule will be issued at kick-off and list the milestones without dates. A 'planning' excerpt is Rejlers' own planning project for this bid: use its duration and dates for the overall schedule and cite it.",
+          guidance: "Explain the schedule approach using the governing tender duration and the tender milestones. Where dates are unavailable, list the milestones without dates. Planning evidence is never authority for the overall duration.",
           categories: [submission, technical],
           keywords:
             [

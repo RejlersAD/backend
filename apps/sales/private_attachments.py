@@ -12,7 +12,7 @@ from django.core.files import File
 from datetime import timedelta
 
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, F, Q
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -77,14 +77,15 @@ def _normalized_folder_name(name):
     return hashlib.sha256(unicodedata.normalize('NFC', name).casefold().encode('utf-8')).hexdigest()
 
 
-def create_private_subfolder(opportunity, actor, key, name, parent_id=None):
-    require_access(actor, opportunity, 'create', 'update')
+def create_private_subfolder(opportunity, actor, key, name, parent_id=None, *, provision=False):
+    actions = () if provision else ('create', 'update')
+    require_access(actor, opportunity, *actions)
     _folder(key)
     if not valid_name(name):
         raise ValidationError({'name': 'Use a folder name of 1-200 characters without \\ / : * ? " < > | or a trailing period.'})
     with transaction.atomic():
         Deal.objects.select_for_update(no_key=True).get(pk=opportunity.pk)
-        require_access(_actor(actor.pk), opportunity, 'create', 'update')
+        require_access(_actor(actor.pk), opportunity, *actions)
         workspace, _ = OpportunityWorkspace.objects.get_or_create(opportunity=opportunity)
         OpportunityWorkspace.objects.select_for_update().get(pk=workspace.pk)
         parent = _subfolder(opportunity, key, parent_id, lock=True)
@@ -135,8 +136,11 @@ def _name(attempt):
 
 
 def _identity(attempt):
+    from .proposal_supporting_documents import is_shared_default
+
     storage, fingerprint = _storage()
-    if fingerprint != attempt.storage_fingerprint or attempt.storage_name != _name(attempt):
+    if fingerprint != attempt.storage_fingerprint or (attempt.storage_name != _name(attempt)
+                                                       and not is_shared_default(attempt)):
         raise WorkspaceAPIError('private_storage_changed', 409)
     return storage
 
@@ -146,12 +150,14 @@ _UNSET = object()
 
 def _project(attempt, viewer=None, classification_state=_UNSET, classification_run=_UNSET):
     from .document_classification import classification_projection
+    from .proposal_supporting_documents import supporting_projection
     actor = attempt.actor
     actor_name = (actor.get_full_name() or actor.username) if actor else None
     return {'id': 'radai-' + str(attempt.pk), 'name': attempt.name, 'size': attempt.size,
             'mime_type': attempt.mime_type or None, 'created_at': attempt.created_at.isoformat(),
             'modified_at': attempt.updated_at.isoformat(), 'created_by': actor_name, 'modified_by': actor_name,
             **version_projection(attempt, viewer), 'publication_level': None, 'is_folder': False, 'web_url': None,
+            **supporting_projection(attempt),
             'storage_provider': 'radai', 'folder_key': attempt.folder_key,
             'subfolder_id': SUBFOLDER_PREFIX + str(attempt.subfolder_id) if attempt.subfolder_id else None,
             'classification': (classification_projection(attempt, viewer)
@@ -223,6 +229,10 @@ def _read(attempt, storage):
 def list_private_files(opportunity, actor, key, cursor=None, subfolder_id=None):
     require_access(actor, opportunity)
     _folder(key)
+    if key == 'proposal' and not cursor:
+        from .proposal_supporting_documents import ensure_defaults
+
+        ensure_defaults(opportunity, actor)
     subfolder = _subfolder(opportunity, key, subfolder_id)
     _, fingerprint = _storage()
     after_id, after_updated = None, None
@@ -242,6 +252,11 @@ def list_private_files(opportunity, actor, key, cursor=None, subfolder_id=None):
     in_folder = OpportunityWorkspaceUpload.objects.filter(
         workspace__opportunity=opportunity, provider='radai', folder_key=key, status='ready',
     )
+    if key == 'proposal':
+        from .proposal_supporting_documents import SOURCE_PREFIX
+
+        in_folder = in_folder.exclude(Q(source_path__startswith=SOURCE_PREFIX)
+                                      & ~Q(document__head_upload_id=F('pk')))
     query = in_folder.filter(subfolder=subfolder)
     children = list(OpportunityFolder.objects.filter(
         workspace__opportunity=opportunity, folder_key=key, parent=subfolder,
@@ -255,7 +270,7 @@ def list_private_files(opportunity, actor, key, cursor=None, subfolder_id=None):
     if after_id and after_updated:
         query = query.filter(Q(updated_at__lt=after_updated) | Q(updated_at=after_updated, pk__lt=after_id))
     rows = list(query.select_related(
-        'actor', 'workspace__opportunity__client', 'document__head_upload',
+        'actor', 'workspace__opportunity__client', 'document__head_upload', 'document__root_upload', 'subfolder__parent',
     ).order_by('-updated_at', '-pk')[:101])
     visible_rows = rows[:100]
     states = {row.document_id: row for row in OpportunityDocumentClassification.objects.filter(
@@ -293,10 +308,12 @@ def _file(opportunity, actor, key, file_id, *actions):
 
 
 def private_file_details(opportunity, actor, key, file_id):
+    from .proposal_supporting_documents import is_shared_default
+
     attempt = _file(opportunity, actor, key, file_id)
     _identity(attempt)
     return {**_project(attempt, actor), 'can_download': workspace_allowed(actor, 'export'),
-            'can_delete': workspace_allowed(actor, 'create', 'update'),
+            'can_delete': workspace_allowed(actor, 'create', 'update') and not is_shared_default(attempt),
             'max_download_bytes': None, 'max_upload_bytes': upload_limit()}
 
 
@@ -304,6 +321,10 @@ def delete_private_file(opportunity, actor, key, file_id):
     attempt = _file(opportunity, actor, key, file_id, 'create', 'update')
     _identity(attempt)
     document = resolve_document(attempt)
+    from .proposal_supporting_documents import is_shared_default
+
+    if is_shared_default(attempt):
+        raise ValidationError({'file': 'Default supporting documents remain available. Change proposal inclusion in document details.'})
     with transaction.atomic():
         Deal.objects.select_for_update(no_key=True).get(pk=opportunity.pk)
         require_access(_actor(actor.pk), opportunity, 'create', 'update')

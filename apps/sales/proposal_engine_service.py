@@ -85,6 +85,32 @@ def standard_section_titles():
     return tuple(review_units(config()))
 
 
+def version_config(content=None):
+    from .rft_structure import structure_config
+
+    return structure_config(config(), ((content or {}).get('build_meta') or {}).get('rft_structure'))
+
+
+def _rft_structure(quote, actor, sources, snapshot, correction=None):
+    from .private_attachments import download_private_file
+    from .proposal_figures import MAX_TENDER_FILE_BYTES, _tender_uploads
+    from .rft_structure import RFTStructureError, extract_structure
+
+    uploads = {key: upload for upload, key, _ in _tender_uploads(quote.deal, sources)}
+
+    def read_pdf(source):
+        upload = uploads.get(source['source_key'])
+        if upload is None:
+            return None
+        if upload.size > MAX_TENDER_FILE_BYTES:
+            raise RFTStructureError('The governing RFT PDF exceeds the supported read size.')
+        handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
+        with handle:
+            return handle.read()
+
+    return extract_structure(sources, read_pdf, snapshot=snapshot, correction=correction)
+
+
 # --- inputs -------------------------------------------------------------------------------
 
 def _selection(quote, actor):
@@ -121,7 +147,7 @@ def planning_excerpt(quote, actor):
     duration = project.duration_months.normalize() if project.duration_months is not None else None
     facts = [f'Planning project: {project.name}.']
     for label, value in (('Phase', project.phase), ('Location', project.location),
-                         ('Planned duration', f'{duration} months' if duration else ''),
+                         ('Planned duration', f'{duration:f} months' if duration else ''),
                          ('Planned start', project.effective_date.isoformat() if project.effective_date else ''),
                          ('Planned completion', project.planned_end_date.isoformat() if project.planned_end_date else ''),
                          ('Scope summary', ' '.join((project.scope_summary or '').split())[:900])):
@@ -129,15 +155,28 @@ def planning_excerpt(quote, actor):
             facts.append(f'{label}: {value}.')
     return {'id': 'PLAN-1', 'kind': 'planning', 'source': f'Planning project: {project.name}',
             'location': 'Bid preparation', 'text': ' '.join(facts), 'categories': ['submission', 'technical'],
+            'duration_months': f'{duration:f}' if duration else None,
             'requirement': False, 'primary': True, 'name': project.name}, None
 
 
-def _tender(quote, actor, selection):
+def _tender(quote, actor, selection, included=None):
+    """Tender requirements, sources and excerpts of the selection plus the governing partial sources.
+
+    `included`, when given, receives the partly read bulletins and package TOR/SOW files added to
+    the selection (see governing_partial_sources), so the build can report them.
+    """
+    from .proposal_workspace_service import Report, governing_partial_sources
     from .technical_proposal_authoring import excerpt_pool, gather_tender, standard_pool
 
     cfg = config()
+    # gather_tender validates the analysis (access, freshness); this only reads its partly read files.
+    report = Report.objects.filter(opportunity=quote.deal, requested_by=actor).first()
+    added = governing_partial_sources(report, selection.source_keys) if report is not None else []
+    if included is not None:
+        included.extend(added)
     # Superseded requirements are already removed: drafting never sees a replaced clause as a requirement.
-    requirements, sources, precedence = gather_tender(quote, actor, list(selection.source_keys))
+    requirements, sources, precedence = gather_tender(
+        quote, actor, list(selection.source_keys) + [row['source_key'] for row in added])
     pool = excerpt_pool(requirements, sources, cfg['author']['max_excerpt_chars'])
     if not pool:
         raise ValidationError({'sources': 'The selected documents contain no readable tender text.'})
@@ -154,20 +193,39 @@ def _require_enabled():
 def preview_plan(actor, quote_id):
     """Check before generating: what each section will be written from. No AI calls, no writes."""
     from proposal_engine.authored import section_label
+    from .proposal_evidence import evidence_uploads
+    from .rft_structure import RFTStructureError, correction_sources, structure_config
     from .proposal_workspace_service import _quote
     from .technical_proposal_authoring import finding, is_primary_requirement, proposal_facts, select_excerpts
 
     _require_enabled()
     quote = _quote(actor, quote_id)
     selection, report, _ = _selection(quote, actor)
+    from .proposal_supporting_documents import ensure_defaults
+
+    ensure_defaults(quote.deal, actor)
     requirements, sources, pool, standard, precedence = _tender(quote, actor, selection)
-    cfg = config()
+    latest = quote.technical_proposal_versions.order_by('-version').first()
+    meta = latest.content.get('build_meta', {}) if latest else {}
+    correction = meta.get('rft_correction')
+    if correction and correction['snapshot'] != report.snapshot:
+        correction = None
+    try:
+        structure = _rft_structure(quote, actor, sources, report.snapshot, correction)
+    except RFTStructureError as error:
+        return {'snapshot': report.snapshot, 'plan': [], 'findings': [
+            finding('ERROR', 'RFT_STRUCTURE_UNRESOLVED', error.message)],
+            'structure_error': error.message,
+            'structure_sources': correction_sources(sources)}
+    cfg = structure_config(config(), structure)
+    evidence = evidence_uploads(quote.deal, cfg)
     facts, provenance = proposal_facts(quote, pool, cfg, quote.technical_proposal_versions.count() + 1)
     plan, findings = [], [dict(item) for item in precedence['findings']]
     for section in cfg['sections']:
-        if section['kind'] in ('toc', 'divider'):
+        if section['kind'] == 'toc':
             continue
-        entry = {'key': section['key'], 'label': section_label(section), 'kind': section['kind'], 'documents': []}
+        entry = {'key': section['key'], 'label': section_label(section), 'kind': section['kind'], 'documents': [],
+                 'parent': section.get('parent'), 'depth': section.get('depth', 1), 'rft': section.get('rft')}
         if section['kind'] == 'authored':
             names = {}
             for part in section['parts']:
@@ -177,15 +235,17 @@ def preview_plan(actor, quote_id):
             entry['documents'] = [name for name, _ in sorted(names.items(), key=lambda pair: -pair[1])][:5]
             if not names:
                 findings.append(finding('ERROR', 'SECTION_NO_SOURCE', f'{entry["label"]}: no tender text relates to this section'))
-        if section['kind'] == 'evidence':
+        if section['kind'] == 'evidence' and not evidence.get(section['key']):
             findings.append(finding('ERROR', 'EVIDENCE_REQUIRED',
-                                    f"{section['title']}: company evidence required ({', '.join(section.get('evidence') or [])})"))
+                                    f"{section['title']}: company evidence required "
+                                    f"({', '.join(section.get('evidence') or [])})") | {'section': section['key']})
         plan.append(entry)
     if 'rft_number' not in facts:
         findings.append(finding('WARN', 'META_MISSING', 'Required fact `rft_number` could not be extracted'))
     return {
         'quote_id': str(quote.pk), 'quote_ref': quote.deal.deal_code, 'snapshot': report.snapshot,
         'template_version': TEMPLATE_VERSION, 'plan': plan, 'facts': provenance, 'findings': findings,
+        'rft_structure': structure, 'structure_sources': correction_sources(sources),
         'tender': {'documents': len(sources),
                    'requirements': sum(1 for item in requirements if is_primary_requirement(item)),
                    'bulletins': precedence['bulletins'],
@@ -197,13 +257,13 @@ def _serialize_job(job):
     return {
         'id': str(job.pk), 'quote_id': str(job.quote_id), 'status': job.status,
         'section_key': job.section_key or None, 'attempts': job.attempts, 'error_code': job.error_code,
-        'summary': {key: value for key, value in (job.summary or {}).items() if key != 'blocks'},
+        'summary': {key: value for key, value in (job.summary or {}).items() if key not in ('blocks', 'package_notes')},
         'result_version': job.result_version.version if job.result_version_id else None,
         'created_at': job.created_at.isoformat(), 'updated_at': job.updated_at.isoformat(),
     }
 
 
-def request_build(actor, quote_id, *, section_key='', reason='', author=''):
+def request_build(actor, quote_id, *, section_key='', reason='', author='', correction=None, package_notes=None):
     """Commit a generation request (idempotent while one is active) and hand it to the worker.
 
     `author='deterministic'` drafts without AI (approved standard text and quoted tender clauses).
@@ -218,6 +278,16 @@ def request_build(actor, quote_id, *, section_key='', reason='', author=''):
         if active:
             return _serialize_job(active), False
         selection, report, _ = _selection(quote, actor)
+        summary = {'author': author} if author == 'deterministic' else {}
+        if package_notes is not None:
+            if section_key or not isinstance(package_notes, dict) or not reason:
+                raise ValidationError({'package_notes': 'Supply a full-build reason for tender package corrections.'})
+            summary['package_notes'] = package_notes
+        if correction is not None:
+            from .rft_structure import validate_correction
+
+            summary['rft_correction'] = validate_correction(correction, report.snapshot)
+            reason = correction['reason'].strip()
         if section_key:
             latest = quote.technical_proposal_versions.order_by('-version').first()
             if latest is None or section_key not in {s.get('key') for s in latest.content.get('sections') or []}:
@@ -227,7 +297,7 @@ def request_build(actor, quote_id, *, section_key='', reason='', author=''):
                 job = ProposalBuildJob.objects.create(
                     quote=quote, requested_by=actor, source_keys=list(selection.source_keys),
                     source_snapshot=report.snapshot, section_key=section_key or '', reason=reason or '',
-                    summary={'author': author} if author == 'deterministic' else {},
+                    summary=summary,
                 )
         except IntegrityError:  # a concurrent request won the single active slot
             return _serialize_job(ProposalBuildJob.objects.get(quote=quote, status__in=('queued', 'running'))), False
@@ -309,6 +379,8 @@ def request_section_edit(actor, quote_id, section_key, payload):
         elif 'blocks' in payload:
             change['blocks'] = validate_section_blocks(section.get('blocks') or [], payload['blocks'], generated=generated)
         if 'title' in payload:
+            if section.get('rft'):
+                raise ValidationError({'title': 'Use a reviewed RFT structure correction to change a tender title.'})
             change['title'] = validate_title(payload['title'])
         return change
 
@@ -390,6 +462,10 @@ def run_build_job(job_id):
     job = _claim(job_id)
     if job is None:
         return {'processed': False}
+    from .rft_structure import RFTStructureError
+    from .proposal_package_mapping import PackageMappingError
+    from .tender_scope import TenderScopeIncomplete
+
     actor = job.requested_by
     try:
         from .proposal_workspace_service import _quote
@@ -401,11 +477,15 @@ def run_build_job(job_id):
                 _finish(job, 'failed', error_code='version_changed')
                 return {'processed': True, 'status': 'failed'}
         else:
-            selection, report, _ = _selection(quote, actor)
+            from .opportunity_analysis import refresh_legacy_docx
+
+            selection, report, rows = _selection(quote, actor)
             if report.snapshot != job.source_snapshot or list(selection.source_keys) != list(job.source_keys):
                 _finish(job, 'failed', error_code='selection_changed')
                 return {'processed': True, 'status': 'failed'}
+            refresh_legacy_docx(report, rows, actor)
             content, rendered = _generate(quote, actor, job, report, selection)
+        _acceptance(content, rendered['pdf'])
         try:
             with open(rendered['pdf'], 'rb') as handle:
                 deliverable = _store_deliverable(quote, actor, job, handle)
@@ -420,6 +500,15 @@ def run_build_job(job_id):
         version = _record_version(quote, actor, job, content, scope=scope)
     except AIProviderUnavailable:
         _finish(job, 'failed', error_code='ai_provider_unavailable')
+        return {'processed': True, 'status': 'failed'}
+    except PackageMappingError as error:
+        _finish(job, 'failed', error_code='package_mapping_unresolved', summary={'message': str(error)})
+        return {'processed': True, 'status': 'failed'}
+    except TenderScopeIncomplete as error:
+        _finish(job, 'failed', error_code='tender_package_basis_incomplete', summary={'message': str(error)})
+        return {'processed': True, 'status': 'failed'}
+    except RFTStructureError as error:
+        _finish(job, 'failed', error_code='rft_structure_unresolved', summary={'message': error.message})
         return {'processed': True, 'status': 'failed'}
     except (PermissionDenied, ValidationError) as error:
         code = 'authority_changed' if isinstance(error, PermissionDenied) else 'invalid_selection'
@@ -470,6 +559,12 @@ def _update_folder_after_build(actor, quote, job):
 # Findings a reviewer's edit settles for the edited section.
 EDIT_SETTLES = {'OPEN_POINT', 'OPEN_POINTS_SUMMARISED', 'UNSUPPORTED_STATEMENT_REMOVED', 'SECTION_NOT_DRAFTED',
                 'EDITORIAL_REVIEW_REQUIRED', 'TENDER_CLAUSE_NOT_FOUND'}
+ARTIFACT_CHECKS = {'LEGACY_REFERENCE', 'UNRESOLVED_PROPOSAL_FIELD', 'INTERNAL_CONTENT_IN_PROPOSAL',
+                   'PROPOSAL_RFT_MISMATCH', 'PROPOSAL_TITLE_MISMATCH', 'PROPOSAL_REVISION_MISMATCH',
+                   'PROPOSAL_DATE_MISMATCH', 'PROPOSAL_MASTER_PROTECTED', 'PROPOSAL_MASTER_NOT_EDITABLE',
+                   'PROPOSAL_FIGURE_MISSING', 'AUTHORED_OBJECT_LOST', 'TOC_PAGE_REFERENCE_UNVERIFIED',
+                   'UNAPPROVED_HISTORICAL_ANNEX', 'UNAPPROVED_SIGNATURE_OR_STAMP', 'DUPLICATE_SUBMISSION_LETTER',
+                   'PROPOSAL_IDENTITY_MISMATCH', 'PDF_ACCEPTANCE_FAILED'}
 
 
 def _section_state(version, key):
@@ -502,7 +597,7 @@ def with_generated_pages(content, version_number):
                if s.get('kind') in GENERATED_PAGE_KINDS and not s.get('override') and not s.get('blocks')]
     if not missing and content.get('layout'):
         return content
-    cfg = config()
+    cfg = version_config(content)
     result = copy.deepcopy(content)
     if not result.get('layout'):
         result['layout'] = template_layout(cfg)
@@ -567,17 +662,16 @@ def _render_edit(quote, job):
 
     from proposal_engine.authored import render, review_units
     from proposal_engine.convert import Converter
-    from .proposal_evidence import (covering_letter, evidence_section_keys, evidence_uploads, materialize,
-                                    materialize_letter)
-    from .technical_proposal_authoring import _ordinal, finding, paragraph_records
+    from .proposal_evidence import evidence_uploads, materialize, pinned_evidence
+    from .technical_proposal_authoring import finding, paragraph_records, revision_facts
 
-    cfg = config()
     key = job.section_key
     latest = QuoteTechnicalProposalVersion.objects.filter(quote=quote).order_by('-version').first()
     base = QuoteTechnicalProposalVersion.objects.filter(quote=quote, version=job.summary.get('base_version')).first()
     if latest is None or base is None or _section_state(latest, key) != _section_state(base, key):
         return None, None
     content = copy.deepcopy(latest.content)
+    cfg = version_config(content)
     kinds = {s['key']: s['kind'] for s in cfg['sections']}
     inputs = _reviewer_inputs(content)
     current = next((s for s in content['sections'] if s['key'] == key), {}) if key else {}
@@ -598,35 +692,43 @@ def _render_edit(quote, job):
         drafted.setdefault(name, {'blocks': []}).update(entry)
 
     next_number = (QuoteTechnicalProposalVersion.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
-    today, revision = date.today(), max(0, next_number - 1)
     facts = {name: item.get('value') for name, item in (content['build_meta'].get('facts') or {}).items()}
-    facts.update({'company': cfg['company']['name'], 'revision': revision, 'date': today.strftime('%d %B %Y'),
-                  'revision_line': f'REV {revision}, {_ordinal(today.day)} {today.strftime("%B %Y").upper()}'})
+    current_revision = revision_facts(next_number, date.today(), rft_driven=bool(cfg.get('rft_driven')))
+    facts.update(company=cfg['company']['name'], **current_revision)
     requirements = content.get('requirement_matrix') or []
     requirement_ids = {item['id'] for item in requirements}
+    intelligence = (content.get('requirement_coverage') or {}).get('schema') == 'tender_intelligence_v1'
     # Other sections keep their requirement links; the edited section keeps its links while its
     # blocks still cite tender sources, plus any requirement it cites directly.
     still_cited = {c for block in edited for c in block.get('citations') or []}
-    traceability = {}
+    traceability, links = {}, {}
     for row in content.get('traceability_matrix') or []:
         for linked in row.get('sections') or []:
-            if linked != key or still_cited:
-                traceability.setdefault(row['requirement_id'], set()).add(linked)
+            rid = row['requirement_id']
+            citations = set((row.get('section_citations') or {}).get(linked) or [])
+            if linked == key:
+                citations &= still_cited
+            if linked != key or (citations if intelligence else still_cited):
+                traceability.setdefault(rid, set()).add(linked)
+                links.setdefault(rid, {})[linked] = citations
     for citation in still_cited & requirement_ids:
         traceability.setdefault(citation, set()).add(key)
+        links.setdefault(citation, {}).setdefault(key, set()).add(citation)
 
-    evidence = evidence_uploads(quote.deal, evidence_section_keys(cfg))
-    issued_letter = covering_letter(quote.deal)
+    evidence = (pinned_evidence(quote.deal, content['sections']) if cfg.get('rft_driven')
+                else evidence_uploads(quote.deal, cfg))
+    evidence_manifest = {s['key']: s.get('attachments') or [] for s in content['sections']}
+    facts['archive_draft'] = any(item.get('reuse_status') == 'pending_approval'
+                                 for items in evidence_manifest.values() for item in items)
     with tempfile.TemporaryDirectory(prefix='proposal_edit_') as workdir:
         from .proposal_figures import figure_images, with_images
 
         converter = Converter(Path(workdir) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
         drafted = with_images(drafted, figure_images(quote.deal, [v.get('blocks') for v in drafted.values()], workdir))
         attachments = {k: materialize(u, Path(workdir) / 'evidence' / k) for k, u in evidence.items() if u}
-        letter = materialize_letter(issued_letter, Path(workdir) / 'letter') if issued_letter else None
         try:
             rendered = render(cfg, facts, drafted, requirements, traceability, converter, workdir,
-                              attachments=attachments, layout=layout, letter=letter)
+                              attachments=attachments, layout=layout, evidence_manifest=evidence_manifest)
         finally:
             converter.close()
         keep = Path(tempfile.mkdtemp(prefix='proposal_out_'))
@@ -636,7 +738,9 @@ def _render_edit(quote, job):
 
     findings = [f for f in content.get('build_findings') or []
                 if not (f.get('section') == key and f.get('code') in EDIT_SETTLES)
-                and not (f.get('severity') == 'INFO' and not f.get('section'))]
+                and not (f.get('severity') == 'INFO' and not f.get('section'))
+                and f.get('code') != 'LETTER_FROM_EOI'
+                and not (cfg.get('rft_driven') and f.get('code') in ARTIFACT_CHECKS)]
     findings.extend(finding(s, c, m) for s, c, m in rendered['findings'])
     if key:
         label = dict(review_units(cfg)).get(key, key)
@@ -645,11 +749,19 @@ def _render_edit(quote, job):
         findings.append(finding('INFO', 'LAYOUT_EDITED', f'Header and footer: {job.reason}'))
     for section in content['sections']:
         section['pages'] = rendered['section_pages'].get(section['key'])
+        previous_exclusions = content['build_meta'].get('excluded_evidence') or {}
+        if any(previous_exclusions.get(item['id']) != rendered['excluded_evidence'].get(item['id'])
+               for item in section.get('attachments') or []):
+            section['approved'], section['status'] = False, 'draft'
+            section['requirement_review_basis'] = None
         if key and section['key'] == key:
             if 'blocks' in job.summary and not job.summary.get('reset'):
                 section['blocks'] = edited
             section['findings'] = [f for f in findings if f.get('section') == key]
             section['approved'], section['status'] = False, 'draft'
+            section['requirement_review_basis'] = None
+            if intelligence:
+                section['requirement_ids'] = sorted(rid for rid, keys in traceability.items() if key in keys)
     _apply_reviewer_state(cfg, content['sections'], inputs, rendered)
     for section in content['sections']:
         if key and section['key'] == key:
@@ -660,19 +772,34 @@ def _render_edit(quote, job):
                     {'id': f'PAR-{key}', 'kind': 'generated', 'text': f"{section['title']} (generated from the template)",
                      'requirement_ids': [], 'evidence_ids': []}]
     content['layout'], content['layout_override'] = rendered['layout'], layout
-    content['traceability_matrix'] = [{'requirement_id': rid, 'sections': sorted(keys), 'result': 'mapped'}
-                                      for rid, keys in traceability.items()]
-    for row in content.get('compliance_matrix') or []:
-        where = sorted(traceability.get(row.get('requirement_id')) or [])
-        row.update({'proposal_section': where[0] if where else '', 'sections': where,
-                    'compliance_status': 'Addressed' if where else 'To be confirmed',
-                    'evidence_reference': [row['requirement_id']] if where else []})
-    content['requirement_coverage'] = {**(content.get('requirement_coverage') or {}), 'addressed': len(traceability)}
+    content['traceability_matrix'] = _mapping_records(traceability, links)
+    if intelligence:
+        from .tender_requirement_intelligence import update_matrix
+
+        update_matrix(content, traceability, content['compliance_matrix'])
+    else:
+        for row in content.get('compliance_matrix') or []:
+            where = sorted(traceability.get(row.get('requirement_id')) or [])
+            row.update({'proposal_section': where[0] if where else '', 'sections': where,
+                        'compliance_status': 'Addressed' if where else 'To be confirmed',
+                        'evidence_reference': [row['requirement_id']] if where else []})
+        content['requirement_coverage'] = {**(content.get('requirement_coverage') or {}), 'addressed': len(traceability)}
     content['issue_date'] = facts['date']
-    content['build_meta'] = {**content['build_meta'], 'job_id': str(job.pk), 'edited_section': key or 'layout'}
+    if cfg.get('rft_driven'):
+        content['build_meta']['facts'].update({key: {'value': value, 'source': 'Proposal workspace revision'}
+                                               for key, value in current_revision.items()})
+    content['build_meta'] = {**content['build_meta'], 'job_id': str(job.pk), 'edited_section': key or 'layout',
+                             'evidence_pages': rendered['evidence_pages'],
+                             'excluded_evidence': rendered['excluded_evidence']}
     content['build_findings'] = findings
     content['publication_validation'] = {'ready': False, 'blockers': []}
     return content, {'pdf': pdf, 'docx': docx}
+
+
+def _mapping_records(traceability, links):
+    return [{'requirement_id': rid, 'sections': sorted(keys), 'result': 'mapped',
+             'section_citations': {key: sorted(citations) for key, citations in links.get(rid, {}).items()}}
+            for rid, keys in sorted(traceability.items())]
 
 
 def _generate(quote, actor, job, report, selection):
@@ -681,40 +808,128 @@ def _generate(quote, actor, job, report, selection):
     from proposal_engine.convert import Converter
     from .technical_proposal_authoring import draft_section, finding, paragraph_records, proposal_facts
 
-    cfg = config()
+    from .rft_structure import RFTStructureError, structure_config
+    from .technical_proposal_authoring import excerpt_pool, is_primary_requirement, package_register
+    from .tender_requirement_intelligence import catalogue, source_coverage, update_matrix
+    from .proposal_supporting_documents import ensure_defaults
+
+    ensure_defaults(quote.deal, actor)
+    included_partial = []
+    requirements, sources, pool, standard, precedence = _tender(quote, actor, selection, included_partial)
+    latest = QuoteTechnicalProposalVersion.objects.filter(quote=quote).order_by('-version').first()
+    prior_meta = (latest.content.get('build_meta') or {}) if latest else {}
+    correction = (job.summary or {}).get('rft_correction') or prior_meta.get('rft_correction')
+    if correction and correction['snapshot'] != job.source_snapshot:
+        correction = None
+    structure = _rft_structure(quote, actor, sources, job.source_snapshot, correction)
+    from .rft_structure import same_outline
+
+    if job.section_key and not same_outline(structure, prior_meta.get('rft_structure')):
+        raise RFTStructureError('The governing technical bid structure changed. Generate a full new version.')
+    cfg = structure_config(config(), structure)
     if (job.summary or {}).get('author') == 'deterministic':
         import copy
         cfg = copy.deepcopy(cfg)
         cfg['author']['mode'] = 'deterministic'   # no AI for this build
-    from .technical_proposal_authoring import MAX_COMPLIANCE_ROWS, compliance_requirements, is_primary_requirement
-
-    requirements, sources, pool, standard, precedence = _tender(quote, actor, selection)
-    # Compliance and traceability cover the primary tender documents (RFT, SOW, TOR, bulletins,
-    # clarifications); referenced standards and specifications remain background excerpts only.
-    # Requirements arrive in authority order (latest Tender Bulletin first, RFT last) with the
-    # requirements a bulletin replaced already removed, so the row cap never drops a bulletin.
-    requirements = compliance_requirements(item for item in requirements if is_primary_requirement(item))
-    truncated = len(requirements) > MAX_COMPLIANCE_ROWS
-    requirements = requirements[:MAX_COMPLIANCE_ROWS]
+    requirements, audit = catalogue(requirements, precedence['superseded'], cfg, package_register(pool),
+                                    is_primary_requirement)
+    source_ledger = source_coverage(sources)
+    pool = excerpt_pool([row for row in requirements if row['candidate_outcome'] == 'validated'], sources,
+                        cfg['author']['max_excerpt_chars'])
     requirement_ids = {item['id'] for item in requirements}
     next_number = (QuoteTechnicalProposalVersion.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
     facts, provenance = proposal_facts(quote, pool, cfg, next_number)
-    latest = QuoteTechnicalProposalVersion.objects.filter(quote=quote).order_by('-version').first()
+    facts['_requirements'] = requirements
+    from proposal_engine.build_info import code_identity
+
+    # Which code builds this version: written into the PDF metadata and the version record.
+    facts['_build_identity'] = identity = code_identity()
+    if identity['stale_files']:
+        build_code_findings = [finding('ERROR', 'ENGINE_CODE_STALE',
+                                       f"The generator changed after this worker started ({identity['process_started']}): "
+                                       f"{', '.join(identity['stale_files'][:5])}. Restart the worker and generate again.")]
+    else:
+        build_code_findings = []
+    from .proposal_package_mapping import governing_packages, resolve_package_notes
+
+    package_notes = (job.summary or {}).get('package_notes')
+    same_tender = (latest and latest.content.get('source_snapshot') == job.source_snapshot
+                   and set(latest.content.get('selected_source_keys') or []) == set(job.source_keys))
+    if prior_meta.get('package_notes') and not same_tender and job.section_key:
+        raise RFTStructureError('The tender sources for the package mapping changed. Generate a full new version.')
+    if package_notes is None and same_tender:
+        package_notes = prior_meta.get('package_notes')
+    facts['_governing_packages'] = governing_packages(pool, package_notes or ())
+    from .tender_scope import build_scope, tender_package_basis
+
+    facts['_tender_basis'] = tender_package_basis(facts, provenance, facts['_governing_packages'], cfg)
+    if package_notes:
+        facts['_package_mapping'] = resolve_package_notes(package_notes, facts['_governing_packages'])
     prior = {s['key']: s for s in (latest.content.get('sections') or [])} if (
         job.section_key and latest and latest.content.get('template_version') == TEMPLATE_VERSION) else {}
     # Reviewer titles, generated-page overrides and header/footer survive every regeneration.
     same_template = bool(latest and latest.content.get('template_version') == TEMPLATE_VERSION)
     inputs = _reviewer_inputs(latest.content) if same_template else {}
+    # The RFT controls document titles. Carry only existing cover/letter overrides and
+    # inputs from the identical structure.
+    inputs = {key: value for key, value in inputs.items()
+              if key in {'cover', 'letter'} or structure == prior_meta.get('rft_structure')}
+    for key, value in inputs.items():
+        if key not in {'cover', 'letter'}:
+            value.pop('title', None)
     layout = latest.content.get('layout_override') if same_template else None
 
-    from .proposal_evidence import (covering_letter, evidence_section_keys, evidence_uploads, materialize,
-                                    materialize_letter)
+    from .proposal_evidence import attachment_record, evidence_uploads, materialize
+    from .proposal_supporting_documents import company_personnel_disciplines
 
     duplicate_evidence = {}
-    evidence = evidence_uploads(quote.deal, evidence_section_keys(cfg), duplicate_evidence)
-    issued_letter = covering_letter(quote.deal)
+    evidence = evidence_uploads(quote.deal, cfg, duplicate_evidence)
+    evidence_manifest = {key: [attachment_record(upload) for upload in uploads] for key, uploads in evidence.items()}
+    facts['archive_draft'] = any(item.get('reuse_status') == 'pending_approval'
+                                 for items in evidence_manifest.values() for item in items)
     drafted, excerpts_used = {}, set()
     findings = [finding(item['severity'], item['code'], item['message']) for item in precedence['findings']]
+    findings += build_code_findings
+    if prior_meta.get('package_notes') and not same_tender and not package_notes:
+        findings.append(finding('WARN', 'PACKAGE_MAPPING_SOURCE_CHANGED',
+                                'The tender selection changed. Recheck the package wording and deliverable mappings.'))
+    if correction:
+        findings.append(finding('INFO', 'RFT_STRUCTURE_CORRECTED', correction['reason']))
+    for section in cfg['sections']:
+        key = section['key']
+        section_evidence = evidence_manifest.get(key, [])
+        pending = [item['name'] for item in section_evidence if item.get('reuse_status') == 'pending_approval']
+        if (section.get('evidence_role') in {'resources', 'hse'}
+                and any(item.get('reuse_status') == 'company_reference' for item in section_evidence)
+                and not any(not item.get('reuse_status') for item in section_evidence)):
+            findings.append(finding('ERROR', 'PROJECT_EVIDENCE_REQUIRED',
+                                    f"{section['title']}: current-bid supporting evidence is required alongside the company references.")
+                            | {'section': key})
+        if pending and section['kind'] != 'letter':
+            findings.append(finding('ERROR', 'HISTORICAL_EVIDENCE_APPROVAL_REQUIRED',
+                                    f"{section['title']}: confirm current-bid applicability and reuse of " + ', '.join(pending))
+                            | {'section': key})
+            if section.get('evidence_role') == 'schedule':
+                period = (provenance.get('completion_period') or {}).get('value') or 'unconfirmed'
+                findings.append(finding('ERROR', 'HISTORICAL_SCHEDULE_BASELINE_UNRESOLVED',
+                                        f'Tender completion period: {period}. Reconcile the enclosed archived schedule with the governing tender and current dates.')
+                                | {'section': key})
+    readable = {source['source_key'] for source in source_ledger if source['outcome'] == 'complete'}
+    if set(selection.source_keys) - readable:
+        findings.append(finding('ERROR', 'TENDER_SOURCE_COVERAGE_INCOMPLETE',
+                                'One or more selected sources were only partially read or could not be processed.'))
+    for row in included_partial:
+        name = row['path'].rsplit('/', 1)[-1]
+        if row['pages_failed']:
+            # Pages without a text layer may hold requirements (drawings, scanned tables): a reviewer checks them.
+            findings.append(finding('ERROR', 'TENDER_SOURCE_COVERAGE_INCOMPLETE',
+                                    f'{name} governs the bid and was used, but pages '
+                                    f'{", ".join(map(str, row["pages_failed"]))} have no readable text. '
+                                    f'Check them for requirements.'))
+        else:
+            findings.append(finding('WARN', 'GOVERNING_SOURCE_PARTLY_READ',
+                                    f'{name} governs the bid and was used although it is marked partly read '
+                                    f'({row["diagnostic"] or "partial"}); its body text was read in full.'))
     for key, skipped in duplicate_evidence.items():
         findings.append(finding('INFO', 'EVIDENCE_DUPLICATE_SKIPPED',
                                 'Printed as PDF only (the Office version with the same name was left out): '
@@ -727,19 +942,22 @@ def _generate(quote, actor, job, report, selection):
     ai_parts = ai_failed = 0
     planning, planning_issue = planning_excerpt(quote, actor)
     if planning:
-        pool.append(planning)   # its duration and dates feed the work schedule, with a citation
-        findings.append(finding('INFO', 'PLANNING_CONNECTED', f"Planning project used: {planning['name']}"))
+        from proposal_engine.quality import duration_months
+
+        governing = duration_months(facts.get('completion_period'))
+        planned = duration_months(f"{planning['duration_months']} months")
+        if governing is not None and planned == governing:
+            pool.append(planning)
+        else:
+            findings.append(finding('ERROR', 'PLANNING_DURATION_MISMATCH',
+                                    f"Connected Planning duration: {planning['duration_months'] or 'unconfirmed'} months. "
+                                    f"Governing tender duration: {facts.get('completion_period') or 'unconfirmed'}."))
     else:
         findings.append(finding('WARN', planning_issue, (
             'No Planning project is connected to this opportunity; connect or create one under Preparation › '
             'Planning workspace so the work schedule uses its duration and dates.') if planning_issue == 'PLANNING_NOT_CONNECTED'
             else 'The connected Planning project could not be read with your access; the schedule uses the tender only.'))
     latest_sections = {s['key']: s for s in (latest.content.get('sections') or [])} if same_template else {}
-    letter_key = next((s['key'] for s in cfg['sections'] if s['kind'] == 'letter'), None)
-    if issued_letter and letter_key:
-        newest = max(issued_letter.values(), key=lambda upload: upload.created_at)
-        findings.append(finding('INFO', 'LETTER_FROM_EOI', f'Covering letter: {newest.name} version '
-                                                          f'{newest.version_number} from Correspondence') | {'section': letter_key})
     for section in cfg['sections']:
         if section['kind'] not in ('authored', 'evidence', 'not_applicable'):
             continue
@@ -747,11 +965,22 @@ def _generate(quote, actor, job, report, selection):
             # Documents enclosed after the drafted text (e.g. HSE questionnaire response).
             names = ', '.join(upload.name for upload in evidence[section['key']])
             findings.append(finding('INFO', 'EVIDENCE_ATTACHED', f"{section['title']}: {names}") | {'section': section['key']})
-        elif evidence.get(section['key']):
+        elif evidence.get(section['key']) and not any(row.get('reuse_status') == 'pending_approval'
+                                                       for row in evidence_manifest[section['key']]):
             # Enclosed company evidence replaces the placeholder; checked on every build.
             names = ', '.join(upload.name for upload in evidence[section['key']])
             drafted[section['key']] = {'blocks': []}
             findings.append(finding('INFO', 'EVIDENCE_ATTACHED', f"{section['title']}: {names}") | {'section': section['key']})
+            continue
+        if section['kind'] == 'evidence' and evidence.get(section['key']):
+            blocks = []
+            if section.get('evidence_role') == 'personnel':
+                disciplines, roster = company_personnel_disciplines(evidence_manifest[section['key']])
+                if disciplines:
+                    blocks = [{'type': 'heading', 'level': 1, 'text': 'Engineering personnel disciplines'},
+                              {'type': 'bullets', 'text': 'The Rejlers company personnel register lists the following disciplines.',
+                               'items': disciplines, 'source': 'generated', 'citations': [roster]}]
+            drafted[section['key']] = {'blocks': blocks}
             continue
         previous = prior.get(section['key'])
         if previous and section['key'] != job.section_key and section['kind'] != 'evidence':
@@ -764,6 +993,36 @@ def _generate(quote, actor, job, report, selection):
         outcome = draft_section(section, pool, standard, facts, cfg,
                                 reviewer_note=job.reason if section['key'] == job.section_key else '',
                                 previous_blocks=(latest_sections.get(section['key']) or {}).get('blocks'))
+        from .proposal_commitments import engineering_responses
+
+        role = section.get('evidence_role')
+        if role in {'hse', 'quality', 'schedule'}:
+            responses = engineering_responses([row for row in requirements if section['key'] in row['suggested_sections']], 6)
+            if responses:
+                outcome['blocks'] += [{'type': 'heading', 'level': 2, 'text': 'Tender-specific commitments'}, *responses]
+                outcome['cited'].update(identifier for block in responses for identifier in block['citations'])
+        if role == 'quality':
+            refs = list(dict.fromkeys(c for block in outcome['blocks'] for c in block.get('citations') or []))
+            outcome['blocks'] += [{'type': 'heading', 'level': 2, 'text': 'Value improvement and design verification'},
+                                   {'type': 'paragraph', 'citations': refs, 'text': (
+                                       'Rejlers will record design alternatives and value-improvement proposals in the design '
+                                       'review register. Rejlers will assess each option against technical performance, safety, '
+                                       'constructability, operations, schedule and cost, record the selected option, the decision '
+                                       'authority and any actions, and verify close-out before the affected deliverable is issued.')}]
+        rft = section.get('rft') or {}
+        instruction = str(rft.get('instructions') or '').strip()
+        if role == section['key'] and role.startswith('rft-') and instruction and all(
+                b.get('type') == 'part' or b.get('text', '').startswith('[To be written') for b in outcome['blocks']):
+            if instruction.casefold().strip('.') in {'n/a', 'not applicable'}:
+                narrative = 'Not Applicable'
+            else:
+                narrative = (f'Tender instruction: {instruction}\n\n'
+                             'The bidder’s applicability declaration and any supporting documents require authorized confirmation.')
+                outcome['findings'].append(finding('ERROR', 'RFT_APPLICABILITY_DECLARATION_REQUIRED',
+                                                   f"{section['title']}: confirm the current-bid declaration and evidence."))
+            outcome['blocks'] = [b for b in outcome['blocks'] if b['type'] == 'part'] + [
+                {'type': 'paragraph', 'text': narrative, 'source': 'generated', 'citations': [],
+                 'internal_only': narrative != 'Not Applicable'}]
         ai_parts += outcome.get('ai_parts', 0)
         ai_failed += outcome.get('ai_failed', 0)
         drafted[section['key']] = {'blocks': outcome['blocks']}
@@ -776,6 +1035,9 @@ def _generate(quote, actor, job, report, selection):
     if ai_parts and ai_failed == ai_parts:
         # Every AI call failed: storing a version would replace the proposal with empty sections.
         raise AIProviderUnavailable()
+
+    if prior and '_deliverable_audit' not in facts:
+        facts['_deliverable_audit'] = (latest.content.get('requirement_coverage') or {}).get('deliverable_register') or {}
 
     # Tender figures (DEC-TP-001): placed when the method statement is drafted afresh; a kept
     # method statement keeps its figures (and the reviewer's removals).
@@ -793,22 +1055,28 @@ def _generate(quote, actor, job, report, selection):
         if figures:
             drafted[method_key]['blocks'], figures = place_figures(drafted[method_key]['blocks'], figures, packages)
 
-    # A requirement is addressed where a section cites it directly, or cites a tender excerpt
-    # that contains the requirement's text.
-    pool_text = {item['id']: ' '.join(item['text'].split()).casefold() for item in pool}
-    requirement_text = {item['id']: ' '.join(item['requirement_text'].split()).casefold() for item in requirements}
-    traceability = {}
+    # Citations establish a candidate mapping. Approval of the cited content is a separate decision.
+    pool_text = {item['id']: (' '.join(item['text'].split()).casefold(), item.get('source_path') or item['source'])
+                 for item in pool}
+    by_source = {}
+    for item in requirements:
+        for ref in item['source_references']:
+            source = ref.get('source_path') or ref.get('source_file')
+            by_source.setdefault(source, set()).add((item['id'], ' '.join(ref['requirement_text'].split()).casefold()))
+    traceability, links = {}, {}
     for key, value in drafted.items():
         for block in value['blocks']:
             for citation in block.get('citations') or []:
                 if citation in requirement_ids:
                     traceability.setdefault(citation, set()).add(key)
+                    links.setdefault(citation, {}).setdefault(key, set()).add(citation)
                     continue
-                window = pool_text.get(citation)
-                if window:
-                    for rid, text in requirement_text.items():
-                        if text and text[:200] in window:
+                if citation in pool_text:
+                    window, source = pool_text[citation]
+                    for rid, text in by_source.get(source, ()):
+                        if text and text in window:
                             traceability.setdefault(rid, set()).add(key)
+                            links.setdefault(rid, {}).setdefault(key, set()).add(citation)
     unaddressed = len(requirement_ids - set(traceability))
     if unaddressed:
         findings.append(finding('WARN', 'REQUIREMENT_NOT_ADDRESSED',
@@ -840,10 +1108,9 @@ def _generate(quote, actor, job, report, selection):
                         for key, uploads in evidence.items() if uploads}
         render_input = with_images(render_input, figure_images(
             quote.deal, [value.get('blocks') for value in render_input.values()], workdir))
-        letter = materialize_letter(issued_letter, Path(workdir) / 'letter') if issued_letter else None
         try:
             rendered = render(cfg, facts, render_input, requirements, traceability, converter, workdir,
-                              attachments=attachments, layout=layout, letter=letter)
+                              attachments=attachments, layout=layout, evidence_manifest=evidence_manifest)
         finally:
             converter.close()
         findings.extend(finding(s, c, m) for s, c, m in rendered['findings'])
@@ -854,10 +1121,15 @@ def _generate(quote, actor, job, report, selection):
         docx.write_bytes(Path(rendered['docx']).read_bytes())
 
     pool_by_id = {item['id']: item for item in pool + standard}
+    findings = [f for f in findings if f.get('code') != 'EVIDENCE_ATTACHED'] + [
+        finding('INFO', 'EVIDENCE_ATTACHED', f"{s['title']}: {', '.join(enclosed)}") | {'section': s['key']}
+        for s in cfg['sections'] if (enclosed := [item['name'] for item in evidence_manifest.get(s['key'], [])
+                                                 if item['id'] in rendered['evidence_pages']])]
     labels = dict(review_units(cfg))
     sections = []
     for key, title in review_units(cfg):
-        kind = next(s['kind'] for s in cfg['sections'] if s['key'] == key)
+        spec = next(s for s in cfg['sections'] if s['key'] == key)
+        kind = spec['kind']
         override = (inputs.get(key) or {}).get('override')
         blocks = (inputs[key]['blocks'] if override else rendered['generated'].get(key)) if kind in (
             'cover', 'letter', 'compliance') else drafted.get(key, {}).get('blocks') or []
@@ -867,13 +1139,18 @@ def _generate(quote, actor, job, report, selection):
             paragraphs = [{'id': f'PAR-{key}', 'kind': 'generated', 'text': f'{title} (generated from the template)',
                            'requirement_ids': [], 'evidence_ids': []}]
         previous = prior.get(key)
+        attachments = evidence_manifest.get(key, [])
+        approved = bool(previous and previous.get('approved') and key != job.section_key
+                        and previous.get('attachments', []) == attachments)
         sections.append({
             'key': key, 'title': title, 'kind': kind, 'blocks': blocks, 'paragraphs': paragraphs, 'items': paragraphs,
             'findings': [f for f in findings if f.get('section') == key],
-            'pages': rendered['section_pages'].get(key), 'requirement_ids': [],
-            'attachments': [{'id': f'radai-{u.pk}', 'name': u.name} for u in evidence.get(key) or []],
-            'approved': bool(previous and previous.get('approved') and key != job.section_key),
-            'status': 'approved' if previous and previous.get('approved') and key != job.section_key else 'draft',
+            'pages': rendered['section_pages'].get(key),
+            'requirement_ids': sorted(rid for rid, keys in traceability.items() if key in keys),
+            'attachments': attachments,
+            'approved': approved, 'status': 'approved' if approved else 'draft',
+            'parent': spec.get('parent'), 'depth': spec.get('depth', 1), 'rft': spec.get('rft'),
+            'requirement_review_basis': previous.get('requirement_review_basis') if approved else None,
         })
     registry = {cid: {'kind': pool_by_id[cid]['kind'], 'source': pool_by_id[cid]['source'],
                       'location': pool_by_id[cid]['location'], 'excerpt': pool_by_id[cid]['text'][:600]}
@@ -885,16 +1162,6 @@ def _generate(quote, actor, job, report, selection):
                 registry[block['figure_id']] = {'kind': 'tender_figure', 'source': block.get('source') or '',
                                                 'location': f"page {block.get('page')}",
                                                 'excerpt': str(block.get('caption') or '')[:600]}
-    matrix = []
-    for requirement in requirements:
-        where = sorted(traceability.get(requirement['id']) or [])
-        matrix.append({'requirement_id': requirement['id'], 'proposal_section': where[0] if where else '',
-                       'sections': where, 'compliance_status': 'Addressed' if where else 'To be confirmed',
-                       'evidence_reference': [requirement['id']] if where else [],
-                       'authority': requirement.get('authority') or '',
-                       'amended_by': requirement.get('amended_by_authority') or [],
-                       'review_note': ('Amended by ' + ', '.join(requirement['amended_by_authority'])
-                                       if requirement.get('amended_by_authority') else '')})
     content = {
         'title': f"{quote.deal.deal_code} Technical Proposal", 'template_version': TEMPLATE_VERSION,
         'client_name': quote.client.company_name, 'opportunity_title': quote.deal.deal_name,
@@ -902,12 +1169,13 @@ def _generate(quote, actor, job, report, selection):
         'revision': next_number, 'issue_date': facts['date'],
         'analysis_status': report.status, 'source_snapshot': job.source_snapshot,
         'selected_source_keys': list(job.source_keys),
-        'requirement_coverage': {'requirements': len(requirement_ids), 'addressed': len(traceability),
-                                 'documents': len(sources)},
-        'requirement_matrix': requirements, 'normalized_requirement_matrix': [], 'requirement_normalization': {},
-        'compliance_matrix': matrix,
-        'traceability_matrix': [{'requirement_id': rid, 'sections': sorted(keys), 'result': 'mapped'}
-                                for rid, keys in traceability.items()],
+        'requirement_coverage': {'schema': 'tender_intelligence_v1', 'documents': len(sources),
+                                 'complete_documents': len(readable), 'source_processing': source_ledger,
+                                 'deliverable_register': facts.get('_deliverable_audit') or {},
+                                 'semantic_completeness_verified': False},
+        'requirement_matrix': requirements, 'normalized_requirement_matrix': [],
+        'requirement_normalization': {'audit': audit, 'extraction': precedence.get('extraction') or {}},
+        'traceability_matrix': _mapping_records(traceability, links),
         'evidence_registry': registry, 'publication_validation': {'ready': False, 'blockers': []},
         'sections': sections, 'document_registry': [], 'amendments': precedence['amendments'],
         'tender_bulletins': precedence['bulletins'],
@@ -916,20 +1184,29 @@ def _generate(quote, actor, job, report, selection):
                                      'requirement_text': item['requirement_text'][:600],
                                      'superseded_by': item.get('superseded_by_authority') or []}
                                     for item in precedence['superseded']],
-        'requirements_included': len(requirements), 'requirements_truncated': truncated,
+        'requirements_included': len(requirements), 'requirements_truncated': False,
         'build_meta': {'engine': 'proposal_engine', 'standard': TEMPLATE_VERSION, 'job_id': str(job.pk),
-                       'facts': provenance, 'labels': labels, 'author_mode': cfg['author'].get('mode', 'ai')},
+                       'facts': provenance, 'labels': labels, 'author_mode': cfg['author'].get('mode', 'ai'),
+                       'rft_structure': structure, 'rft_correction': correction, 'evidence_pages': rendered['evidence_pages'],
+                       'package_notes': package_notes or {}, 'excluded_evidence': rendered['excluded_evidence'],
+                       'code': facts.get('_build_identity') or {},
+                       # Every tender package in order, as the PDF acceptance check expects them.
+                       'tender_basis': facts['_tender_basis'],
+                       'packages': (facts['_tender_basis'] or {}).get('packages') or [
+                                    {'number': number, 'code': package.get('key') or '', 'title': package.get('title') or ''}
+                                    for number, package in enumerate((facts.get('_scope_packages') or (None, []))[1], 1)],
+                       'governing_partial_sources': [row['path'] for row in included_partial]},
         'build_findings': [{k: v for k, v in f.items() if k != 'section'} | ({'section': f['section']} if f.get('section') else {})
                            for f in findings],
         'build_inventory': [],
         'layout': rendered['layout'], 'layout_override': layout,
     }
     _apply_reviewer_state(cfg, sections, inputs, rendered)
+    update_matrix(content, traceability, (latest.content.get('compliance_matrix') or []) if prior else [])
     # The tender scope of this generation (DEC-TP-002); recorded with the version, not stored in it.
-    from .tender_scope import build_scope
     content['_tender_scope'] = build_scope(facts=facts, provenance=provenance, pool=pool, config=cfg,
                                            sections=drafted_sections, requirements=requirements,
-                                           truncated=truncated, precedence=precedence)
+                                           truncated=False, precedence=precedence)
     return content, {'pdf': pdf, 'docx': docx}
 
 
@@ -954,6 +1231,36 @@ def _store_deliverable(quote, actor, job, handle):
                                   subfolder_id=folder)
     return {'file_id': item['id'], 'name': name, 'sha256': digest, 'size': len(data),
             'document_version': item.get('version')}
+
+
+def acceptance_expectations(content):
+    """What the printed PDF must show, from the version's own build record."""
+    meta = content.get('build_meta') or {}
+    company = config()['company']
+    return {'packages': meta.get('packages') or [],
+            'require_package_codes': bool(meta.get('tender_basis')),
+            'overall_duration': ((meta.get('facts') or {}).get('completion_period') or {}).get('value'),
+            'signatory': [company['signatory'], *company['signatory_title']],
+            'client': content.get('client_name') or ''}
+
+
+def _acceptance(content, pdf_path):
+    """Run the PDF acceptance check (proposal_engine.acceptance) on an RFT-outline (revision 2+)
+    build; a failure is recorded on the version and blocks publication."""
+    from proposal_engine.acceptance import check_pdf
+    from .technical_proposal_authoring import finding
+
+    meta = content.get('build_meta') or {}
+    if (meta.get('rft_structure') or {}).get('outline', 1) < 2:
+        return None   # versions built before the RFT-outline revision keep their original reading
+    expect = acceptance_expectations(content)
+    result = check_pdf(pdf_path, expect)
+    meta['acceptance'] = {key: result[key] for key in ('passed', 'rules', 'failures', 'insert_fields_only', 'pages')}
+    for failure in result['failures'][:40]:
+        pages = f" (pages {', '.join(map(str, failure['pages'][:12]))})" if failure['pages'] else ''
+        content['build_findings'].append(finding('ERROR', 'PDF_ACCEPTANCE_FAILED',
+                                                 f"{failure['rule']}: {failure['message'][:300]}{pages}"))
+    return result
 
 
 def _store_word(quote, job, path):

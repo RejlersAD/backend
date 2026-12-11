@@ -7,11 +7,12 @@ opportunity; the CLI can run the same checks on a folder.
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from pathlib import Path
 
 DAYS_PER = {'day': 1.0, 'week': 7.0, 'month': 30.4375}
 
-_AMOUNT_UNIT = r'(\d{1,4})\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(days?|weeks?|months?)\b'
+_AMOUNT_UNIT = r'(\d{1,4}(?:\.\d{1,4})?)\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(days?|weeks?|months?)\b'
 DURATION = re.compile(_AMOUNT_UNIT, re.I)
 # An overall duration as a proposal states it ("project duration of 12 months", "Overall completion
 # 193 days"); phase and activity durations are not overall durations and are not matched.
@@ -27,7 +28,19 @@ def duration_days(text):
     match = DURATION.search(str(text or ''))
     if not match:
         return None
-    return round(int(match.group(1)) * DAYS_PER[match.group(2).casefold().rstrip('s')])
+    return round(float(match.group(1)) * DAYS_PER[match.group(2).casefold().rstrip('s')])
+
+
+def duration_months(text):
+    """Preserve contractual month values; convert other calendar units at Planning precision."""
+    match = DURATION.search(str(text or ''))
+    if not match or re.search(r'\bworking\b', match[0], re.I):
+        return None
+    value = Decimal(match[1])
+    unit = match[2].casefold().rstrip('s')
+    if unit == 'month':
+        return value if value > 0 else None
+    return (value * Decimal(str(DAYS_PER[unit])) / Decimal('30.4375')).quantize(Decimal('0.0001')) if value > 0 else None
 
 
 def _block_texts(block):

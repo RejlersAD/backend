@@ -1,0 +1,438 @@
+# Historical reference only. SHA-256 identifies the exact archived revision where a
+# component has no independently verified revision number. All page ranges are 1-based, inclusive.
+quote: Q-101505
+revision: "0"
+tender: "6000116210"
+title: The Study & FEED for Miscellaneous Works
+issued: "2025-09-08"
+reference_pages: 473
+reference_sha256: d6b506657d14ea217803ad4dae3067ebcd0be5a13fbe4fcc92a0c0b29cdd87f0
+assets:
+  cover:
+    [
+      "0_Cover/Cov Page Q-101505.pdf",
+      5c059319b915785a0ac890e72285d8c48556accb2792a8c95ddab887a8186fed,
+    ]
+  letter:
+    [
+      "0_Cover/Letter T Q1505-.pdf",
+      1e66db646f4ea5c27141fa6a3de4cb46980212f191e00c306a15ff7d50b24ae0,
+    ]
+  frontmatter:
+    [
+      "0_Cover/TOC_Rejlers.pdf",
+      4daf7be9eba3d06f9605dede794237c970e0c2469b529544f24da6ee9019fd7f,
+    ]
+  qualification:
+    [
+      "1_ QS/1.QS (101505).pdf",
+      97f71d58462f1471575a57c19382a803d63046e0f6763a888102d70f9fb5c0c7,
+    ]
+  feed:
+    [
+      "2_ Technical bid/2.1 Previous Experience/FEED Experience List.pdf",
+      76d9dc4713138fccfc5989d013f6abb5beab39eb40ce1e19171979c86f7ee435,
+    ]
+  references:
+    [
+      "2_ Technical bid/2.1 Previous Experience/2507RA~1.DOC.pdf",
+      486efb9da1fcbe812920fe5e64e4e1eb692c91d559ac1fa9434365248d3746a8,
+    ]
+  resources:
+    [
+      "2_ Technical bid/2.2 Organization and Resources/Resources.pdf",
+      88e02559995a62f398d182e44f5ccd23c2317471355163911b8f2e2325196062,
+    ]
+  execution:
+    [
+      "2_ Technical bid/2.1 Project Execution Strategy/EXECUT~1.DOC.pdf",
+      2d9e517194f0237d88f25c1bfcb1b0c447ea6b551993210d88dd006d43e6faf9,
+    ]
+  deliverables:
+    [
+      "2_ Technical bid/2.1 Project Execution Strategy/LISTOF~1.DOC.pdf",
+      ddcbe86f99c825e5629d60cc778e5eb8103d67fb56e6119e5a6e8f4ca52cc64d,
+    ]
+  schedule:
+    [
+      "2_ Technical bid/2.4 Project Control requirements/C&FTHE~1.PDF",
+      e82e4a1770e7eded7a3c2e4f7c2b22a7e1e49f51bc499a79d38ac29f945b3cbc,
+    ]
+  subcontractors:
+    [
+      "2_ Technical bid/2.5 Proposed Subcontractors/Subcon.pdf",
+      de281cfd75b2d4cde74b73a2ca22c296ed63041033881514a6953f23dba1f37d,
+    ]
+  hse:
+    [
+      "2_ Technical bid/2.5 HSE Management/HSE Bid Technical Evaluation Questionnaire Response_31Aug2025.pdf",
+      db1f1b3b0e2cf3ebe7a1b2bdb0140d93a976e4b2f7621badfe43d93824ddd0c3,
+    ]
+  business_venture:
+    [
+      3_BV/BV.pdf,
+      ef65862b0379d6e79d129fdcb8f9278691720eb155c25b72e5d9eb4d3c39b65f,
+    ]
+  investment_plan:
+    [
+      "4_Investment plan/IP.pdf",
+      0552d259b29f7011769dcd61a6363a4a75ad18bf5f6d6aa08aa2ee76e8abb268,
+    ]
+  taziz:
+    [
+      "5_Ta’ziz Industrial Park/TIP.pdf",
+      3c10e755e7ad321f7f28f21dd056cb632b9a90584833723a0f5012cbeb77f002,
+    ]
+  new_entity:
+    [
+      "6_Investment plan as a new Manufacturing entity/IP for NPE.pdf",
+      0ab02d5973154e33214b897b6ecf245dc9ae91ea993066c4ed2c67a98d8f8630,
+    ]
+  cover_word:
+    [
+      "0_Cover/Cov Page Q-101505.docx",
+      232a88393533b78218106a3800c5d066e1a16a4d2c5bde138b9544e208768720,
+    ]
+  letter_word:
+    [
+      "0_Cover/Letter T Q1505.docx",
+      130f4ad33ec2024f4bb30760bd44988d1b599de55dd3bd914724e8b0b2743cd0,
+    ]
+  qualification_word:
+    [
+      "1_ QS/1.QS (101505).docx",
+      eae43f456750096cc2925233a020ced0a95740cccc1eecffea0314a151ae503e,
+    ]
+  execution_word:
+    [
+      "2_ Technical bid/2.1 Project Execution Strategy/Execution Plan (Q-101505).docx",
+      8062ed985cf82813be2a70019a215a4d0807cf2cf0009cd7d6c77ae3966e5e21,
+    ]
+  deliverables_word:
+    [
+      "2_ Technical bid/2.1 Project Execution Strategy/List of Deliverables.docx",
+      72572c0ad094ae78c44fe7bfcdf1bc7b71d4a86acd6f70ad5c95c18564a0a218,
+    ]
+  subcontractors_word:
+    [
+      "2_ Technical bid/2.5 Proposed Subcontractors/Subcon.docx",
+      02d4448fe70f5d6dc2a2372113949a98f33892047d66eea695880c7dece02647,
+    ]
+  business_venture_word:
+    [
+      3_BV/BV.docx,
+      0a6ad269c3358ca24184d7d33a35c13dcf1e46718fef80bbc51fddb30b887d06,
+    ]
+  investment_plan_word:
+    [
+      "4_Investment plan/IP.docx",
+      9be54d97245b4d96f9c0c50dc6d76b920379ee2984e48bad5bf9,
+    ]
+  taziz_word:
+    [
+      "5_Ta’ziz Industrial Park/TIP.docx",
+      b02535b7ba7a85d41fe983bd45244c471120b5d8447b314ff120ffaf514f860a,
+    ]
+  new_entity_word:
+    [
+      "6_Investment plan as a new Manufacturing entity/IP for NPE.docx",
+      daf4807eb449f198a08083495c29e01b5c0696744c7c2f983330194899badb85,
+    ]
+# Titles, numbering and parents come from the controlled section tree in
+# rejlers_adnoc_standard.yaml. The sequence here pins its reference page boundaries.
+# Each row lists the section, component, asset, source pages and binder pages.
+sequence:
+  - {
+      section: cover,
+      component: cover,
+      asset: cover,
+      source: [1, 1],
+      pages: [1, 1],
+      word: cover_word,
+    }
+  - {
+      section: letter,
+      component: letter,
+      asset: letter,
+      source: [1, 2],
+      pages: [2, 3],
+      word: letter_word,
+    }
+  - {
+      section: toc,
+      component: toc,
+      asset: frontmatter,
+      source: [1, 1],
+      pages: [4, 4],
+      frontmatter: true,
+    }
+  - {
+      section: qs,
+      component: divider,
+      asset: frontmatter,
+      source: [2, 2],
+      pages: [5, 5],
+      frontmatter: true,
+    }
+  - {
+      section: qs,
+      component: qualification_statement,
+      asset: qualification,
+      source: [1, 1],
+      pages: [6, 6],
+      word: qualification_word,
+    }
+  - {
+      section: technical_bid,
+      component: divider,
+      asset: frontmatter,
+      source: [3, 3],
+      pages: [7, 7],
+      frontmatter: true,
+    }
+  - {
+      section: experience,
+      component: divider,
+      asset: frontmatter,
+      source: [4, 4],
+      pages: [8, 8],
+      frontmatter: true,
+    }
+  - {
+      section: experience,
+      component: experience_list_body,
+      asset: feed,
+      source: [1, 58],
+      pages: [9, 66],
+    }
+  - {
+      section: experience,
+      component: me_reference_list,
+      asset: references,
+      source: [1, 24],
+      pages: [67, 90],
+    }
+  - {
+      section: experience,
+      component: experience_list_closing,
+      asset: feed,
+      source: [83, 83],
+      pages: [91, 91],
+    }
+  - {
+      section: resources,
+      component: divider,
+      asset: frontmatter,
+      source: [5, 5],
+      pages: [92, 92],
+      frontmatter: true,
+    }
+  - {
+      section: corporate_org,
+      component: divider,
+      asset: resources,
+      source: [1, 1],
+      pages: [93, 93],
+      frontmatter: true,
+    }
+  - {
+      section: corporate_org,
+      component: corporate_org_chart,
+      asset: resources,
+      source: [2, 8],
+      pages: [94, 100],
+    }
+  - {
+      section: key_personnel,
+      component: divider,
+      asset: resources,
+      source: [9, 9],
+      pages: [101, 101],
+      frontmatter: true,
+    }
+  - {
+      section: key_personnel,
+      component: key_personnel_list,
+      asset: resources,
+      source: [10, 16],
+      pages: [102, 108],
+    }
+  - {
+      section: project_org,
+      component: divider,
+      asset: resources,
+      source: [17, 17],
+      pages: [109, 109],
+      frontmatter: true,
+    }
+  - {
+      section: project_org,
+      component: project_org_chart,
+      asset: resources,
+      source: [18, 20],
+      pages: [110, 112],
+    }
+  - {
+      section: cvs,
+      component: divider,
+      asset: resources,
+      source: [21, 21],
+      pages: [113, 113],
+      frontmatter: true,
+    }
+  - {
+      section: cvs,
+      component: cvs,
+      asset: resources,
+      source: [22, 91],
+      pages: [114, 183],
+    }
+  - {
+      section: execution,
+      component: divider,
+      asset: frontmatter,
+      source: [6, 6],
+      pages: [184, 184],
+      frontmatter: true,
+    }
+  - {
+      section: execution,
+      component: execution_plan,
+      asset: execution,
+      source: [1, 32],
+      pages: [185, 216],
+      word: execution_word,
+    }
+  - {
+      section: execution,
+      component: execution_workflow_appendix,
+      asset: execution,
+      source: [33, 33],
+      pages: [217, 217],
+    }
+  - {
+      section: execution,
+      component: appendix_ii_divider,
+      asset: execution,
+      source: [34, 34],
+      pages: [218, 218],
+      frontmatter: true,
+    }
+  - {
+      section: execution,
+      component: deliverables_list,
+      asset: deliverables,
+      source: [1, 16],
+      pages: [219, 234],
+      word: deliverables_word,
+    }
+  - {
+      section: schedule,
+      component: divider,
+      asset: frontmatter,
+      source: [7, 7],
+      pages: [235, 235],
+      frontmatter: true,
+    }
+  - {
+      section: schedule,
+      component: work_schedule,
+      asset: schedule,
+      source: [1, 49],
+      pages: [236, 284],
+    }
+  - {
+      section: subcontractors,
+      component: divider,
+      asset: frontmatter,
+      source: [8, 8],
+      pages: [285, 285],
+      frontmatter: true,
+    }
+  - {
+      section: subcontractors,
+      component: subcontractors,
+      asset: subcontractors,
+      source: [1, 1],
+      pages: [286, 286],
+      word: subcontractors_word,
+    }
+  - {
+      section: hse,
+      component: divider,
+      asset: frontmatter,
+      source: [9, 9],
+      pages: [287, 287],
+      frontmatter: true,
+    }
+  - {
+      section: hse,
+      component: hse_response,
+      asset: hse,
+      source: [1, 178],
+      pages: [288, 465],
+    }
+  - {
+      section: business_venture,
+      component: divider,
+      asset: frontmatter,
+      source: [10, 10],
+      pages: [466, 466],
+      frontmatter: true,
+    }
+  - {
+      section: business_venture,
+      component: business_venture,
+      asset: business_venture,
+      source: [1, 1],
+      pages: [467, 467],
+      word: business_venture_word,
+    }
+  - {
+      section: investment_plan,
+      component: divider,
+      asset: frontmatter,
+      source: [11, 11],
+      pages: [468, 468],
+      frontmatter: true,
+    }
+  - {
+      section: investment_plan,
+      component: investment_plan,
+      asset: investment_plan,
+      source: [1, 1],
+      pages: [469, 469],
+      word: investment_plan_word,
+    }
+  - {
+      section: taziz,
+      component: divider,
+      asset: frontmatter,
+      source: [12, 12],
+      pages: [470, 470],
+      frontmatter: true,
+    }
+  - {
+      section: taziz,
+      component: taziz,
+      asset: taziz,
+      source: [1, 1],
+      pages: [471, 471],
+      word: taziz_word,
+    }
+  - {
+      section: new_entity,
+      component: divider,
+      asset: frontmatter,
+      source: [13, 13],
+      pages: [472, 472],
+      frontmatter: true,
+    }
+  - {
+      section: new_entity,
+      component: new_entity_plan,
+      asset: new_entity,
+      source: [1, 1],
+      pages: [473, 473],
+      word: new_entity_word,
+    }

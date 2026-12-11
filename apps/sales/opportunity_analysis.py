@@ -109,7 +109,7 @@ def authority(deal, actor):
 
 def inventory(deal, actor):
     from .proposal_engine_service import is_generated_output
-    from .proposal_evidence import is_company_evidence
+    from .proposal_evidence import archive_provenance, is_company_evidence
     """No listing/page limit: every current tracked revision participates."""
     sources = []
     # Outgoing letters are stored in the same Correspondence folder as client
@@ -134,6 +134,8 @@ def inventory(deal, actor):
         file_id = 'radai-' + str(row.pk) if row.provider == 'radai' else remote_id
         if row.folder_key == 'correspondence' and (row.provider, file_id) in letter_files:
             continue
+        if is_company_evidence(row.folder_key, row.source_path) and archive_provenance(row.source_path):
+            continue  # explicitly managed draft annexes carry no tender authority
         # Generated technical-proposal outputs and the Technical Proposal folder's templates
         # (DEC-TP-001) are not sources; company evidence enclosed in a proposal section is.
         if not is_company_evidence(row.folder_key, row.source_path) and is_generated_output(row.folder_key, row.name, row):
@@ -472,7 +474,7 @@ def validate_claims(proposal, text):
     return result
 
 
-def _extract_source(source, deal, actor):
+def _extract_source(source, deal, actor, *, coverage=None):
     metadata = source.metadata
     if metadata.get('provider') == 'email_attachment':
         intake = visible_email_intakes(actor).get(pk=metadata['intake_id'], opportunity=deal)
@@ -482,7 +484,7 @@ def _extract_source(source, deal, actor):
         attachment = intake.source_attachments.get(pk=metadata['attachment_id'])
         stream = read_attachment(attachment)
         try:
-            return extract_analysis_chunks(stream, attachment.name, attachment.size)
+            return extract_analysis_chunks(stream, attachment.name, attachment.size, coverage=coverage)
         finally:
             stream.close()
     if metadata['provider'] == 'email_intake':
@@ -497,9 +499,54 @@ def _extract_source(source, deal, actor):
         return [], 'remote_identity_unavailable'
     stream, name = download_workspace_file(deal, actor, metadata['folder'], metadata['file_id'])
     try:
-        return extract_analysis_chunks(stream, name, metadata['size'])
+        return extract_analysis_chunks(stream, name, metadata['size'], coverage=coverage)
     finally:
         stream.close()
+
+
+def refresh_legacy_docx(report, sources, actor):
+    """Upgrade only the selected body-only cache entries for the current inventory."""
+    recovered = {}
+    for source in sources:
+        if source.diagnostic != 'document_body_only':
+            continue
+        coverage = {}
+        try:
+            parts, diagnostic = _extract_source(source, report.opportunity, actor, coverage=coverage)
+        except PermissionDenied:
+            raise
+        except Exception:
+            logger.warning('DOCX extraction refresh failed for analysis source %s', source.pk)
+            continue
+        if parts:
+            recovered[source.pk] = (source.identity, parts, diagnostic, coverage)
+    if not recovered:
+        return
+    with transaction.atomic():
+        locked = Report.objects.select_for_update().get(pk=report.pk)
+        if locked.dirty or locked.snapshot != report.snapshot or locked.lease_token:
+            return
+        changed = False
+        for source in locked.sources.select_for_update().filter(pk__in=recovered, diagnostic='document_body_only'):
+            identity, parts, diagnostic, coverage = recovered[source.pk]
+            if source.identity != identity:
+                continue
+            source.chunks.all().delete()
+            Chunk.objects.bulk_create([Chunk(source=source, ordinal=index, location=location,
+                                            text=storable_text(text), status='ready')
+                                       for index, (location, text) in enumerate(parts)])
+            source.diagnostic, source.status = diagnostic, 'partial' if diagnostic else 'ready'
+            source.metadata = {**source.metadata, 'extraction_coverage': coverage}
+            source.references = document_references('\n'.join(text for _, text in parts))
+            source.save(update_fields=['diagnostic', 'status', 'metadata', 'references'])
+            changed = True
+        if changed:
+            result = _compile(locked)
+            result['extraction_signature'] = _extraction_signature(locked)
+            result['manager_review'] = _manager_review(locked, report.opportunity, result)
+            report.status = locked.status = 'partial' if locked.sources.exclude(status='ready').exists() else 'ready'
+            locked.result = result
+            locked.save(update_fields=['result', 'status', 'updated_at'])
 
 
 def _compile(report):
@@ -751,11 +798,13 @@ def run_analysis_step(report_id):
         final = None
         if source:
             try:
-                parts, diagnostic = _extract_source(source, deal, actor)
+                extraction_coverage = {}
+                parts, diagnostic = _extract_source(source, deal, actor, coverage=extraction_coverage)
                 extracted = (parts, diagnostic)
             except PermissionDenied:
                 raise
             except Exception:
+                extraction_coverage = {}
                 extracted = ([], 'source_unavailable_or_invalid')
         else:
             chunk = Chunk.objects.filter(source__report=report, status='queued').select_related('source').order_by('id').first()
@@ -802,6 +851,7 @@ def run_analysis_step(report_id):
                                               for index, (location, text) in enumerate(parts)])
                     source.status = 'extracted' if parts else 'failed'
                     source.diagnostic = diagnostic
+                    source.metadata = {**source.metadata, 'extraction_coverage': extraction_coverage}
                     source.references = document_references('\n'.join(text for _, text in parts))
                     source.save()
                 locked.status = 'queued'

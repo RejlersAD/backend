@@ -4,6 +4,7 @@
 standard:
   id: rejlers-adnoc-technical-v1
   baseline: Q-101505 Rev 0
+  reference_manifest: q101505_rev0.yaml
 
 company:
   name: Rejlers International Engineering Solutions AB
@@ -116,6 +117,20 @@ registers:
 # (same anchors as write-back). `routes` file the past bid's other files; the rest go to `rest`.
 # `proposal_folders` / `internal_folders`: the bid folder structure (03_Proposal / 04_Internal).
 thomas_layout:
+  # Verified company material in the default collection. New source revisions need their own mapping.
+  supporting_default_references:
+    88e02559995a62f398d182e44f5ccd23c2317471355163911b8f2e2325196062:
+      - {name: 'Rejlers corporate organization charts.pdf', pages: [1, 8]}
+    db1f1b3b0e2cf3ebe7a1b2bdb0140d93a976e4b2f7621badfe43d93824ddd0c3:
+      - {name: 'Rejlers enterprise risk management procedure.pdf', pages: [76, 82]}
+      - {name: 'Rejlers emergency response and preparedness procedure.pdf', pages: [142, 156]}
+      - {name: 'Rejlers incident reporting and investigation procedure.pdf', pages: [162, 168]}
+  supporting_default_disciplines:
+    b8171b190a36534a565fa2ab3aff825bc815b2b7a03c46ab64f2a5a8e2977aff:
+      [Project and engineering management, Project control and planning, Cost estimation, Procurement,
+       Quality assurance and document control, Project administration, Process and loss prevention, HSE,
+       Piping and plant layout, Mechanical, Electrical, Instrumentation and automation, Telecom,
+       Civil and structural, Digital products and technologies]
   folder: '2. Technical Proposal'
   proposal_folders: ['1. Budgetary Proposal', '2. Technical Proposal', '4. Bid Review']
   internal_folders: ['1. Discipline Inputs', '2. KOM Presentation', '3. Sub-Contractor Quotes', '4. Costing Sheet', "5. TQ's"]
