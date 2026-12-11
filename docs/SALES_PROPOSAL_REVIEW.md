@@ -173,6 +173,20 @@ tables sized to their content with a shaded repeating header row, and the compan
 covering letter. Compliance-matrix rows exclude requirement fragments (fewer than six words or not
 starting a sentence) and duplicates from documents uploaded twice.
 
+For RFT-driven drafts, the methodology opens with the current bid's five definitions in the
+borderless Rejlers form. The methodology contents page follows the reference heading styling.
+The governing RFT supplies the bid identity and the scope document covers supply package titles.
+Deterministic drafting writes package commitments from validated governing requirements. Source
+excerpts and citations are available in review. Missing titles and narrative generate section
+findings for editorial review.
+
+For a registered package, the RFT-driven methodology and Appendix II use the same governing
+TOR or SOW. Conflicting package documents raise a finding. A full build can record
+opportunity-specific draft wording and deliverable names with source keys, page numbers and
+exact text anchors. Each generation resolves those anchors against the selected document.
+The same tender snapshot and source selection carry the mapping into the next revision.
+Engineering review and publication coverage checks still apply to every mapped output.
+
 ## Editing a standard Technical Proposal in the review canvas - 25 November 2026
 
 The review canvas (`/sales/proposals/{id}/preview`) has an **Edit content** panel for standard
@@ -228,7 +242,7 @@ the Word file.
     `company_name`, most frequent mention, e.g. ADNOC Onshore); a different CRM client name raises
     `CLIENT_NAME_MISMATCH`. When the tender files are organised per scope (`N. SOW - Pxxxxx/` folders
     and stand-alone `TOR …` documents) the scope packages are exactly that register, in SOW order;
-    the AI only titles them, and each package is written from its own documents. Otherwise packages
+    RFT-driven builds take titles from governing covers and draft each package from its own evidence. Otherwise packages
     the AI lists without a supporting excerpt are dropped (`SCOPE_PACKAGE_UNCONFIRMED`).
   - **2.3 structure:** sections with `contents_title` and numbered headings start with their own
     numbered contents page (page numbers found by rendering the section once). Appendix I
@@ -239,11 +253,12 @@ the Word file.
     Planning workspace), the draft Planning project's phase, location, duration and dates are a
     citable `planning` excerpt (`PLAN-1`) for the work schedule (`PLANNING_CONNECTED`); otherwise
     `PLANNING_NOT_CONNECTED`. Planning access rules apply; no portfolio project is created.
-  - **Covering letter source:** when the opportunity's Correspondence folder (RADAI storage) holds an
-    EOI letter (`<deal code>-eoi.pdf` / `.docx`), every build and edit uses its current version as the
-    covering letter: the PDF goes into the proposal PDF, and the DOCX goes into the Word file and into
-    the editable `letter` blocks. The build records a `LETTER_FROM_EOI` finding naming the version.
-    A reviewer's letter override still wins. Without an EOI, the template letter is used.
+  - **Covering letter source:** the standard builder uses the technical-submission template and
+    current proposal facts on generation and edit. A saved reviewer override takes precedence.
+    EOI letters stay in Correspondence for the expression-of-interest workflow.
+  - **Evidence pre-check:** missing evidence findings for evidence-only sections use the same
+    current section and folder uploads as generation. Inspect the enclosed files for suitability
+    during review.
 - **Section titles:** `title` in the same payload sets a reviewer title (`custom_title`) that the
   contents page and divider use. The controlled `title` stays for approvals and traceability.
 - **Header and footer:**
@@ -259,3 +274,109 @@ the Word file.
   compliance text (and the template header/footer lines) on read: `with_generated_pages` rebuilds
   them from the version's facts, requirements and traceability without changing the stored version.
   Edits of such a page validate against the same rebuilt blocks.
+## RFT-driven generation (Workstream 2)
+
+The standard Sales builder reads the Technical Bid Structure from the selected governing RFT.
+Its evidence snapshot retains the section number, title, parent, instructions, applicability
+and source location. It applies a complete higher-authority replacement and reports amendment
+fragments, competing replacements and unreadable structures for reviewer confirmation.
+Named instruction attachments must also be selected. The resulting outline drives the Word master,
+PDF, review workspace and publication checks. A Compliance Matrix section is printed only when
+included in the source-backed outline. The full matrix remains a workspace artifact.
+
+The pre-generation check returns `rft_structure`, or `structure_error` with selected source keys.
+An authorized author can submit `rft_correction` to `POST workspace/generate/` with the
+current `snapshot`, `governing_source_key`, `reason`, and ordered `sections`. Each row
+contains `number`, `title`, `instructions`, `source_key` and `location`. The worker
+rechecks the current source snapshot and source locations before building. The resulting
+revision records the correction and reason. The Write panel exposes this command after a
+document check.
+
+RFT titles follow the validated structure on edits and rebuilds. Evidence-only sections use
+the existing enclosure workflow. Evidence revisions stay pinned through a content edit, and
+changed attachments need renewed section review after a rebuild. Incomplete source reading,
+unaddressed requirements, missing required evidence and unapproved sections block publication.
+
+### Tender requirement decisions (Workstream 3)
+
+`GET workspace/artifacts/tender-intelligence/` exposes the protected candidate audit, source
+processing ledger, canonical requirements and internal compliance matrix for a revision. The
+workspace response supplies the canonical requirements and review counts. The candidate audit
+resolves consolidated rows through `requirement_id` and their `source_references`.
+
+For an intelligence revision, `POST workspace/review/` accepts `requirement_reviews` alongside
+`expected_version`, `section_key`, `approved` and `reason`. Each decision contains
+`requirement_id`, `disposition`, `basis` and `note`. The basis is the proposal paragraph ID,
+enclosed attachment ID, tender requirement ID for an applicability or clarification decision,
+or workflow reference for a commercial or post-award decision. The server validates the
+decision against the approved section and computes coverage. Returning or editing a section
+invalidates decisions tied to its previous approval. Older versions remain readable.
+
+### Historical evidence and engineering commitments (Workstream 4)
+
+Sales can register verified historical PDF evidence in the existing section evidence service
+with its archive origin, source hashes and page ranges. Current RFT-driven revisions retain
+those files in review with `reuse_status: pending_approval`. A section approval does not
+approve their reuse. Applicable project evidence must be resolved through the existing gate.
+The current submission letter is generated from the bid details and the editable company
+letter template. Historical letters remain available as internal references.
+
+`workspace/artifacts/evidence-assembly/` lists pinned evidence, client PDF page ranges and
+exclusion reasons. The protected
+`workspace/artifacts/engineering-commitments/` record groups related obligations by package,
+discipline, topic, requirement type and RFT section. Where the authoring rules can preserve a
+complete bidder instruction, the group links to the actual draft response paragraph. The detailed
+Compliance Matrix still identifies reviewer-verified dispositions and unresolved obligations.
+
+### Default supporting documents
+
+`python manage.py import_proposal_supporting_defaults <zip-path>` registers a release of
+supporting PDFs in the existing private attachment store. On first use of the Proposal folder
+or the standard generator, RADAI exposes the defaults in the existing `2. Technical Proposal`
+topics. Each opportunity references the shared bytes through its own document and version
+records. Uploading a new version changes only that opportunity's document. Later default
+releases refresh inherited files while retaining local replacements and selection preferences.
+
+The existing document details pane controls inclusion. Only selected documents mapped to a
+section in the governing RFT are enclosed. A historical cover is available as a formatting
+reference and the generator renders current bid metadata using the standard cover template.
+Historical default evidence and declarations require current-bid approval before enclosure.
+Shared reference documents remain outside the writable template set and never enter tender
+extraction. The stored PDF and Word revision remain immutable.
+
+For pinned company default bundles, the import also registers verified corporate chart and
+procedure pages as separate reusable references in the same topic folders. Each reference
+retains its original source hash and page range. The import removes the archived bid seal
+from the reference copy. The original bundles, project charts, roster and CVs remain available
+for review. The personnel section can use the company's listed disciplines while current-bid
+nominations and CVs are pending. Corporate references alone do not establish current-bid approval.
+
+### Client document assembly from the editable master
+
+The standard generator assembles the current cover, letter, RFT contents, dividers and
+authored sections in one native Word document. It renders that master locally and replaces
+the annex locator pages with controlled evidence. It then checks the contents numbering and
+page references against the assembled PDF. RFT identity, issue revision, scheduled submission
+and technical bid validity come from the current workspace and its governing tender sources.
+Known internal notes, draft fields and foreign-bid references are withheld with review findings.
+
+## Q-101505 Rev 0 reference reproduction
+
+The standard assembly command has an explicit historical mode. From `backend/`, supply
+the archived Technical Proposal component folder and the issued reference PDF:
+
+```powershell
+python -m proposal_engine build "<component folder>" --out "<local output folder>" --quote Q-101505 --reference "<issued PDF>" --reproduce-reference
+```
+
+The [reference manifest](../proposal_engine/config/q101505_rev0.yaml) pins the tender,
+revision, section tree, file hashes and page sequence. A changed, missing or ambiguous
+component stops the reproduction. The complete issued PDF supplies comparison data only.
+The binder uses archived components, and the Word master uses the pinned editable copies
+where available with an index for PDF annexes. The report and page map identify source and
+binder page ranges. The command runs independently of Sales records and approvals.
+
+The archived cover contains another bid reference. The existing validator records it as
+an error in the historical reproduction. For a current submission, resolve the approved
+schedule and governing duration, confirm evidence revisions, and complete the existing
+Sales review workflow.

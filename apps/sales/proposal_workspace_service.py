@@ -202,6 +202,52 @@ def carry_selection(selection, report):
     return True
 
 
+import re as _re
+
+# Tender bulletins and the package terms of reference govern the bid. A partly read copy (a .docx
+# read body-only, a PDF with a few image-only pages) still carries the governing text, whereas
+# leaving it out silently drops a bulletin's precedence or a whole scope package (Q-102142 V26).
+_BULLETIN_PATH = _re.compile(r'(?:^|/)\d*_?TBs?/|(?:^|/)TB-?\d+/|tender bulletin', _re.I)
+_PACKAGE_MAIN = _re.compile(r'(?:^|/)\d{1,2}\s*\.\s*SOW\s*[-–]\s*P\d{4,6}[A-Z]?/(?:[^/]*\b(?:tor|sow|scope of work|'
+                            r'terms of reference)\b[^/]*|[^/]*-0601\b[^/]*)$', _re.I)
+_DOCUMENT_SUFFIX = ('.pdf', '.docx', '.doc')
+
+
+def governing_partial_sources(report, selected_keys):
+    """Partly read bulletins and package TOR/SOW files the selection could not include.
+
+    Returns [{'source_key', 'path', 'diagnostic', 'pages_failed'}], one per distinct file content.
+    Files that were never readable, other folders and other formats are not added.
+    """
+    selected = set(selected_keys)
+    known = {(row.metadata or {}).get('sha256') for row in report.sources.filter(source_key__in=selected)}
+    rows = []
+    for row in report.sources.filter(status='partial').exclude(source_key__in=selected).order_by('pk'):
+        metadata = row.metadata or {}
+        rows.append({'source_key': row.source_key, 'folder': metadata.get('folder'), 'sha256': metadata.get('sha256'),
+                     'path': str(metadata.get('source_path') or metadata.get('name') or ''),
+                     'diagnostic': row.diagnostic or '', 'has_text': row.chunks.exclude(text='').exists(),
+                     'pages_failed': list((metadata.get('extraction_coverage') or {}).get('pages_failed') or [])})
+    return select_governing_partial(rows, known)
+
+
+def select_governing_partial(rows, known_sha256=()):
+    """The rows (partly read, unselected sources) that govern the bid, one per distinct content."""
+    known, added = set(known_sha256), []
+    for row in rows:
+        path = row['path'].replace('\\', '/')
+        if (row.get('folder') not in (None, '', 'tender') or not path.lower().endswith(_DOCUMENT_SUFFIX)
+                or not (_BULLETIN_PATH.search(path) or _PACKAGE_MAIN.search(path)) or not row.get('has_text')):
+            continue
+        sha = row.get('sha256')
+        if sha and sha in known:
+            continue
+        known.add(sha)
+        added.append({'source_key': row['source_key'], 'path': path, 'diagnostic': row.get('diagnostic') or '',
+                      'pages_failed': list(row.get('pages_failed') or [])})
+    return added
+
+
 def selected_source_projection(actor, deal_id):
     deal = _deal(actor, deal_id)
     report = _report(deal, actor)
@@ -289,21 +335,27 @@ def _selected_matrix(quote, actor):
 
 
 def _serialize_version(row, *, history=False):
-    from .proposal_engine_service import config, with_generated_pages
+    from .proposal_engine_service import version_config, with_generated_pages
     from .proposal_evidence import evidence_section_keys, replacing_section_keys
     value = {
         'id': str(row.pk),
         'version': row.version,
         'content': row.content if history else with_generated_pages(row.content, row.version),
         # Sections that accept uploaded documents (evidence sections, and Specific HSE Requirements).
-        'evidence_sections': evidence_section_keys(config()),
-        'evidence_replaces': replacing_section_keys(config()),
+        'evidence_sections': evidence_section_keys(version_config(row.content)),
+        'evidence_replaces': replacing_section_keys(version_config(row.content)),
         'content_sha256': row.content_sha256,
         'created_at': row.created_at.isoformat(),
         'reason': row.reason,
     }
     if history:
         value.pop('content')
+    elif (row.content.get('requirement_coverage') or {}).get('schema') == 'tender_intelligence_v1':
+        # The full, immutable audit remains available through the existing artifact route.
+        value['content'] = {**value['content'], 'requirement_normalization': {
+            'extraction': row.content['requirement_normalization']['extraction'],
+            'artifact': 'tender-intelligence',
+        }}
     return value
 
 
@@ -345,18 +397,25 @@ def generate_workspace(actor, quote_id, payload):
 
 
 @transaction.atomic
-def save_workspace(actor, quote_id, payload):
+def save_workspace(actor, quote_id, payload, *, section_review=False):
     if not isinstance(payload, dict) or set(payload) != {'expected_version', 'content', 'reason'}:
         raise ValidationError({'content': 'Provide expected_version, content and reason.'})
     quote = _quote(actor, quote_id, write=True, lock=True)
     latest = quote.technical_proposal_versions.order_by('-version').first()
+    if (latest and (latest.content.get('build_meta') or {}).get('rft_structure') and not section_review):
+        raise ValidationError({'content': 'Use the section edit or review action on a rendered RFT-driven proposal.'})
+    if (latest is None and isinstance(payload.get('content'), dict)
+            and isinstance(payload['content'].get('build_meta'), dict)
+            and payload['content']['build_meta'].get('rft_structure')):
+        raise ValidationError({'content': 'Generate a source-backed workspace first.'})
     current_version = latest.version if latest else 0
     if payload.get('expected_version') != current_version:
         raise ValidationError({'expected_version': 'The proposal workspace changed. Refresh before saving.'})
     reason = payload.get('reason')
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
         raise ValidationError({'reason': 'Provide a review reason of at most 500 characters.'})
-    content = _validate_content(payload.get('content'), prior=latest.content if latest else None)
+    content = _validate_content(payload.get('content'), prior=latest.content if latest else None,
+                                section_review=section_review)
     next_version = current_version + 1
     content['revision'] = next_version
     row = QuoteTechnicalProposalVersion.objects.create(
@@ -373,13 +432,15 @@ def save_workspace(actor, quote_id, payload):
 
 @transaction.atomic
 def review_workspace(actor, quote_id, payload):
-    if not isinstance(payload, dict) or set(payload) != {
-        'expected_version', 'section_key', 'approved', 'reason', 'compliance_matrix',
-    }:
+    fields = {
+        'expected_version', 'section_key', 'approved', 'reason',
+    }
+    if not isinstance(payload, dict) or not fields <= set(payload) <= fields | {'compliance_matrix', 'requirement_reviews'}:
         raise ValidationError({
             'detail': 'Provide expected_version, section_key, approved, reason and compliance_matrix.',
         })
-    latest = QuoteTechnicalProposalVersion.objects.filter(quote_id=quote_id).order_by('-version').first()
+    quote = _quote(actor, quote_id, write=True, lock=True)
+    latest = quote.technical_proposal_versions.order_by('-version').first()
     if latest is None:
         raise ValidationError({'workspace': 'Generate the proposal workspace before review.'})
     content = latest.content
@@ -390,15 +451,49 @@ def review_workspace(actor, quote_id, payload):
     if type(payload.get('approved')) is not bool:
         raise ValidationError({'approved': 'Approval must be true or false.'})
     modified = json.loads(json.dumps(content))
-    modified['compliance_matrix'] = payload.get('compliance_matrix')
     modified_section = next(item for item in modified['sections'] if item['key'] == section_key)
     modified_section['approved'] = payload['approved']
     modified_section['status'] = 'approved' if payload['approved'] else 'draft'
+    decisions = payload.get('requirement_reviews', [])
+    if (content.get('requirement_coverage') or {}).get('schema') == 'tender_intelligence_v1':
+        from uuid import uuid4
+
+        from .tender_requirement_intelligence import update_matrix, valid_review
+
+        if not isinstance(decisions, list) or len(decisions) > 100 or (decisions and not payload['approved']):
+            raise ValidationError({'requirement_reviews': 'Provide up to 100 requirement decisions with section approval.'})
+        modified_section['requirement_review_basis'] = (
+            modified_section.get('requirement_review_basis') or str(uuid4())) if payload['approved'] else None
+        traceability = {row['requirement_id']: row.get('sections') or []
+                        for row in content['traceability_matrix'] if row.get('result') == 'mapped'}
+        requirements = {row['id']: row for row in content['requirement_matrix']}
+        prior = {row['requirement_id']: row for row in content['compliance_matrix']}
+        seen = set()
+        for decision in decisions:
+            if not isinstance(decision, dict) or set(decision) != {'requirement_id', 'disposition', 'basis', 'note'} or (
+                any(not isinstance(value, str) for value in decision.values())
+            ):
+                raise ValidationError({'requirement_reviews': 'Provide a requirement ID, disposition, basis and note.'})
+            rid = decision['requirement_id']
+            note = decision['note'].strip()
+            if rid in seen or rid not in requirements or not note or len(note) > 500 or len(decision['basis']) > 200:
+                raise ValidationError({'requirement_reviews': 'Use a unique current requirement and a note of up to 500 characters.'})
+            seen.add(rid)
+            review = {**decision, 'note': note, 'reviewer_id': str(actor.pk), 'section_key': section_key,
+                      'section_basis': modified_section['requirement_review_basis']}
+            if not valid_review(requirements[rid], review, {section_key: modified_section}):
+                raise ValidationError({'requirement_reviews': 'Choose a supported disposition and evidence in this section.'})
+            prior[rid] = {**prior[rid], 'review': review}
+        update_matrix(modified, traceability, prior.values())
+    elif decisions:
+        raise ValidationError({'requirement_reviews': 'Generate a tender intelligence revision before reviewing requirements.'})
+    else:
+        modified['compliance_matrix'] = payload.get('compliance_matrix')
     return save_workspace(actor, quote_id, {
         'expected_version': payload.get('expected_version'),
         'content': modified,
         'reason': payload.get('reason'),
-    })
+    }, section_review=True)
 
 
 @transaction.atomic
@@ -444,7 +539,8 @@ def regenerate_section(actor, quote_id, section_key, payload):
 def artifact(actor, quote_id, artifact_name, requested_version):
     if artifact_name not in {
         'proposal', 'registry', 'requirements', 'coverage', 'compliance',
-        'traceability', 'preview', 'history', 'build-report', 'inventory', 'review-summary',
+        'traceability', 'preview', 'history', 'build-report', 'inventory', 'review-summary', 'tender-intelligence',
+        'engineering-commitments', 'evidence-assembly',
     }:
         raise ValidationError({'artifact': 'Choose a supported proposal artifact.'})
     if artifact_name == 'review-summary':
@@ -465,11 +561,25 @@ def artifact(actor, quote_id, artifact_name, requested_version):
     if row is None:
         raise ValidationError({'version': 'The requested proposal workspace version was not found.'})
     content = row.content
+    build_meta = content.get('build_meta') or {}
+    evidence_pages = build_meta.get('evidence_pages') or {}
+    excluded_evidence = build_meta.get('excluded_evidence') or {}
     mapping = {
         'proposal': content,
         'registry': content.get('document_registry') or [],
         'requirements': content.get('requirement_matrix') or [],
         'coverage': content.get('requirement_coverage') or {},
+        'engineering-commitments': content.get('engineering_commitments') or {},
+        'evidence-assembly': [{'section': section['key'], 'title': section['title'],
+                               'documents': [{**entry, 'pdf_pages': evidence_pages.get(entry['id']),
+                                              'exclusion_reason': excluded_evidence.get(entry['id'])}
+                                             for entry in section.get('attachments') or []]}
+                              for section in content.get('sections') or []],
+        'tender-intelligence': {'coverage': content.get('requirement_coverage') or {},
+                                'candidate_audit': content.get('requirement_normalization') or {},
+                                'requirements': content.get('requirement_matrix') or [],
+                                'compliance': content.get('compliance_matrix') or [],
+                                'amendments': content.get('amendments') or []},
         'compliance': content.get('compliance_matrix') or [],
         'traceability': content.get('traceability_matrix') or [],
         'build-report': content.get('build_findings') or [],
@@ -506,6 +616,25 @@ def publication_status(actor, quote_id):
     from .proposal_quality import live_blockers
 
     live += live_blockers(actor, quote, latest)
+    meta = latest.content.get('build_meta') or {}
+    rft = ((meta.get('facts') or {}).get('rft_number') or {}).get('value')
+    from .proposal_engine_service import config
+
+    if meta.get('tender_basis'):
+        from .planning_setup import bid_plan_blockers
+
+        live += bid_plan_blockers(quote, actor, latest.content)
+    elif rft in (config().get('required_package_counts') or {}):
+        live.append('tender_package_basis_regeneration_required')
+    if (latest.content.get('build_meta') or {}).get('rft_structure'):
+        from .proposal_evidence import pinned_evidence
+
+        if (latest.content.get('requirement_coverage') or {}).get('schema') != 'tender_intelligence_v1':
+            live.append('tender_intelligence_review_required')
+        try:
+            pinned_evidence(quote.deal, latest.content['sections'])
+        except ValidationError:
+            live.append('proposal_evidence_unavailable')
     if live:
         validation['blockers'] = list(validation.get('blockers') or []) + live
         validation['ready'] = False

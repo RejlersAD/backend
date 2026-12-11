@@ -40,7 +40,7 @@ FOLDER_SECTION_TITLES = (
 
 def validate_publication(
     sections, compliance, traceability, *, requirement_ids, evidence_ids, requirements,
-    build_findings=None, section_titles=None,
+    build_findings=None, section_titles=None, rft_driven=False, tender_intelligence=False,
 ):
     blockers = []
     requirement_ids = set(requirement_ids)
@@ -70,13 +70,15 @@ def validate_publication(
             paragraph_id = paragraph.get('id')
             if paragraph_id:
                 paragraph_ids[(paragraph_id, key)] = paragraph
-            if not requirement_ids or paragraph.get('kind') in ('reviewer', 'figure'):
+            if (not requirement_ids or paragraph.get('kind') in ('reviewer', 'figure')
+                    or (rft_driven and paragraph.get('kind') == 'generated')):
                 # Reviewer-written text is attributed to its reviewer; a tender figure (DEC-TP-001)
                 # to the tender file and page it was taken from (its evidence id), not to a requirement.
                 continue
             reqs = set(paragraph.get('requirement_ids') or [])
             evidence = set(paragraph.get('evidence_ids') or [])
-            if not reqs or not evidence or not reqs <= requirement_ids or not evidence <= evidence_ids:
+            if ((not reqs and not tender_intelligence) or not evidence
+                    or not reqs <= requirement_ids or not evidence <= evidence_ids):
                 blockers.append(f'untraceable_paragraph:{paragraph_id or "unknown"}')
 
     folder_mode = build_findings is not None
@@ -84,6 +86,22 @@ def validate_publication(
         if finding.get('severity') == 'ERROR':
             blockers.append(f"build_{finding.get('code', 'ERROR')}:{finding.get('message', '')}")
     if folder_mode:
+        if tender_intelligence:
+            from .tender_requirement_intelligence import valid_review
+
+            reviewed = {row['requirement_id']: row for row in compliance if row.get('release_resolved')}
+            missing = [row['id'] for row in requirements if row.get('release_required') and not valid_review(
+                row, reviewed.get(row['id'], {}).get('review'), by_key)]
+            if missing:
+                blockers.append(f'tender_requirements_unaddressed:{len(missing)}')
+        elif rft_driven:
+            mapped = {row.get('requirement_id') for row in traceability if row.get('result') == 'mapped'
+                      and set(row.get('sections') or []) & section_keys}
+            addressed = {row.get('requirement_id') for row in compliance
+                         if row.get('compliance_status') == 'Addressed'}
+            missing = requirement_ids - (mapped & addressed)
+            if missing:
+                blockers.append(f'tender_requirements_unaddressed:{len(missing)}')
         return {'ready': not blockers, 'blockers': list(dict.fromkeys(blockers))}
 
     compliance_by_requirement = {

@@ -20,7 +20,7 @@ def _safe(text):
 
 
 def build_proposal(sources, out_dir, *, config_path=None, quote_ref=None, reference_pdf=None,
-                   converter_backend='auto', render=True, review_render=True):
+                   converter_backend='auto', render=True, review_render=True, reproduce_reference=False):
     """Build the master DOCX, client PDF binder, facts.json and build_report.md.
 
     `sources` – directories or ZIPs (e.g. 03_Proposal and 04_Internal).
@@ -29,6 +29,11 @@ def build_proposal(sources, out_dir, *, config_path=None, quote_ref=None, refere
     Returns output paths, finding counts, findings, plan summary, facts and the optional comparison.
     """
     config = load_config(config_path)
+    reference = None
+    if reproduce_reference:
+        from .reference import load_reference
+
+        reference = load_reference(config, quote_ref, reference_pdf)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     work = out_dir / '_work'
@@ -42,6 +47,10 @@ def build_proposal(sources, out_dir, *, config_path=None, quote_ref=None, refere
                 temps.append(temp)
         inventory = scan(roots, config, quote_ref)
         plan, selections = build_plan(config, inventory)
+        if reference:
+            from .reference import apply_reference
+
+            apply_reference(reference, plan, inventory, selections)
         facts = extract_facts(config, selections, inventory['files'], quote_ref)
         quote = quote_ref or (facts['facts'].get('quote_ref') or {}).get('value')
         if not quote_ref and quote:
@@ -59,7 +68,8 @@ def build_proposal(sources, out_dir, *, config_path=None, quote_ref=None, refere
             converter = Converter(work / 'cache', converter_backend)
             try:
                 binder_pdf = out_dir / f'{_safe(title)} - Client.pdf'
-                page_map = build_binder(plan, config, converter, work, binder_pdf, findings)
+                page_map = build_binder(plan, config, converter, work, binder_pdf, findings,
+                                        archived_frontmatter=bool(reference))
                 master_docx = out_dir / f'{_safe(title)} - Master.docx'
                 build_master(plan, config, facts, selections, inventory['files'], master_docx, findings)
                 outputs['Client PDF (compiled binder)'] = binder_pdf.name

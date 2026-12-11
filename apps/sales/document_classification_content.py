@@ -164,7 +164,7 @@ class ContentUnavailable(Exception):
         self.code = code
 
 
-def _xml_text(source, suffix, text_limit=TEXT_CHARS, all_parts=False):
+def _xml_text(source, suffix, text_limit=TEXT_CHARS, all_parts=False, coverage=None, docx_parts=None):
     total, count, pieces = 0, 0, []
     text_length = 0
     with ZipFile(source) as archive:
@@ -179,6 +179,11 @@ def _xml_text(source, suffix, text_limit=TEXT_CHARS, all_parts=False):
                 raise ContentUnavailable('archive_limit')
         if suffix == '.docx':
             names = ['word/document.xml']
+            if all_parts:
+                names += sorted(row.filename for row in entries if re.fullmatch(
+                    r'word/(?:header\d+|footer\d+|footnotes|endnotes)\.xml', row.filename))
+                if coverage is not None:
+                    coverage.update(parts_total=names, parts_processed=[], unresolved_parts=[])
         elif suffix == '.pptx':
             names = sorted(row.filename for row in entries if re.fullmatch(r'ppt/slides/slide\d+\.xml', row.filename))
             if not all_parts:
@@ -187,6 +192,7 @@ def _xml_text(source, suffix, text_limit=TEXT_CHARS, all_parts=False):
             sheets = sorted(row.filename for row in entries if re.fullmatch(r'xl/worksheets/sheet\d+\.xml', row.filename))
             names = ['xl/sharedStrings.xml'] + (sheets if all_parts else sheets[:10])
         for name in names:
+            part_start = len(pieces)
             if name not in archive.namelist():
                 continue
             if archive.getinfo(name).file_size > XML_BYTES:
@@ -196,17 +202,37 @@ def _xml_text(source, suffix, text_limit=TEXT_CHARS, all_parts=False):
             if len(data) > XML_BYTES or b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper() or b'\x00' in data:
                 raise ContentUnavailable('unsafe_xml')
             tree = ElementTree.fromstring(data)
+            if coverage is not None and suffix == '.docx':
+                coverage['parts_processed'].append(name)
+                unresolved = {'blip', 'imagedata', 'object', 'altChunk', 'chart', 'relIds', 'contentPart'}
+                if name == 'word/document.xml' and any(node.tag.rsplit('}', 1)[-1] in unresolved
+                                                       for node in tree.iter()):
+                    coverage['unresolved_parts'].append(name)
             for element in tree.iter():
                 count += 1
                 if count > 100_000:
                     raise ContentUnavailable('structure_limit')
-            paragraphs = list(tree.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p')) if suffix == '.docx' else []
+            paragraphs = []
+            if suffix == '.docx':
+                pending = [tree]
+                while pending:
+                    node = pending.pop()
+                    if all_parts and node.tag.rsplit('}', 1)[-1] == 'Fallback':
+                        continue
+                    pending.extend(reversed(list(node)))
+                    if node.tag == '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p':
+                        paragraphs.append(node)
             if paragraphs:
                 # Formatting runs are contiguous text, not separate paragraphs.
                 for paragraph in paragraphs:
                     parts = []
-                    for element in paragraph.iter():
+                    pending = [paragraph]
+                    while pending:
+                        element = pending.pop()
                         local = element.tag.rsplit('}', 1)[-1]
+                        if all_parts and element is not paragraph and local in {'p', 'Fallback'}:
+                            continue
+                        pending.extend(reversed(list(element)))
                         if local == 't' and element.text:
                             parts.append(element.text)
                         elif local in {'tab', 'br', 'cr'}:
@@ -216,7 +242,11 @@ def _xml_text(source, suffix, text_limit=TEXT_CHARS, all_parts=False):
                         pieces.append(value)
                         text_length += len(value) + 1
                         if text_length >= text_limit:
+                            if docx_parts is not None:
+                                docx_parts.append((name, '\n'.join(pieces[part_start:])))
                             return '\n'.join(pieces)[:text_limit]
+                if docx_parts is not None:
+                    docx_parts.append((name, '\n'.join(pieces[part_start:])))
                 continue
             for element in tree.iter():
                 # Text nodes only; no formulas/URLs/XML attributes.

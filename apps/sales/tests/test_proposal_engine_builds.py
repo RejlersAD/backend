@@ -21,7 +21,7 @@ from apps.rbac.route_guard import secure_module_endpoints
 from apps.sales.models import (
     Client, Deal, OpportunityWorkspaceUpload, ProposalBuildJob, Quote, QuoteTechnicalProposalVersion,
 )
-from apps.sales.proposal_engine_service import run_build_job, standard_section_titles
+from apps.sales.proposal_engine_service import run_build_job
 from proposal_engine.precedence import apply_precedence
 from apps.sales.views import QuoteViewSet
 
@@ -43,6 +43,12 @@ REQUIREMENTS = [
 TENDER_TEXT = ('RFT Number: 6000123456. The bid shall remain valid for 120 days. Scope 1: FEED for replacement of the '
                'firewater network at the field. Scope 2: study for vibration control of the pipe rack. Deliverables '
                'include reports, drawings and datasheets. The schedule shall not exceed 6 months.')
+OUTLINE = (
+    'TECHNICAL BID STRUCTURE\n1. QUALIFICATION STATEMENT\n2. TECHNICAL BID\n'
+    '2.1. PREVIOUS EXPERIENCE\n2.2. RESOURCES\n2.3. METHOD STATEMENT / EXECUTION\n'
+    '2.4. WORK SCHEDULE\n2.5. PROPOSED SUBCONTRACTORS\n2.6. SPECIFIC HSE REQUIREMENTS\n'
+    '7. COMPLIANCE MATRIX'
+)
 
 
 def fake_provider(payload, schema, *, instructions='', output_token_limit=3500):
@@ -65,9 +71,23 @@ def fake_provider(payload, schema, *, instructions='', output_token_limit=3500):
 @override_settings(ROOT_URLCONF=__name__, SALES_PROPOSAL_ENGINE='standard', SALES_PROPOSAL_CONVERTER='libreoffice')
 def tender(requirements, sources):
     """gather_tender's result for fixed requirements: (active, sources, precedence)."""
-    requirements = [dict(item) for item in requirements]
+    requirements = [dict(item, source_id=item.get('source_id') or item['source_file'],
+                         source_identity=item.get('source_identity') or item['source_file']) for item in requirements]
+    sources = structured_sources(sources)
     precedence = apply_precedence(requirements, [], sources)
     return precedence['active'], sources, precedence
+
+
+def structured_sources(sources):
+    result = []
+    for index, source in enumerate(sources):
+        chunks = list(source['chunks'])
+        governing = source.get('source_name') == 'Request for Tender.pdf'
+        if governing and not any('TECHNICAL BID STRUCTURE' in chunk['text'] for chunk in chunks):
+            chunks.append({'location': 'page 2', 'text': OUTLINE})
+        key = source.get('source_key') or ('synthetic:tender' if governing else f'synthetic:{index}')
+        result.append({'parse_status': 'ready', **source, 'source_key': key, 'chunks': chunks})
+    return result
 
 
 # The standard engine is opt-in (DEC-TP-001 default 'legacy'); these tests exercise it explicitly.
@@ -95,10 +115,10 @@ class AuthoredProposalTests(TestCase):
         self.api.force_authenticate(self.actor)
         self.url = f'/api/v1/sales/quotes/{self.quote.pk}/workspace/'
 
-        selection = SimpleNamespace(source_keys=['upload:tender'])
+        selection = SimpleNamespace(source_keys=['synthetic:tender'])
         report = SimpleNamespace(snapshot='tender-snapshot', status='ready')
         for target, effect in (
-            ('apps.sales.proposal_engine_service._selection', lambda quote, actor: (selection, report, [object()])),
+            ('apps.sales.proposal_engine_service._selection', lambda quote, actor: (selection, report, [])),
             ('apps.sales.technical_proposal_authoring.gather_tender', lambda quote, actor, keys: tender(REQUIREMENTS, [
                 {'source_name': 'Request for Tender.pdf', 'chunks': [{'location': 'page 1', 'text': TENDER_TEXT}]}])),
             ('apps.sales.email_ai_provider.analyze_technical_proposal_sources', fake_provider),
@@ -146,7 +166,10 @@ class AuthoredProposalTests(TestCase):
     def test_content_is_traceable_and_unsupported_statements_are_removed(self):
         content = self.build().content
         self.assertEqual(content['template_version'], 'rejlers_authored_v1')
-        self.assertEqual([(s['key'], s['title']) for s in content['sections']], list(standard_section_titles()))
+        self.assertEqual([s['key'] for s in content['sections']], [
+            'cover', 'letter', 'qs', 'rft-2', 'experience', 'resources', 'execution',
+            'schedule', 'subcontractors', 'hse', 'compliance',
+        ])
         execution = next(s for s in content['sections'] if s['key'] == 'execution')
         self.assertIn('SCOPE 1: FEED FOR REPLACEMENT OF THE FIREWATER NETWORK',
                       [b['text'] for b in execution['blocks'] if b['type'] == 'heading'])
@@ -231,9 +254,10 @@ class AuthoredProposalTests(TestCase):
         ]
 
         def gather(quote, actor, keys):
-            requirements, amendments, _ = extract_tender_requirements(sources)
-            precedence = apply_precedence(requirements, amendments, sources)
-            return precedence['active'], sources, precedence
+            selected = structured_sources(sources)
+            requirements, amendments, _ = extract_tender_requirements(selected)
+            precedence = apply_precedence(requirements, amendments, selected)
+            return precedence['active'], selected, precedence
 
         with patch('apps.sales.technical_proposal_authoring.gather_tender', side_effect=gather):
             version = self.build()
@@ -951,7 +975,7 @@ class AuthoredProposalTests(TestCase):
             'expected_version': version.version, 'reason': 'Cover wording', 'blocks': blocks}, format='json'))
         self.assertIn('TECHNICAL PROPOSAL DOCUMENT', self.pdf_text(edited))
 
-    def test_header_footer_and_section_titles_are_editable(self):
+    def test_header_footer_are_editable_and_rft_titles_require_structure_correction(self):
         version = self.build()
         defaults = version.content['layout']
         self.assertEqual(defaults['header_lines'], ['Technical Proposal', 'Confidential'])
@@ -963,20 +987,64 @@ class AuthoredProposalTests(TestCase):
         text = self.pdf_text(edited)
         self.assertIn('Strictly Confidential', text)
         self.assertIn('Rejlers Abu Dhabi Branch', text)
-        titled = self.run_edit(self.api.post(self.url + 'sections/schedule/content/', {
-            'expected_version': edited.version, 'reason': 'Client wording', 'title': 'Programme of works'}, format='json'))
-        schedule = next(s for s in titled.content['sections'] if s['key'] == 'schedule')
-        self.assertEqual(schedule['custom_title'], 'Programme of works')
-        self.assertIn('PROGRAMME OF WORKS', self.pdf_text(titled))       # contents and divider follow the title
-        self.assertEqual(schedule['title'], next(s for s in version.content['sections'] if s['key'] == 'schedule')['title'])
-        self.assertIn('Strictly Confidential', self.pdf_text(titled))    # header kept on later edits
+        titled = self.api.post(self.url + 'sections/schedule/content/', {
+            'expected_version': edited.version, 'reason': 'Client wording', 'title': 'Programme of works'}, format='json')
+        self.assertEqual(titled.status_code, 400, titled.content)
         wrong = dict(layout, header_lines=['only one'])
         self.assertEqual(self.api.post(self.url + 'layout/', {
-            'expected_version': titled.version, 'reason': 'x', 'layout': wrong}, format='json').status_code, 400)
+            'expected_version': edited.version, 'reason': 'x', 'layout': wrong}, format='json').status_code, 400)
         outsider = APIClient()
         outsider.force_authenticate(self.outsider)
         self.assertEqual(outsider.post(self.url + 'layout/', {
-            'expected_version': titled.version, 'reason': 'x', 'layout': layout}, format='json').status_code, 403)
+            'expected_version': edited.version, 'reason': 'x', 'layout': layout}, format='json').status_code, 403)
+
+    def test_different_rft_drives_pdf_word_and_review_with_internal_compliance(self):
+        from io import BytesIO
+        from docx import Document
+        import pymupdf
+
+        sources = [{'source_name': 'Request for Tender.pdf', 'chunks': [{'location': 'page 2', 'text':
+                   'APPENDIX 7\nTECHNICAL BID STRUCTURE\n3. Quality assurance\n'
+                   '5. Work schedule (If applicable)\n' + TENDER_TEXT}]}]
+        with patch('apps.sales.technical_proposal_authoring.gather_tender', return_value=tender(REQUIREMENTS, sources)):
+            version = self.build()
+        expected = ['3 Quality assurance', '5 Work schedule']
+        response = self.api.get(self.url)
+        sections = response.json()['current']['content']['sections']
+        self.assertEqual([s['title'] for s in sections if s.get('rft')], expected)
+        pdf = self.api.get(self.url + 'pdf/', {'version': version.version})
+        with pymupdf.open(stream=b''.join(pdf.streaming_content), filetype='pdf') as document:
+            self.assertEqual([row[1] for row in document.get_toc()][-2:], expected)
+            toc = ' '.join(document[2].get_text().split())
+            self.assertTrue(all(title in toc for title in expected))
+            self.assertNotIn('COMPLIANCE MATRIX', toc)
+        word = self.api.get(self.url + 'docx/', {'version': version.version})
+        master = Document(BytesIO(b''.join(word.streaming_content)))
+        self.assertEqual([p.text for p in master.paragraphs if p.text in expected], expected * 2)
+        self.assertTrue(version.content['compliance_matrix'])
+        self.assertFalse(version.content['publication_validation']['ready'])
+
+        quality = next(section for section in sections if section['key'] == 'quality')
+        paragraph = next(p for p in quality['paragraphs'] if p['kind'] == 'paragraph')
+        requirement = version.content['requirement_matrix'][0]
+        decision = {'requirement_id': requirement['id'], 'disposition': 'proposal_content',
+                    'basis': paragraph['id'], 'note': 'Compared the proposal commitment and cited requirement.'}
+        payload = {'expected_version': version.version, 'section_key': 'quality', 'approved': True,
+                   'reason': 'Quality requirement review', 'requirement_reviews': [decision]}
+        invalid = self.api.post(self.url + 'review/', {**payload, 'requirement_reviews': [
+            {**decision, 'basis': 'PAR-missing'}]}, format='json')
+        self.assertEqual(invalid.status_code, 400, invalid.content)
+        self.api.force_authenticate(self.outsider)
+        forbidden = self.api.post(self.url + 'review/', payload, format='json')
+        self.assertIn(forbidden.status_code, (403, 404), forbidden.content)
+        self.api.force_authenticate(self.actor)
+        approval = self.api.post(self.url + 'review/', payload, format='json')
+        self.assertEqual(approval.status_code, 201, approval.content)
+        self.assertEqual(approval.json()['content']['requirement_coverage']['substantively_addressed'], 1)
+        returned = self.api.post(self.url + 'review/', {'expected_version': approval.json()['version'],
+                                 'section_key': 'quality', 'approved': False, 'reason': 'Reopen review'}, format='json')
+        self.assertEqual(returned.status_code, 201, returned.content)
+        self.assertEqual(returned.json()['content']['requirement_coverage']['substantively_addressed'], 0)
 
     def test_chapter_headings_cannot_be_renamed(self):
         version = self.build()
@@ -1081,6 +1149,11 @@ class AuthoredProposalTests(TestCase):
         response = self.upload_evidence()
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual([f['name'] for f in response.json()['files']], ['Project references.pdf'])
+        preview = self.api.get(self.url + 'plan/')
+        self.assertEqual(preview.status_code, 200, preview.content)
+        preview_missing = {f.get('section') for f in preview.json()['findings'] if f['code'] == 'EVIDENCE_REQUIRED'}
+        self.assertNotIn('experience', preview_missing)
+        self.assertIn('resources', preview_missing)
         stored = OpportunityWorkspaceUpload.objects.get(workspace__opportunity=self.deal, name='Project references.pdf')
         # Filed in its topic folder: Proposal / 2. Technical Proposal / Relevant Project References.
         self.assertEqual((stored.folder_key, stored.subfolder.name, stored.subfolder.parent.name, stored.source_path),
@@ -1122,27 +1195,28 @@ class AuthoredProposalTests(TestCase):
             upload_private_file(self.deal, self.actor, 'correspondence',
                                 SimpleUploadedFile(name, content, content_type=kind), uuid4())
 
-    def test_covering_letter_is_the_latest_eoi_from_correspondence(self):
+    def test_submission_letter_uses_current_proposal_even_when_eoi_exists(self):
         import io
         from docx import Document
         self.file_eoi('EOI LETTER FIRST ISSUE')
         self.file_eoi('EOI LETTER SECOND ISSUE')
         version = self.build()
         text = self.pdf_text(version)
-        self.assertIn('EOI LETTER SECOND ISSUE PDF', text)
+        self.assertIn('Q-109002 Rev. 0 Technical Proposal', text)
+        self.assertIn('opportunity to submit our Technical Proposal', text)
+        self.assertNotIn('EOI LETTER SECOND ISSUE', text)
         self.assertNotIn('EOI LETTER FIRST ISSUE', text)
         letter = next(s for s in version.content['sections'] if s['kind'] == 'letter')
-        self.assertEqual(letter['blocks'][0]['text'], 'EOI LETTER SECOND ISSUE WORD')
-        self.assertEqual(letter['blocks'][1]['rows'], [['To:', 'Synthetic Operator']])
-        self.assertIn(('LETTER_FROM_EOI', letter['key']),
-                      {(f['code'], f.get('section')) for f in version.content['build_findings']})
+        self.assertIn(['Our Ref.:', 'Q-109002 Rev. 0 Technical Proposal'], letter['blocks'][0]['rows'])
         word = self.api.get(self.url + 'docx/', {'version': version.version})
         if word.status_code == 200:
             body = ' '.join(p.text for p in Document(io.BytesIO(b''.join(word.streaming_content))).paragraphs)
-            self.assertIn('EOI LETTER SECOND ISSUE WORD', body)
-        # A reviewer's own letter still replaces it.
+            self.assertIn('opportunity to submit our Technical Proposal', body)
+            self.assertNotIn('EOI LETTER SECOND ISSUE', body)
+        # A reviewer's own letter still replaces the generated submission letter.
         blocks = [dict(block, ref=index) for index, block in enumerate(letter['blocks'])]
-        blocks[0]['text'] = 'REVIEWER LETTER'
+        index = next(i for i, block in enumerate(blocks) if block['type'] == 'paragraph')
+        blocks[index]['text'] = 'REVIEWER LETTER'
         edited = self.run_edit(self.api.post(self.url + f"sections/{letter['key']}/content/", {
             'expected_version': version.version, 'reason': 'Letter wording', 'blocks': blocks}, format='json'))
         edited_text = self.pdf_text(edited)

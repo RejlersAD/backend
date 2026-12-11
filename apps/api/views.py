@@ -35,9 +35,11 @@ class HealthCheckView(APIView):
 class CORSDiagnosticView(APIView):
     """
     CORS diagnostic endpoint to debug CORS configuration.
-    Returns current CORS settings and request origin.
+    Returns current CORS settings and request origin. Administrator-only:
+    it discloses configuration and environment values.
     """
-    permission_classes = [AllowAny]
+    from apps.core.health_check import InfrastructureDiagnosticsPermission
+    permission_classes = [InfrastructureDiagnosticsPermission]
     
     def get(self, request):
         """Return CORS diagnostic information."""
@@ -80,8 +82,9 @@ class UserViewSet(viewsets.ModelViewSet):
     
     def get_permissions(self):
         """Set permissions based on action."""
-        if self.action == 'create':
-            return [AllowAny()]
+        # No public self-registration: accounts are created by authorized user
+        # administrators (the route guard requires user_mgmt create), on every
+        # URL form of this route (V-02).
         return [IsAuthenticated()]
     
     def get_serializer_class(self):
@@ -411,8 +414,11 @@ def recent_activity(request):
     from apps.qhse.models import QHSERunningProject
     
     # Get limit from query params (default 50)
-    limit = int(request.GET.get('limit', 50))
-    hours_ago = int(request.GET.get('hours', 24))  # Last 24 hours by default
+    try:
+        limit = min(max(int(request.GET.get('limit', 50)), 1), 200)
+        hours_ago = min(max(int(request.GET.get('hours', 24)), 1), 24 * 31)  # Last 24 hours by default
+    except (TypeError, ValueError):
+        limit, hours_ago = 50, 24
     
     time_threshold = timezone.now() - timedelta(hours=hours_ago)
     activities = []
@@ -629,9 +635,21 @@ def recent_activity(request):
     # =======================================================================
     # SORT AND LIMIT ACTIVITIES
     # =======================================================================
+    # Each item is shown only to users with read access to its source module
+    # (record titles, projects and user emails must not cross module grants).
+    from apps.rbac.action_policy import module_action_allowed
+    source_modules = {
+        'pid': 'pid_analysis', 'pfd': 'pfd_to_pid', 'conversion': 'pfd_to_pid',
+        'qhse': 'qhse', 'feature': 'admin_dashboard', 'user': 'user_mgmt', 'project': 'designiq',
+    }
+    readable = {code for code in set(source_modules.values())
+                if module_action_allowed(request.user, code, 'read')}
+    activities = [item for item in activities
+                  if source_modules.get(str(item.get('id', '')).split('_', 1)[0]) in readable]
+
     # Sort all activities by timestamp (most recent first)
     activities.sort(key=lambda x: x['timestamp'], reverse=True)
-    
+
     # Limit to requested number
     activities = activities[:limit]
     

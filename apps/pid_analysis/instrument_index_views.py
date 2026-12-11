@@ -30,6 +30,20 @@ logger = logging.getLogger(__name__)
 # How long to keep the generated Excel bytes in Django cache (seconds)
 EXCEL_CACHE_TTL = 600  # 10 minutes
 
+# Record access: an extraction (results + workbook) belongs to the user who
+# started it. Bound in the same cache that holds the results; no schema.
+OWNER_CACHE_KEY_FMT = 'instrument_index_owner:{upload_id}'
+OWNER_CACHE_TTL = 14400  # covers II_RESULT_CACHE_TTL_S and EXCEL_CACHE_TTL
+
+
+def _bind_owner(upload_id, user):
+    cache.set(OWNER_CACHE_KEY_FMT.format(upload_id=upload_id), user.pk, OWNER_CACHE_TTL)
+
+
+def _owned_by(upload_id, user):
+    owner = cache.get(OWNER_CACHE_KEY_FMT.format(upload_id=upload_id))
+    return owner is not None and owner == user.pk
+
 # Soft-coded flag — set to False to force the legacy synchronous path
 # (used by unit tests and by clients that cannot poll).
 II_ASYNC_ENABLED = True
@@ -65,7 +79,7 @@ def _get_service():
 # ─────────────────────────────────────────────────────────────────────────────
 
 @api_view(["POST"])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 def extract_instrument_index(request):
     """
     POST /api/v1/pid_analysis/instrument-index/analyze/
@@ -149,6 +163,7 @@ def extract_instrument_index(request):
         drawing_info["legend_sheet_name"] = legend_file.name
 
     upload_id = str(uuid.uuid4())
+    _bind_owner(upload_id, request.user)
 
     # ── Async dispatch (Celery, with graceful thread fallback) ──────────────
     if II_ASYNC_ENABLED:
@@ -244,7 +259,7 @@ def extract_instrument_index(request):
         excel_available = False
 
     excel_url = (
-        f"/api/v1/pid_analysis/instrument-index/download-excel/{upload_id}/"
+        f"/api/v1/pid/instrument-index/download-excel/{upload_id}/"
         if excel_available else None
     )
 
@@ -266,7 +281,7 @@ def extract_instrument_index(request):
 # ─────────────────────────────────────────────────────────────────────────────
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 def get_instrument_index_status(request, upload_id):
     """
     GET /api/v1/pid_analysis/instrument-index/status/<upload_id>/
@@ -278,7 +293,7 @@ def get_instrument_index_status(request, upload_id):
       • 404        → unknown upload_id or cache expired
     """
     from apps.pid_analysis.tasks import II_RESULT_CACHE_KEY_FMT
-    entry = cache.get(II_RESULT_CACHE_KEY_FMT.format(upload_id=upload_id))
+    entry = cache.get(II_RESULT_CACHE_KEY_FMT.format(upload_id=upload_id)) if _owned_by(upload_id, request.user) else None
     if entry is None:
         return Response(
             {"status": "not_found", "error": "Unknown upload_id or result expired."},
@@ -292,14 +307,16 @@ def get_instrument_index_status(request, upload_id):
 # ─────────────────────────────────────────────────────────────────────────────
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 def download_instrument_index_excel(request, upload_id):
     """
-    GET /api/v1/pid_analysis/instrument-index/download-excel/<upload_id>/
+    GET /api/v1/pid/instrument-index/download-excel/<upload_id>/
 
-    Streams the previously generated Excel workbook.
+    Streams the previously generated Excel workbook to the user who ran the
+    extraction (module grant enforced by the route guard). Anyone else gets
+    the same 404 as an unknown or expired id.
     """
-    excel_bytes = cache.get(f"instrument_index_excel_{upload_id}")
+    excel_bytes = cache.get(f"instrument_index_excel_{upload_id}") if _owned_by(upload_id, request.user) else None
     if not excel_bytes:
         return Response(
             {"error": "Excel file not found or expired. Re-run the extraction to regenerate."},

@@ -7,16 +7,28 @@ from django.core.cache import cache
 from django.core.mail import get_connection
 from django.conf import settings
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework import status
 import redis
 import psycopg2
 from datetime import datetime
 
+# Detailed infrastructure diagnostics (database, email, storage, CORS settings)
+# are administrator-only; public liveness stays on /api/v1/health/.
+DIAGNOSTICS_MODULE = 'admin_dashboard'
+
+
+class InfrastructureDiagnosticsPermission(BasePermission):
+    def has_permission(self, request, view):
+        from apps.rbac.action_policy import module_action_allowed
+        user = getattr(request, 'user', None)
+        return bool(user and user.is_authenticated
+                    and module_action_allowed(user, DIAGNOSTICS_MODULE, 'read'))
+
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
+@permission_classes([InfrastructureDiagnosticsPermission])
 def comprehensive_health_check(request):
     """
     Comprehensive system health check
@@ -204,7 +216,7 @@ def comprehensive_health_check(request):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
+@permission_classes([InfrastructureDiagnosticsPermission])
 def database_connectivity_check(request):
     """
     Detailed database connectivity check

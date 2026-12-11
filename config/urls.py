@@ -3,7 +3,6 @@ import logging
 from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
-from django.conf.urls.static import static
 from django.apps import apps
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from apps.core.cors_test_views import CorsTestView, cors_health_check, railway_health_check
@@ -27,51 +26,33 @@ def is_app_installed(app_label):
 
 
 def railway_diagnostic_health_check(request):
-    """Comprehensive health check for Railway deployment debugging"""
+    """Public readiness check: pass/fail states only.
+
+    Settings, hosts, environment variable names and exception text are not
+    returned publicly; administrators use /api/v1/system-health/.
+    """
     status = {
         'status': 'healthy',
         'checks': {}
     }
-    
-    # Check Django settings
-    try:
-        from django.conf import settings
-        status['checks']['django_settings'] = 'OK'
-        status['checks']['debug_mode'] = settings.DEBUG
-        status['checks']['allowed_hosts'] = settings.ALLOWED_HOSTS
-    except Exception as e:
-        status['checks']['django_settings'] = f'ERROR: {str(e)}'
-        status['status'] = 'unhealthy'
-    
+
     # Check database connection
     try:
         connection.ensure_connection()
         status['checks']['database'] = 'OK'
-    except Exception as e:
-        status['checks']['database'] = f'ERROR: {str(e)}'
+    except Exception:
+        logger.exception('Readiness check: database unavailable')
+        status['checks']['database'] = 'ERROR'
         status['status'] = 'unhealthy'
-    
-    # Check environment variables
-    import os
-    critical_vars = ['DATABASE_URL', 'SECRET_KEY', 'PORT']
-    missing_vars = [var for var in critical_vars if not os.environ.get(var)]
-    if missing_vars:
-        status['checks']['env_vars'] = f'MISSING: {", ".join(missing_vars)}'
-        # In local dev, DATABASE_URL/PORT come from docker-compose, not env vars
-        # Only mark as degraded, not unhealthy
-        if status['status'] != 'unhealthy':
-            status['status'] = 'degraded'
-    else:
-        status['checks']['env_vars'] = 'OK'
-    
+
     # Check static files
     try:
         from django.contrib.staticfiles.storage import staticfiles_storage
         staticfiles_storage.exists('admin/css/base.css')
         status['checks']['static_files'] = 'OK'
-    except Exception as e:
-        status['checks']['static_files'] = f'WARNING: {str(e)}'
-    
+    except Exception:
+        status['checks']['static_files'] = 'WARNING'
+
     # Return 200 for degraded (local dev) or healthy, only 503 for unhealthy
     response_status = 503 if status['status'] == 'unhealthy' else 200
     return JsonResponse(status, status=response_status)
@@ -291,13 +272,34 @@ urlpatterns.extend([
 # can't be used here even wrapped in our own condition — it silently
 # no-ops whenever DEBUG=False regardless of what triggered the call. Using
 # django.views.static.serve directly bypasses that shortcut's restriction.
-if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
-elif not getattr(settings, 'USE_S3', False):
+#
+# V-05: sensitive document stores (apps.core.private_media) are served only
+# with a valid, unexpired signature for that exact path. Signatures are issued
+# by SignedFileSystemStorage.url() from record-scoped APIs — the local
+# equivalent of private S3 objects with presigned URLs.
+def serve_public_media(request, path, document_root=None, show_indexes=False):
+    from django.http import Http404
+    from django.views.static import serve
+    from apps.core.private_media import is_private, normalize, signature_valid
+    private = is_private(path) or is_private(path + '/')
+    if private and not (is_private(path) and signature_valid(
+            normalize(path), request.GET.get('exp'), request.GET.get('sig'))):
+        raise Http404()
+    response = serve(request, path, document_root=document_root, show_indexes=show_indexes)
+    if private:
+        response['Cache-Control'] = 'private, max-age=600'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+from urllib.parse import urlsplit
+if ((settings.DEBUG or not getattr(settings, 'USE_S3', False))
+        and settings.MEDIA_URL and not urlsplit(settings.MEDIA_URL).netloc):
     from django.urls import re_path
-    from django.views.static import serve as serve_static_media
     urlpatterns += [
-        re_path(r'^media/(?P<path>.*)$', serve_static_media, {'document_root': settings.MEDIA_ROOT}),
+        re_path(r'^%s(?P<path>.*)$' % settings.MEDIA_URL.lstrip('/'), serve_public_media,
+                {'document_root': settings.MEDIA_ROOT}),
     ]
 
 # Add module/action enforcement without replacing existing view/object policies.

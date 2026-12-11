@@ -39,6 +39,15 @@ logger = logging.getLogger(__name__)
 USAGE_WS_REQUIRE_AUTH = _os.getenv('USAGE_WS_REQUIRE_AUTH', '0') == '1'
 
 
+@database_sync_to_async
+def usage_feed_allowed(user):
+    """Same RBAC grant as the /api/v1/usage/ routes ('usage/' → admin_dashboard read)."""
+    from apps.rbac.action_policy import module_action_allowed, route_module
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return False
+    return module_action_allowed(user, route_module('usage/'), 'read')
+
+
 class UsageStreamConsumer(AsyncWebsocketConsumer):
     """Real-time usage feed consumed by the Usage Dashboard."""
 
@@ -49,11 +58,14 @@ class UsageStreamConsumer(AsyncWebsocketConsumer):
             await self.close(code=4030)
             return
 
-        if USAGE_WS_REQUIRE_AUTH:
-            user = self.scope.get('user')
-            if user is None or not getattr(user, 'is_authenticated', False):
-                await self.close(code=4001)
-                return
+        # The feed names active users: always require the same grant as the usage API
+        # (V-03). USAGE_WS_REQUIRE_AUTH no longer relaxes this.
+        if not await usage_feed_allowed(self.scope.get('user')):
+            # Accept only to deliver a distinguishable 4003 close; no data is
+            # sent and the socket never joins the group.
+            await self.accept()
+            await self.close(code=4003)
+            return
 
         self.group_name = USAGE_WS_GROUP
         await self.channel_layer.group_add(self.group_name, self.channel_name)

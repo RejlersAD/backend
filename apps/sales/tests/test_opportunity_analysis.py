@@ -17,7 +17,7 @@ from apps.sales.opportunity_analysis import (_same_document, analysis_projection
                                            run_analysis_step, validate_claims)
 from apps.sales.tests.access_fixtures import grant_sales_actions
 
-TEXT = 'RFQ-2026-100: Submit the technical proposal by 2026-12-01. Include the inspection plan.'
+TEXT = 'RFQ-2026-100: The bidder shall submit the technical proposal by 2026-12-01. Include the inspection plan.'
 
 
 def proposal(text=TEXT):
@@ -25,16 +25,6 @@ def proposal(text=TEXT):
         {'kind': 'submission', 'text': 'Submit a technical proposal and inspection plan.', 'excerpt': text, 'date': ''},
         {'kind': 'deadline', 'text': 'Technical proposal submission deadline.', 'excerpt': text, 'date': '2026-12-01'},
     ]}}
-
-
-def manager_proposal(*_args):
-    return {'status': 'completed', 'proposal': {
-        'recommendation': 'insufficient_evidence', 'rationale': 'Internal fit is unverified.',
-        'rationale_evidence_ids': [], 'dimensions': [
-            {'dimension': dimension, 'assessment': 'unknown', 'summary': 'Not verified.', 'evidence_ids': []}
-            for dimension in ('capability_fit', 'strategic_fit', 'resources', 'execution_risk', 'commercial', 'schedule')
-        ], 'business_risks': [], 'clarifications': [], 'suggested_letter': 'none',
-    }}
 
 
 class AnalysisContentTests(SimpleTestCase):
@@ -64,8 +54,24 @@ class AnalysisContentTests(SimpleTestCase):
         pdf_parts, pdf_diagnostic = extract_analysis_chunks(BytesIO(pdf_data), 'Package.pdf', len(pdf_data))
         word_parts, word_diagnostic = extract_analysis_chunks(BytesIO(word_data), 'Package.docx', len(word_data))
         self.assertEqual(pdf_diagnostic, '')
-        self.assertEqual(word_diagnostic, 'document_body_only')
+        self.assertEqual(word_diagnostic, '')
         self.assertTrue(_same_document(pdf_parts, word_parts))
+
+    def test_docx_passive_reader_covers_header_footer_and_body(self):
+        from docx import Document
+
+        word = Document()
+        word.add_paragraph('Prepare the engineering report.')
+        word.sections[0].header.paragraphs[0].text = 'Applicable project reference'
+        word.sections[0].footer.paragraphs[0].text = 'Confidential to the company'
+        output = BytesIO()
+        word.save(output)
+        coverage = {}
+        data = output.getvalue()
+        chunks, diagnostic = extract_analysis_chunks(BytesIO(data), 'Package.docx', len(data), coverage=coverage)
+        self.assertEqual(diagnostic, '')
+        self.assertEqual(coverage['parts_processed'], ['word/document.xml', 'word/footer1.xml', 'word/header1.xml'])
+        self.assertEqual(dict(chunks)['header1, part 1'], 'Applicable project reference')
 
     def test_workbook_numeric_values_and_later_sheets_are_read(self):
         from openpyxl import Workbook
@@ -107,9 +113,11 @@ class AnalysisContentTests(SimpleTestCase):
         doc = pymupdf.open()
         doc.new_page()
         data = doc.tobytes()
-        chunks, diagnostic = extract_analysis_chunks(BytesIO(data), 'scan.pdf', len(data))
+        coverage = {}
+        chunks, diagnostic = extract_analysis_chunks(BytesIO(data), 'scan.pdf', len(data), coverage=coverage)
         self.assertFalse(chunks)
         self.assertTrue(diagnostic)
+        self.assertEqual(coverage['pages_failed'], [1])
         self.assertEqual(extract_analysis_chunks(BytesIO(b'unknown'), 'file.xyz', 7), ([], 'unsupported_format'))
 
     def test_mime_html_is_passive_and_embedded_attachments_are_explicit(self):
@@ -163,16 +171,14 @@ class OpportunityAnalysisTests(TestCase):
         self.api = APIClient()
         self.api.force_authenticate(self.actor)
         self.url = f'/api/v1/sales/deals/{self.deal.pk}/analysis/'
-        for target, value in [('email_ai_cache_identity', 'provider-v1'),
-                              ('email_ai_configuration', {'ready': True, 'provider': 'synthetic', 'model': 'fixture'})]:
-            mock = patch('apps.sales.opportunity_analysis.' + target, return_value=value)
-            mock.start()
-            self.addCleanup(mock.stop)
         self.download = patch('apps.sales.opportunity_analysis.download_workspace_file',
                               side_effect=lambda *args: (BytesIO(TEXT.encode()), 'scope.txt')).start()
+        self.enqueue = patch('apps.sales.opportunity_analysis.enqueue_analysis').start()
         self.addCleanup(patch.stopall)
-        self.ai = patch('apps.sales.opportunity_analysis.analyze_opportunity_sources', return_value=proposal()).start()
-        self.review_ai = patch('apps.sales.email_ai_provider.analyze_opportunity_review_sources', side_effect=manager_proposal).start()
+
+    def advanced_sources(self, query=''):
+        with patch('apps.rbac.data_visibility_config.is_admin_user', return_value=True):
+            return self.api.get(self.url + 'sources/' + query)
 
     def make_upload(self, **changes):
         return OpportunityWorkspaceUpload.objects.create(workspace=self.workspace, request_id=uuid4(),
@@ -200,27 +206,27 @@ class OpportunityAnalysisTests(TestCase):
         response = self.api.get(self.url)
         self.assertEqual(response.status_code, 200)
         item = response.data['result']['sections']['submission'][0]
-        self.assertEqual(item['excerpt'], TEXT)
+        self.assertIn(item['excerpt'], TEXT)
         self.assertEqual(item['name'], 'scope.txt')
         self.assertIn('part 1', item['location'])
         self.assertEqual(response.data['counts']['ready'], 1)
-        self.assertEqual(self.ai.call_count, 1)
-        self.assertEqual(self.api.get(self.url + 'sources/').data['sources'][0]['claims_total'], 2)
+        self.assertEqual(self.download.call_count, 1)
+        self.assertEqual(self.api.get(self.url + 'sources/').status_code, 403)
+        self.assertGreaterEqual(self.advanced_sources().data['sources'][0]['claims_total'], 2)
         self.deal.refresh_from_db()
         self.assertEqual(self.deal.stage, 'qualified')
         self.assertIsNone(self.deal.submission_due_date)
 
-    def test_manager_review_payload_uses_json_safe_saved_opportunity_values(self):
+    def test_manager_review_accounts_for_saved_values_with_json_safe_output(self):
         self.deal.estimated_value = Decimal('125000.50')
         self.deal.submission_due_date = date(2026, 12, 1)
         self.deal.save(update_fields=['estimated_value', 'submission_due_date'])
         request_analysis(self.deal, self.actor)
         report = self.finish()
-        self.assertEqual(report.result['manager_review']['status'], 'ready')
-        payload = self.review_ai.call_args.args[0]
-        json.dumps(payload, allow_nan=False)
-        self.assertEqual(payload['opportunity']['estimated_value'], '125000.50')
-        self.assertEqual(payload['opportunity']['submission_due_date'], '2026-12-01')
+        review = report.result['manager_review']
+        json.dumps(review, allow_nan=False)
+        self.assertEqual(review['status'], 'ready')
+        self.assertGreaterEqual(review['coverage']['opportunity_fields_considered'], 5)
 
     def test_generated_regret_attachment_is_not_tender_evidence(self):
         upload = OpportunityWorkspaceUpload.objects.create(
@@ -239,43 +245,27 @@ class OpportunityAnalysisTests(TestCase):
         names = [item['metadata']['name'] for item in inventory(self.deal, self.actor)]
         self.assertEqual(names, ['scope.txt'])
 
-    def test_manager_review_limits_citations_and_clears_unknown_dimension_evidence(self):
-        def overcited(payload, _schema):
-            result = manager_proposal()
-            source_id = next(item['id'] for item in payload['evidence'] if item['kind'] == 'submission')
-            result['proposal']['rationale_evidence_ids'] = [source_id] * 8
-            for item in result['proposal']['dimensions']:
-                item['evidence_ids'] = [source_id] * 7
-                if item['dimension'] == 'execution_risk':
-                    item['assessment'] = 'mixed'
-            return result
-        self.review_ai.side_effect = overcited
+    def test_manager_review_limits_risks_and_keeps_unknown_dimensions_unattributed(self):
+        text = ' '.join(f'Risk mitigation is required for work package {number}.' for number in range(15))
+        self.download.side_effect = lambda *args: (BytesIO(text.encode()), 'scope.txt')
         request_analysis(self.deal, self.actor)
-        report = self.finish()
-        review = report.result['manager_review']
+        review = self.finish().result['manager_review']
         self.assertEqual(review['status'], 'ready')
-        self.assertEqual(len(review['rationale_evidence']), 6)
-        self.assertEqual(len(next(item for item in review['dimensions'] if item['dimension'] == 'execution_risk')['evidence']), 4)
-        self.assertEqual(next(item for item in review['dimensions'] if item['dimension'] == 'capability_fit')['evidence'], [])
+        self.assertEqual(len(review['business_risks']), 12)
+        self.assertTrue(all(row['evidence'][0]['excerpt'] in text for row in review['business_risks']))
+        self.assertEqual(review['rationale_evidence'], [])
+        self.assertTrue(all(item['assessment'] == 'unknown' and item['evidence'] == [] for item in review['dimensions']))
 
     def test_business_risks_require_cited_decision_impact(self):
-        def focused_review(payload, _schema):
-            result = manager_proposal()
-            source_id = next(item['id'] for item in payload['evidence'] if item['kind'] == 'submission')
-            result['proposal']['business_risks'] = [
-                {'category': 'winnability', 'risk': 'Qualification requirement may prevent a compliant bid.',
-                 'decision_impact': 'Confirm eligibility before committing bid effort.', 'evidence_ids': [source_id]},
-                {'category': 'profitability', 'risk': 'Unsupported margin assumption.',
-                 'decision_impact': 'Could reduce profit.', 'evidence_ids': []},
-            ]
-            return result
-        self.review_ai.side_effect = focused_review
+        evidence = TEXT + ' Qualification risk could prevent a compliant bid.'
+        self.download.side_effect = lambda *args: (BytesIO(evidence.encode()), 'scope.txt')
         request_analysis(self.deal, self.actor)
-        report = self.finish()
-        risks = report.result['manager_review']['business_risks']
+        risks = self.finish().result['manager_review']['business_risks']
         self.assertEqual(len(risks), 1)
-        self.assertEqual(risks[0]['category'], 'winnability')
+        self.assertEqual(risks[0]['category'], 'commercial_exposure')
+        self.assertTrue(risks[0]['decision_impact'])
         self.assertEqual(risks[0]['evidence'][0]['name'], 'scope.txt')
+        self.assertIn(risks[0]['evidence'][0]['excerpt'], evidence)
 
     def test_source_change_hides_stale_output_and_reuses_unchanged_sources(self):
         request_analysis(self.deal, self.actor)
@@ -287,15 +277,15 @@ class OpportunityAnalysisTests(TestCase):
         request_analysis(self.deal, self.actor)
         report = self.finish()
         self.assertEqual(report.sources.count(), 2)
-        self.assertEqual(self.ai.call_count, 2)
+        self.assertEqual(self.download.call_count, 2)
         self.assertTrue(report.result['relationships'])
 
-    def test_cross_format_duplicate_creates_one_source_and_one_provider_call(self):
+    def test_cross_format_duplicate_reuses_the_representative_extraction(self):
         self.upload.name = 'Package.pdf'
         self.upload.save(update_fields=['name'])
         word = self.make_upload(name='package.docx', sha256='b' * 64)
         with patch('apps.sales.opportunity_analysis._extract_source',
-                   side_effect=lambda source, *args: ([(source.metadata['name'], TEXT)], '')):
+                   side_effect=lambda source, *args, **kwargs: ([(source.metadata['name'], TEXT)], '')) as reader:
             request_analysis(self.deal, self.actor)
             report = self.finish()
         self.assertEqual(report.status, 'ready')
@@ -303,22 +293,22 @@ class OpportunityAnalysisTests(TestCase):
         self.assertEqual(report.sources.get().metadata['upload_id'], str(self.upload.pk))
         self.assertEqual(report.suppressed_sources['upload:' + str(word.pk)]['representative'], 'upload:' + str(self.upload.pk))
         self.assertEqual(analysis_projection(self.deal, self.actor)['counts']['total'], 1)
-        self.assertEqual(self.api.get(self.url + 'sources/').data['next_offset'], None)
-        self.assertEqual(len(self.api.get(self.url + 'sources/').data['sources']), 1)
-        self.assertEqual(self.ai.call_count, 1)
+        self.assertIsNone(self.advanced_sources().data['next_offset'])
+        self.assertEqual(len(self.advanced_sources().data['sources']), 1)
+        self.assertEqual(reader.call_count, 2)
         updated_at = report.updated_at
         self.api.get(self.url)
         self.api.get(self.url)
         self.assertEqual(self.api.post(self.url, {}, format='json').status_code, 200)
         self.assertEqual(Report.objects.get().updated_at, updated_at)
-        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(reader.call_count, 2)
 
     def test_suppressed_file_rejoins_if_representative_is_removed(self):
         self.upload.name = 'Package.pdf'
         self.upload.save(update_fields=['name'])
         word = self.make_upload(name='Package.docx', sha256='b' * 64)
         with patch('apps.sales.opportunity_analysis._extract_source',
-                   side_effect=lambda source, *args: ([(source.metadata['name'], TEXT)], '')):
+                   side_effect=lambda source, *args, **kwargs: ([(source.metadata['name'], TEXT)], '')) as reader:
             request_analysis(self.deal, self.actor)
             self.finish()
             with self.captureOnCommitCallbacks(execute=True):
@@ -328,29 +318,29 @@ class OpportunityAnalysisTests(TestCase):
         self.assertEqual(report.sources.count(), 1)
         self.assertEqual(report.sources.get().metadata['upload_id'], str(word.pk))
         self.assertEqual(report.suppressed_sources, {})
-        self.assertEqual(self.ai.call_count, 2)
+        self.assertEqual(reader.call_count, 3)
 
     def test_changed_duplicate_rejoins_inventory_and_refreshes_insights(self):
         self.upload.name = 'Package.pdf'
         self.upload.save(update_fields=['name'])
         word = self.make_upload(name='Package.docx', sha256='b' * 64)
         with patch('apps.sales.opportunity_analysis._extract_source',
-                   side_effect=lambda source, *args: ([(source.metadata['name'], TEXT)], '')):
+                   side_effect=lambda source, *args, **kwargs: ([(source.metadata['name'], TEXT)], '')) as reader:
             request_analysis(self.deal, self.actor)
             self.finish()
-        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(reader.call_count, 2)
         changed = TEXT + ' New commercial requirement.'
         word.sha256 = 'c' * 64
         with self.captureOnCommitCallbacks(execute=True):
             word.save(update_fields=['sha256'])
         self.assertEqual(Report.objects.get().status, 'queued')
         with patch('apps.sales.opportunity_analysis._extract_source',
-                   side_effect=lambda source, *args: ([(source.metadata['name'], changed)], '')):
+                   side_effect=lambda source, *args, **kwargs: ([(source.metadata['name'], changed)], '')) as second_reader:
             report = self.finish()
         self.assertEqual(report.sources.count(), 2)
         self.assertEqual(report.suppressed_sources, {})
         self.assertEqual(analysis_projection(self.deal, self.actor)['counts']['total'], 2)
-        self.assertEqual(self.ai.call_count, 2)
+        self.assertEqual(second_reader.call_count, 1)
         self.assertTrue(Chunk.objects.filter(text=changed).exists())
 
     def test_existing_cross_format_sources_collapse_on_contract_refresh(self):
@@ -358,7 +348,7 @@ class OpportunityAnalysisTests(TestCase):
         self.upload.save(update_fields=['name'])
         self.make_upload(name='Package.docx', sha256='b' * 64)
         with patch('apps.sales.opportunity_analysis._extract_source',
-                   side_effect=lambda source, *args: ([(source.metadata['name'], TEXT)], '')):
+                   side_effect=lambda source, *args, **kwargs: ([(source.metadata['name'], TEXT)], '')) as reader:
             request_analysis(self.deal, self.actor)
             report = self.finish()
             duplicate = inventory(self.deal, self.actor)[1]
@@ -372,7 +362,7 @@ class OpportunityAnalysisTests(TestCase):
                 request_analysis(self.deal, self.actor)
                 self.finish()
         self.assertEqual(Report.objects.get().sources.count(), 1)
-        self.assertEqual(self.ai.call_count, 2)
+        self.assertEqual(reader.call_count, 3)
 
     def test_first_ready_upload_enqueues_requester_analysis_without_tab_open(self):
         self.assertFalse(Report.objects.exists())
@@ -382,22 +372,23 @@ class OpportunityAnalysisTests(TestCase):
         report = Report.objects.get(opportunity=self.deal, requested_by=self.actor)
         self.assertEqual(report.status, 'queued')
         self.finish()
-        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(self.download.call_count, 1)
         with self.captureOnCommitCallbacks(execute=True):
             self.upload.save(update_fields=['status'])
         report.refresh_from_db()
         self.assertEqual(report.status, 'ready')
         self.assertFalse(report.dirty)
-        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(self.download.call_count, 1)
 
-    def test_source_deleted_during_provider_call_is_not_published(self):
+    def test_source_deleted_during_extraction_is_not_published(self):
         request_analysis(self.deal, self.actor)
         report = Report.objects.get()
-        run_analysis_step(report.pk)
+
         def changed(*args):
             OpportunityWorkspaceUpload.objects.filter(pk=self.upload.pk).update(status='deleted')
-            return proposal()
-        self.ai.side_effect = changed
+            return BytesIO(TEXT.encode()), 'scope.txt'
+
+        self.download.side_effect = changed
         run_analysis_step(report.pk)
         report.refresh_from_db()
         self.assertTrue(report.dirty)
@@ -414,69 +405,64 @@ class OpportunityAnalysisTests(TestCase):
         run_analysis_step(Report.objects.get().pk)
         self.assertEqual(Report.objects.get().status, 'blocked')
 
-    def test_provider_failure_is_visible_retryable_and_never_looks_like_success(self):
-        self.ai.return_value = {'status': 'failed', 'error_code': 'provider_unavailable'}
+    def test_extraction_failure_is_visible_retryable_and_never_looks_like_success(self):
+        self.download.side_effect = OSError('source unavailable')
         request_analysis(self.deal, self.actor)
         report = self.finish()
         self.assertEqual(report.status, 'failed')
         self.assertEqual(report.result['sections']['brief'], [])
-        self.assertEqual(Chunk.objects.get().error_code, 'provider_unavailable')
-        self.assertEqual(self.api.get(self.url + 'sources/').data['sources'][0]['analysis_error'], 'provider_unavailable')
-        self.ai.return_value = proposal()
+        self.assertEqual(report.sources.get().diagnostic, 'source_unavailable_or_invalid')
+        self.assertEqual(self.advanced_sources().data['sources'][0]['status'], 'failed')
+        self.download.side_effect = lambda *args: (BytesIO(TEXT.encode()), 'scope.txt')
         request_analysis(self.deal, self.actor, retry=True)
-        report = self.finish()
-        self.assertEqual(report.status, 'ready')
+        self.assertEqual(self.finish().status, 'ready')
 
-    def test_one_bad_claim_does_not_discard_verified_claims(self):
-        good = proposal()['proposal']['claims'][0]
-        self.ai.return_value = {'status': 'completed', 'proposal': {'claims': [
-            good, {'kind': 'brief', 'text': 'Invented scope', 'excerpt': 'Unseen scope content.', 'date': ''},
-        ]}}
-        request_analysis(self.deal, self.actor)
-        report = self.finish()
+    def test_partial_document_does_not_discard_readable_cited_content(self):
+        with patch('apps.sales.opportunity_analysis._extract_source',
+                   return_value=([('Page 1', TEXT)], 'some_pages_have_no_text')):
+            request_analysis(self.deal, self.actor)
+            report = self.finish()
         self.assertEqual(report.status, 'partial')
-        self.assertEqual(report.result['sections']['submission'][0]['excerpt'], TEXT)
-        self.assertEqual(report.result['sections']['brief'], [])
+        self.assertIn(report.result['sections']['submission'][0]['excerpt'], TEXT)
         self.assertEqual(report.sources.get().status, 'partial')
-        self.assertEqual(Chunk.objects.get().error_code, 'invalid_evidence')
-        self.ai.return_value = proposal()
-        request_analysis(self.deal, self.actor, retry=True)
-        report = self.finish()
-        self.assertEqual(report.status, 'ready')
-        self.assertEqual(len(report.result['sections']['submission']), 1)
+        self.assertEqual(report.sources.get().diagnostic, 'some_pages_have_no_text')
+        self.upload.sha256 = 'e' * 64
+        self.upload.save(update_fields=['sha256'])
+        request_analysis(self.deal, self.actor)
+        self.assertEqual(self.finish().status, 'ready')
 
-    def test_unverified_claims_remain_failed_with_specific_source_error(self):
-        self.ai.return_value = {'status': 'completed', 'proposal': {'claims': [
-            {'kind': 'brief', 'text': 'Invented scope', 'excerpt': 'Unseen scope content.', 'date': ''},
-        ]}}
+    def test_unreadable_document_remains_failed_with_specific_source_diagnostic(self):
+        self.download.side_effect = lambda *args: (BytesIO(b'\x00'), 'scope.txt')
         request_analysis(self.deal, self.actor)
         report = self.finish()
         self.assertEqual(report.status, 'failed')
         self.assertEqual(report.result['sections']['brief'], [])
-        self.assertEqual(self.api.get(self.url + 'sources/').data['sources'][0]['analysis_error'], 'invalid_evidence')
-        self.assertEqual(self.api.get(self.url).data['counts']['chunks_failed'], 1)
+        self.assertEqual(self.advanced_sources().data['sources'][0]['diagnostic'], 'unsupported_text_encoding')
+        self.assertEqual(self.api.get(self.url).data['counts']['failed'], 1)
 
     def test_changed_analysis_contract_retries_old_failed_chunks(self):
-        self.ai.return_value = {'status': 'failed', 'error_code': 'provider_unavailable'}
         request_analysis(self.deal, self.actor)
         report = self.finish()
-        self.assertEqual(report.status, 'failed')
-        self.assertEqual(Chunk.objects.get().attempts, 3)
-        self.ai.return_value = proposal()
+        source = report.sources.get()
+        source.status = 'partial'
+        source.save(update_fields=['status'])
+        old_chunk = source.chunks.get()
+        Chunk.objects.filter(pk=old_chunk.pk).update(status='failed', attempts=3, error_code='retired_provider_error')
         with patch('apps.sales.opportunity_analysis.VERSION', 'opportunity_analysis_next'):
             self.assertTrue(analysis_projection(self.deal, self.actor)['stale'])
             request_analysis(self.deal, self.actor)
             report = self.finish()
         self.assertEqual(report.status, 'ready')
-        self.assertEqual(len(report.result['sections']['submission']), 1)
-        self.assertEqual(Chunk.objects.get().attempts, 1)
+        self.assertTrue(report.result['sections']['submission'])
+        self.assertEqual(report.sources.get().chunks.get().attempts, 1)
+        self.assertFalse(Chunk.objects.filter(pk=old_chunk.pk).exists())
 
     def test_active_lease_prevents_duplicate_provider_work_and_expired_lease_recovers(self):
         request_analysis(self.deal, self.actor)
         report = Report.objects.get()
         Report.objects.filter(pk=report.pk).update(lease_until=timezone.now() + timedelta(minutes=5))
         self.assertFalse(run_analysis_step(report.pk))
-        self.ai.assert_not_called()
+        self.download.assert_not_called()
         Report.objects.filter(pk=report.pk).update(lease_until=timezone.now() - timedelta(seconds=1))
         self.assertTrue(run_analysis_step(report.pk))
 
@@ -487,7 +473,7 @@ class OpportunityAnalysisTests(TestCase):
             for index in range(500)])
         self.assertEqual(len(inventory(self.deal, self.actor)), 501)
 
-    def test_executive_digest_counts_all_501_sources_without_loading_source_text(self):
+    def test_executive_digest_counts_all_501_sources_and_bounds_the_summary(self):
         OpportunityWorkspaceUpload.objects.bulk_create([
             OpportunityWorkspaceUpload(workspace=self.workspace, request_id=uuid4(), actor=self.actor,
                 folder_key='tender', name=f'file-{index}.txt', size=10, sha256='b' * 64, provider='radai', status='ready')
@@ -497,27 +483,25 @@ class OpportunityAnalysisTests(TestCase):
         run_analysis_step(report.pk)
         report.sources.update(status='ready')
         Chunk.objects.filter(source__report=report).delete()
-        Chunk.objects.bulk_create([Chunk(source=source, ordinal=0, location='Page 1', text=TEXT, status='ready',
-            claims=[{'kind': 'brief', 'text': f'Engineering package {index}', 'excerpt': TEXT, 'date': ''}])
+        Chunk.objects.bulk_create([Chunk(source=source, ordinal=0, location='Page 1', text=f'Risk mitigation is required for engineering package {index}.', status='ready')
             for index, source in enumerate(report.sources.order_by('pk'))])
+        self.download.reset_mock()
         run_analysis_step(report.pk)
         response = analysis_projection(self.deal, self.actor)
         self.assertEqual(response['counts']['ready'], 501)
-        self.assertEqual(response['result']['item_counts']['brief'], 501)
-        self.assertEqual(len(response['result']['sections']['brief']), 12)
-        self.ai.assert_not_called()
+        self.assertEqual(response['result']['item_counts']['risk'], 501)
+        self.assertEqual(len(response['result']['sections']['risk']), 12)
+        self.download.assert_not_called()
 
-    def test_provider_configuration_failure_and_broker_failure_preserve_durable_work(self):
+    def test_broker_failure_preserves_durable_rules_only_work(self):
         from apps.sales.tasks import dispatch_opportunity_analyses
         request_analysis(self.deal, self.actor)
         with patch('apps.sales.tasks.analyze_opportunity_step.delay', side_effect=RuntimeError('broker unavailable')):
             dispatch_opportunity_analyses()
         self.assertEqual(Report.objects.get().status, 'queued')
-        with patch('apps.sales.opportunity_analysis.email_ai_configuration', return_value={'ready': False}):
-            report = self.finish()
-        self.assertEqual(report.status, 'failed')
-        self.assertEqual(report.error_code, 'ai_not_configured')
-        self.ai.assert_not_called()
+        self.download.assert_not_called()
+        self.assertEqual(self.finish().status, 'ready')
+        self.download.assert_called_once()
 
     def test_only_current_document_revision_is_inventoried(self):
         document = OpportunityDocument.objects.create(id=uuid4(), workspace=self.workspace, folder_key='tender',
@@ -550,17 +534,17 @@ class OpportunityAnalysisTests(TestCase):
         with patch('apps.sales.opportunity_workspace.workspace_allowed', return_value=False):
             self.assertEqual(self.api.get(self.url).status_code, 403)
 
-    def test_provider_configuration_change_reprocesses_cached_sources(self):
+    def test_rule_version_change_reprocesses_cached_sources(self):
         request_analysis(self.deal, self.actor)
         self.finish()
-        with patch('apps.sales.opportunity_analysis.email_ai_cache_identity', return_value='provider-v2'):
+        with patch('apps.sales.opportunity_analysis.VERSION', 'new-tender-rules'):
             request_analysis(self.deal, self.actor)
-            self.finish()
-        self.assertEqual(self.ai.call_count, 2)
+            self.assertEqual(self.finish().status, 'ready')
+        self.assertEqual(self.download.call_count, 2)
 
     def test_malformed_requests_do_not_create_jobs(self):
         self.assertEqual(self.api.post(self.url, {'sources': ['foreign-upload']}, format='json').status_code, 400)
-        self.assertEqual(self.api.get(self.url + 'sources/?offset=-2').status_code, 400)
+        self.assertEqual(self.advanced_sources('?offset=-2').status_code, 400)
         self.assertFalse(Report.objects.exists())
 
 

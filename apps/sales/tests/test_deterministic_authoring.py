@@ -1,12 +1,16 @@
 """Technical proposal drafting without AI (DEC-TP-001, author mode "deterministic")."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import skip
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
+from docx import Document
 
-from apps.sales.deterministic_authoring import deliverable_rows, draft_part_deterministic, find_clause
-from apps.sales.technical_proposal_authoring import excerpt_pool
-from proposal_engine.authored import load_authored_config
+from apps.sales.deterministic_authoring import _package_title, deliverable_rows, draft_part_deterministic, find_clause
+from apps.sales.technical_proposal_authoring import draft_part, excerpt_pool, proposal_facts
+from proposal_engine.authored import load_authored_config, section_document
 
 TOR = ('1.0 INTRODUCTION\nThe Company operates the Asab field firewater network.\n'
        '2.0 OBJECTIVES\nThe objective is to replace the corroded firewater lines.\n'
@@ -120,6 +124,85 @@ class DeterministicAuthoringTests(SimpleTestCase):
         outcome = self.draft('definitions')
         self.assertIn('COMPANY means ADNOC Onshore.', [block.get('text') for block in outcome['blocks']])
 
+    def test_rft_driven_definitions_use_current_identity_and_borderless_company_form(self, _):
+        config, configured = part('definitions')
+        config['rft_driven'] = True
+        facts = {'client': 'Current Client', 'company': 'Rejlers International Engineering Solutions AB',
+                 'rft_number': 'RFT-0099', 'tender_title': 'Study & FEED for current facilities'}
+        block, = draft_part(configured, pool(), [], facts, config)['blocks']
+        self.assertEqual(block['rows'], [['COMPANY', ':', 'CURRENT CLIENT'],
+                                        ['ENGINEERING CONTRACTOR (EC)', ':', facts['company']],
+                                        ['RFT NO.', ':', 'RFT-0099'],
+                                        ['PROJECT', ':', 'STUDY & FEED FOR CURRENT FACILITIES'],
+                                        ['SERVICES', ':', 'Study & FEED Services']])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'methodology.docx'
+            section_document(config, {'numbered_headings': True}, {'blocks': [block]}, 'Q-CURRENT', path)
+            form, = Document(path).tables
+            self.assertEqual(form.style.name, 'Normal Table')
+            self.assertEqual([cell.text for cell in form.rows[0].cells], block['rows'][0])
+
+    def test_rft_driven_scope_keeps_sources_in_review_and_drafts_governing_actions(self, _):
+        config, configured = part('scope')
+        config['rft_driven'] = True
+        requirement = {'id': 'REQ-SURVEY', 'candidate_outcome': 'validated', 'governing_source': True,
+                       'applicability': 'mandatory', 'kind': 'technical', 'package_keys': ['P14462'],
+                       'requirement_text': 'The Consultant shall verify the site conditions.'}
+        expired = {**requirement, 'id': 'REQ-OLD', 'requirement_text': 'The Consultant shall prepare the old survey.',
+                   'amended_by_authority': True}
+        outcome = draft_part_deterministic(configured, pool(), [], {'_requirements': [requirement, expired]}, config)
+        texts = [block['text'] for block in outcome['blocks']]
+        items = [entry for block in outcome['blocks'] for entry in block.get('items') or []]
+        self.assertNotIn('REQ-OLD', outcome['cited'])
+        self.assertFalse(any('The tender (' in text or 'old survey' in text for text in texts + items))
+        # Q-102142 Rev 26 review: the package's scope clause is copied as the TOR states it, not reworded.
+        self.assertIn('The Consultant shall perform the FEED for the new network.', texts)
+        self.assertEqual(items, ['Site survey of the existing lines', 'Hydraulic analysis'])
+
+    def test_intro_lists_the_package_cover_title_instead_of_the_filename(self, _):
+        config, configured = part('introduction')
+        config['rft_driven'] = True
+        package = tender_source(1, '3. SOW - P11111/YYY-0612 signed (old title).pdf',
+                                'TECHNICAL CENTER (ENGINEERING)\nENGINEERING PROJECTS\nTerms of Reference for\n'
+                                'Upgrading the firewater network\nat the coastal terminal\nProject No. :\nP11111')
+        outcome = draft_part_deterministic(configured, excerpt_pool([], [package], 1400), [], {}, config)
+        self.assertEqual(outcome['blocks'][-1]['items'], ['Upgrading the firewater network at the coastal terminal'])
+        self.assertEqual(outcome['blocks'][-1]['citations'], ['T1.1.1'])
+
+    def test_package_cover_can_come_from_the_other_governing_copy(self, _):
+        title = 'Technical Center (Engineering)\nEngineering for laboratory modification\nProject No. :\nP11111'
+        items = [{'source_path': 'RFT/TOR Laboratory.pdf', 'location': 'page 3', 'id': 'T1'},
+                 {'source_path': 'TB-01/TOR Laboratory.pdf', 'location': 'Page 1, part 1', 'id': 'T2', 'text': title}]
+        self.assertEqual(_package_title({'items': items}, 1), ('Engineering for laboratory modification', 'T2', True))
+
+    def test_bid_identity_prefers_the_governing_title_and_explicit_operator(self, _):
+        config = load_authored_config()
+        config.update(rft_driven=True, governing_rft_source='current-rft')
+        quote = SimpleNamespace(client=SimpleNamespace(company_name='ADNOC'), deal=SimpleNamespace(
+            deal_code='Q-CURRENT', deal_name='CRM shorthand', project_duration_months=None))
+        sources = [tender_source(1, 'Request for Tender old.pdf', 'RFT Title: [OLD PROJECT] RFT No: [111111]'),
+                   {**tender_source(2, 'Request for Tender current.pdf',
+                                    'RFT Title: [Study & FEED for\ncurrent facilities]\nRFT No: [222222]\nADNOC ADNOC\n'
+                                    'Commercial Bid is valid for [60] days. Technical Bid is valid for [180] calendar days.'),
+                    'source_key': 'current-rft'},
+                   tender_source(3, '1. SOW - P12345/SOW for current facilities.pdf',
+                                 'This document is intended for use by ADNOC Onshore and its nominated contractors.')]
+        letterhead = dict.fromkeys(('recipient_name', 'recipient_title', 'recipient_company',
+                                    'recipient_address', 'recipient_email', 'adnoc_unified_code'), '')
+        with patch('apps.sales.letter_context.build_letterhead', return_value=letterhead):
+            facts, provenance = proposal_facts(quote, excerpt_pool([], sources, 1400), config, 1)
+        self.assertEqual(facts['tender_title'], 'Study & FEED for current facilities')
+        self.assertEqual(facts['rft_number'], '222222')
+        self.assertEqual(facts['validity_days'], '180')
+        self.assertEqual(facts['client'], 'ADNOC Onshore')
+        self.assertEqual(provenance['client']['source'], sources[2]['source_name'])
+        bulletin = {**tender_source(4, 'TB-02/Tender Bulletin 02.pdf',
+                                    'Technical Bid validity is amended to [150] calendar days.'), 'source_key': 'bulletin'}
+        with patch('apps.sales.letter_context.build_letterhead', return_value=letterhead):
+            amended, provenance = proposal_facts(quote, excerpt_pool([], sources + [bulletin], 1400), config, 2)
+        self.assertEqual(amended['validity_days'], '150')
+        self.assertEqual(provenance['validity_days']['supersedes'], '180')
+
 
 class RealTenderLayoutTests(SimpleTestCase):
     def test_split_headings_contents_entries_page_furniture_and_sentences(self):
@@ -150,3 +233,54 @@ class DeliverableRowsTests(SimpleTestCase):
         self.assertEqual(rows, [['A.', 'Electrical', ''], ['1', 'Electrical load list', ''],
                                 ['B.', 'Cost estimate and others', ''], ['1', 'Final report for the engineering study', ''],
                                 ['C.', 'General', ''], ['1', 'Kick-off minutes', '']])
+
+
+class GoverningPackageTests(SimpleTestCase):
+    def test_objective_includes_only_evidenced_outputs(self):
+        from apps.sales.deterministic_authoring import _company_narrative
+        items = self.sources('1. SOW - P12345/TOR Cooling.pdf')
+        items[0]['text'] += '\nPrepare the EPC package and cost estimate.'
+        blocks, cited, _ = _company_narrative({'key': 'objective'}, items, {'tender_title': 'Study & FEED for cooling'})
+        self.assertIn('EPC tender packages and cost estimates', blocks[0]['text'])
+        self.assertNotIn('recommendations', blocks[0]['text'])
+        self.assertIn(items[0]['id'], cited)
+
+    def sources(self, *paths):
+        return excerpt_pool([], [dict(tender_source(i, path, TOR), source_key=f'doc-{i}')
+                                 for i, path in enumerate(paths)], 1400)
+
+    def test_bulletin_copy_keeps_package_identity_and_original_windows(self):
+        from apps.sales.proposal_package_mapping import governing_packages
+        items = self.sources('1. SOW - P12345/TOR Cooling.pdf', 'TB-02/TOR Cooling.pdf',
+                             '1. SOW - P12345/Document Control Procedure.pdf')
+        items.append(dict(items[1], location='Page 2', id='late', text=TOR[:310] + 'Distinct detail.'))
+        packages = governing_packages(items)
+        self.assertEqual(len(packages), 1)
+        self.assertEqual([i['id'] for i in packages[0]['items']], [items[1]['id'], 'late'])
+
+    def test_ambiguous_sows_require_determination_and_stale_notes_cannot_cross_sources(self):
+        from apps.sales.proposal_package_mapping import governing_packages, resolve_package_notes
+        items = self.sources('1. SOW - P12345/Old SOW.pdf', '1. SOW - P12345/New SOW.pdf',
+                             'TB-02/New SOW.pdf')
+        items[0]['text'] += ' Original basis.'
+        self.assertFalse(governing_packages(items)[0]['items'])
+        packages = governing_packages(items, ['doc-2'])
+        self.assertEqual(packages[0]['items'], [items[2]])
+        row = {'text': 'Draft technical response.', 'anchors': [[1, 'firewater network']]}
+        fields = {label: [row] for label in ['Project background', 'Project objectives', 'Project scope', 'Deliverables']}
+        self.assertEqual(resolve_package_notes({'doc-2': fields}, packages)['P12345']['Project scope'][0]['citations'],
+                         [items[2]['id']])
+        with self.assertRaisesRegex(ValueError, 'no longer a governing'):
+            resolve_package_notes({'doc-0': fields}, packages)
+        row['anchors'] = [[2, 'firewater network']]
+        with self.assertRaisesRegex(ValueError, 'anchor missing'):
+            resolve_package_notes({'doc-2': fields}, packages)
+
+    def test_document_control_and_geography_are_excluded_from_unmapped_package(self):
+        from apps.sales.deterministic_authoring import _package_context, _named_output
+        text = ('1.0 PROJECT BACKGROUND\nThe field covers an area of 40 km. '
+                'The existing cooling pumps have experienced repeated bearing failures.\n2.0 DEFINITIONS\nEnd.')
+        result = _package_context([{'id': 's', 'text': text}], 'Cooling pump replacement', 'Project background', None)
+        self.assertEqual(result[0]['text'], 'The existing cooling pumps have experienced repeated bearing failures.')
+        self.assertFalse(_named_output('E-Transmittal is a fully automated electronic document workflow'))
+        self.assertTrue(_named_output('Pump vibration study report'))

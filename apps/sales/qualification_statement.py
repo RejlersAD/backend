@@ -20,6 +20,7 @@ from .technical_proposal_authoring import (_call, _open_points, _payload, _provi
 
 DEFAULT_MAX_ROWS = {'technical': 4, 'commercial': 2}
 MAX_SUBJECTS = 3
+SIGNATURE_SPACE = 48  # points reserved for the handwritten signature below "Signed by:"
 _ROW = {
     'type': 'object', 'additionalProperties': False,
     'required': ['reference', 'qualification', 'justification', 'citations'],
@@ -63,6 +64,7 @@ def _project_code(item, codes):
 def _document_reference(item):
     name = str(item.get('source') or item.get('source_path') or '').replace('\\', '/').rsplit('/', 1)[-1]
     name = re.sub(r'\.(?:pdf|docx?|xlsx?|msg)$', '', name, flags=re.I)
+    name = re.sub(r'\s*\(Q-?\d{6}\)\s*$', '', name, flags=re.I)
     clause = re.search(r'clause\s+[\d.]+', str(item.get('location') or ''), re.I)
     return ', '.join(filter(None, (name, clause.group(0) if clause else '')))
 
@@ -174,10 +176,11 @@ def qualification_blocks(part, facts, config, technical, commercial):
     signatory_title = company.get('signatory_title') or []
     if isinstance(signatory_title, str):
         signatory_title = [signatory_title]
-    # The signatory sits in the form's fixed area at the foot of the page, however long the tables.
+    # Keep the signing prompt with the qualification content. The writable signature space belongs
+    # below "Signed by:", not above a signatory block anchored to the bottom of the page.
     blocks.append({'type': 'paragraph', 'text': layout.get('signed_by', 'Signed by:'), 'citations': [],
-                   'anchor': 'page_bottom'})
-    blocks.append({'type': 'paragraph', 'citations': [], 'align': 'left', 'anchor': 'page_bottom',
+                   'space_before': 12})
+    blocks.append({'type': 'paragraph', 'citations': [], 'align': 'left', 'space_before': SIGNATURE_SPACE,
                    'text': '\n'.join(filter(None, [f"Name: {company.get('signatory', '')}",
                                                    'Title: ' + ', '.join(signatory_title),
                                                    company.get('name', '')]))})

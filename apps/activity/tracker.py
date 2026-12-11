@@ -12,6 +12,20 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def session_fingerprint(session_key):
+    """A one-way digest stored in UserSession.session_key instead of the cookie value.
+
+    The raw Django session key is a bearer credential; tracking only needs a stable,
+    unique identifier per session (V-01). 64 hex characters fit the existing column.
+    """
+    import hashlib
+
+    from django.conf import settings
+    if not session_key:
+        return ''
+    return hashlib.sha256(f'{settings.SECRET_KEY}:activity-session:{session_key}'.encode()).hexdigest()
+
+
 class ActivityTracker:
     """
     Centralized activity tracking system
@@ -130,7 +144,7 @@ class ActivityTracker:
     def update_user_session(user, request, current_page=''):
         """Update or create user session"""
         try:
-            session_key = request.session.session_key
+            session_key = session_fingerprint(request.session.session_key)
             if not session_key:
                 return None
             

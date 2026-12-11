@@ -76,12 +76,6 @@ class InvoiceViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         serializer.save(submitted_by=self.request.user)
     
 
-    def get_permissions(self):
-        # Preview action doesn't require authentication (token validated inside method)
-        if self.action == 'preview':
-            return []
-        return super().get_permissions()
-
     def get_queryset(self):
         queryset = super().get_queryset().prefetch_related('po_allocations__purchase_order')
         
@@ -337,53 +331,14 @@ class InvoiceViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     @method_decorator(xframe_options_exempt)
     def preview(self, request, pk=None):
-        '''Preview invoice PDF inline - supports query param token for iframe access'''
-        from rest_framework_simplejwt.tokens import AccessToken
-        from rest_framework_simplejwt.exceptions import TokenError
-        from django.contrib.auth import get_user_model
+        '''Preview invoice PDF inline.
+
+        Authenticated with the Authorization header like every other invoice
+        route (the frontend fetches it as a blob); access tokens are not
+        accepted in the URL.
+        '''
         from apps.finance.models import Invoice
         from django.http import FileResponse
-        
-        User = get_user_model()
-
-        # Normal API callers authenticate with the Authorization header. Keep
-        # query-token support for legacy iframe URLs that cannot set headers.
-        user = request.user if request.user and request.user.is_authenticated else None
-        if user is None:
-            token = request.GET.get('token')
-            if not token:
-                return Response(
-                    {'error': 'Authentication required'},
-                    status=status.HTTP_401_UNAUTHORIZED
-                )
-
-            try:
-                access_token = AccessToken(token)
-                user = User.objects.get(id=access_token['user_id'])
-            except TokenError as e:
-                logger.error(f'Invalid token: {e}')
-                return Response(
-                    {'error': 'Invalid or expired token'},
-                    status=status.HTTP_401_UNAUTHORIZED
-                )
-            except User.DoesNotExist:
-                logger.error('User not found for token')
-                return Response(
-                    {'error': 'User not found'},
-                    status=status.HTTP_401_UNAUTHORIZED
-                )
-            except Exception as e:
-                logger.error(f'Token validation error: {e}', exc_info=True)
-                return Response(
-                    {'error': 'Authentication failed'},
-                    status=status.HTTP_401_UNAUTHORIZED
-                )
-
-        # A valid login token is not an invoice-service grant. Apply the same
-        # role and row-level checks used by the authenticated API routes.
-        request.user = user
-        if not HasModuleAccess().has_permission(request, self):
-            return Response({'detail': 'Incoming invoice access is required.'}, status=status.HTTP_403_FORBIDDEN)
 
         # Get invoice
         try:

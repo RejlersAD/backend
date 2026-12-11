@@ -43,7 +43,6 @@ from .serializers import (
     SalesLetterSerializer, SalesLetterCreateSerializer, SalesLetterRegenerateSerializer,
 )
 from .ai_service import SalesAIService
-from .jwt_query_auth import QueryParamJWTAuthentication
 from .microsoft_graph import SalesMailboxReadError, SalesMicrosoftGraphService
 from .email_permissions import (
     can_create_email_opportunity, require_email_opportunity_access,
@@ -710,9 +709,6 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     
     queryset = Deal.objects.select_related('client', 'owner', 'created_by').prefetch_related('team_members')
     permission_classes = [IsAuthenticated, HasModuleAccess]
-    # Header JWT stays the default; the query-param variant exists so the
-    # letter PDF preview can load inside an <iframe> (no Authorization header).
-    authentication_classes = [QueryParamJWTAuthentication]
     module_required = 'sales'
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ['stage', 'priority', 'client', 'owner']
@@ -826,10 +822,17 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
             result = create_workspace_subfolder(opportunity, request.user, folder_key, name.strip(), parent)
         return Response(result, status=201, headers={'Cache-Control': 'no-store, private'})
 
-    @action(detail=True, methods=['get', 'delete'], url_path=r'workspace/folders/(?P<folder_key>[a-z]+)/files/(?P<file_id>[^/]+)')
+    @action(detail=True, methods=['get', 'delete', 'patch'], url_path=r'workspace/folders/(?P<folder_key>[a-z]+)/files/(?P<file_id>[^/]+)')
     def workspace_file(self, request, pk=None, folder_key=None, file_id=None):
         from .opportunity_workspace import delete_workspace_file, workspace_file_details
         opportunity = self.get_object()
+        if request.method == 'PATCH':
+            if folder_key != 'proposal':
+                raise ValidationError({'file': 'Proposal inclusion applies only to supporting documents.'})
+            from .proposal_supporting_documents import set_inclusion
+
+            return Response(set_inclusion(opportunity, request.user, file_id, request.data),
+                            headers={'Cache-Control': 'no-store, private'})
         if request.method == 'DELETE':
             return Response(delete_workspace_file(opportunity, request.user, folder_key, file_id),
                             headers={'Cache-Control': 'no-store, private'})
@@ -1205,10 +1208,10 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['get', 'head'], url_path='letters/(?P<letter_id>[^/]+)/pdf/preview')
     def preview_letter_pdf(self, request, pk=None, letter_id=None):
         """Preview the PDF for a generated letter (inline display)."""
-        # The iframe preview URL carries ?token=<JWT>&v=<epoch>. Only those
-        # params are meaningful here; reject anything else with a field-level
-        # 400 so stray storage/cursor params cannot silently change behavior.
-        allowed_preview_params = {'token', 'access_token', 'v'}
+        # The preview is fetched with the Authorization header; only the
+        # cache-buster `v` is meaningful. Anything else (including a legacy
+        # ?token=) is rejected so credentials are never accepted in the URL.
+        allowed_preview_params = {'v'}
         unknown_preview_params = set(request.query_params) - allowed_preview_params
         if unknown_preview_params:
             raise ValidationError({'detail': 'Provide the letter preview request without extra query parameters.'})
@@ -1228,8 +1231,9 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         from django.http import FileResponse
         import io
         from django.conf import settings
+        stream = io.BytesIO(pdf_bytes)
         response = FileResponse(
-            io.BytesIO(pdf_bytes),
+            stream,
             content_type='application/pdf',
             as_attachment=False,
             filename=f"{deal.deal_code}-{letter.letter_type}.pdf"
@@ -1237,9 +1241,11 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         if request.method == 'HEAD':
             # Gunicorn streams FileResponse's iterator even on HEAD. Sending
             # PDF bytes after these headers breaks the development HTTP proxy.
+            # Close only the in-memory stream: HttpResponse.close() would fire
+            # request_finished mid-request and drop the DB connection.
             from django.http import HttpResponse
             headers = dict(response.items())
-            response.close()
+            stream.close()
             response = HttpResponse(headers=headers)
         # This authenticated PDF is embedded by the configured frontend origin.
         # X-Frame-Options: SAMEORIGIN would block that cross-origin iframe.
@@ -1602,10 +1608,12 @@ class QuoteViewSet(viewsets.ModelViewSet):
         from .proposal_workspace_service import generate_workspace
         if engine_enabled():
             data = request.data if isinstance(request.data, dict) else {}
-            if request.data not in ({}, None) and (set(data) != {'author'} or data['author'] not in ('ai', 'deterministic')):
-                raise ValidationError({'detail': 'Generate from the saved source selection; author may be "ai" or '
-                                                 '"deterministic" (no AI).'})
-            job, _ = request_build(request.user, pk, author=data.get('author') or '')
+            if (request.data is not None and not isinstance(request.data, dict)
+                    or set(data) - {'author', 'rft_correction'}
+                    or ('author' in data and data['author'] not in ('ai', 'deterministic'))):
+                raise ValidationError({'detail': 'Use the saved source selection and an optional author or reviewed RFT correction.'})
+            job, _ = request_build(request.user, pk, author=data.get('author') or '',
+                                   correction=data.get('rft_correction'))
             return Response({'job': job}, status=status.HTTP_202_ACCEPTED,
                             headers={'Cache-Control': 'no-store, private'})
         return Response(
@@ -1638,7 +1646,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
             headers={'Cache-Control': 'no-store, private'},
         )
 
-    @action(detail=True, methods=['post'], url_path=r'workspace/sections/(?P<section_key>[a-z_]+)/content')
+    @action(detail=True, methods=['post'], url_path=r'workspace/sections/(?P<section_key>[a-z][a-z0-9_-]*)/content')
     def technical_proposal_workspace_section_content(self, request, pk=None, section_key=None):
         """Reviewer edit of one section; the PDF is re-rendered from the edited text (no AI)."""
         from .proposal_engine_service import request_section_edit
@@ -1652,7 +1660,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
         job, _ = request_layout_edit(request.user, pk, request.data)
         return Response({'job': job}, status=status.HTTP_202_ACCEPTED, headers={'Cache-Control': 'no-store, private'})
 
-    @action(detail=True, methods=['get', 'post'], url_path=r'workspace/evidence/(?P<section_key>[a-z_]+)')
+    @action(detail=True, methods=['get', 'post'], url_path=r'workspace/evidence/(?P<section_key>[a-z][a-z0-9_-]*)')
     def technical_proposal_workspace_evidence(self, request, pk=None, section_key=None):
         """Company evidence enclosed in an evidence section (list, or upload one file)."""
         from .proposal_evidence import add_evidence, list_evidence
@@ -1665,7 +1673,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
         result, created = add_evidence(request.user, pk, section_key, request.FILES['file'], request_id)
         return Response(result, status=201 if created else 200, headers=headers)
 
-    @action(detail=True, methods=['post'], url_path=r'workspace/evidence-include/(?P<section_key>[a-z_]+)')
+    @action(detail=True, methods=['post'], url_path=r'workspace/evidence-include/(?P<section_key>[a-z][a-z0-9_-]*)')
     def technical_proposal_workspace_evidence_include(self, request, pk=None, section_key=None):
         """File the section's evidence in its Technical Proposal topic folder and refresh the analysis
         so it joins the tender document selection (DEC-TP-001)."""
@@ -1676,7 +1684,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
         return Response(include_evidence(request.user, pk, section_key, request_id),
                         headers={'Cache-Control': 'no-store, private'})
 
-    @action(detail=True, methods=['delete'], url_path=r'workspace/evidence/(?P<section_key>[a-z_]+)/(?P<file_id>[^/]+)')
+    @action(detail=True, methods=['delete'], url_path=r'workspace/evidence/(?P<section_key>[a-z][a-z0-9_-]*)/(?P<file_id>[^/]+)')
     def technical_proposal_workspace_evidence_remove(self, request, pk=None, section_key=None, file_id=None):
         from .proposal_evidence import remove_evidence
         return Response(remove_evidence(request.user, pk, section_key, file_id),
@@ -2059,15 +2067,21 @@ class QuoteViewSet(viewsets.ModelViewSet):
             performed_by=request.user
         )
 
-        # DEC-TP-002 Phase 2: freeze the connected plan as BL0-BID. Best effort under a
-        # savepoint, so a Planning problem never blocks or rolls back the submission.
+        # Multi-package bids freeze the verified BL0 in the submission transaction.
         from .planning_setup import record_bid_plan_snapshot
+        proposal = quote.technical_proposal_versions.order_by('-version').first()
+        strict_bid = proposal and (proposal.content.get('build_meta') or {}).get('tender_basis')
         snapshot, snapshot_reason = None, 'failed'
-        try:
-            with transaction.atomic():
-                snapshot, snapshot_reason = record_bid_plan_snapshot(quote, request.user)
-        except Exception:
-            logger.exception('BL0-BID snapshot failed for proposal %s', quote.pk)
+        if strict_bid:
+            snapshot, snapshot_reason = record_bid_plan_snapshot(quote, request.user, proposal=proposal)
+            if snapshot is None:
+                raise ValidationError({'technical_proposal': [f'bl0_{snapshot_reason}']})
+        else:
+            try:
+                with transaction.atomic():
+                    snapshot, snapshot_reason = record_bid_plan_snapshot(quote, request.user)
+            except Exception:
+                logger.exception('BL0-BID snapshot failed for proposal %s', quote.pk)
         if snapshot is not None or snapshot_reason == 'failed':
             _audit(quote.deal, request.user, 'bid_plan_snapshot_recorded' if snapshot else 'bid_plan_snapshot_failed',
                    data={'proposal_id': str(quote.id), 'snapshot_id': str(snapshot.pk) if snapshot else None,

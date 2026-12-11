@@ -28,6 +28,8 @@ def load_authored_config(path=None):
         config = yaml.safe_load(handle)
     for key in TEMPLATE_KEYS:
         config['templates'][key] = str((path.parent / config['templates'][key]).resolve())
+    if config['templates'].get('letter'):
+        config['templates']['letter'] = str((path.parent / config['templates']['letter']).resolve())
     config['templates']['stamp']['image'] = str((path.parent / config['templates']['stamp']['image']).resolve())
     keys = [section['key'] for section in config['sections']]
     if len(keys) != len(set(keys)):
@@ -38,14 +40,15 @@ def load_authored_config(path=None):
 
 def section_label(section):
     number = section.get('number')
-    title = section['title'].upper()
+    title = section['title'] if section.get('rft') else section['title'].upper()
     return f'{number} {title}' if number else title
 
 
 def review_units(config):
     """Sections a reviewer approves, in document order: everything except the TOC and pure dividers."""
+    excluded = ('toc',) if config.get('rft_driven') else ('toc', 'divider')
     return [(section['key'], section_label(section)) for section in config['sections']
-            if section['kind'] not in ('toc', 'divider')]
+            if section['kind'] not in excluded]
 
 
 # --- section documents ----------------------------------------------------------------------
@@ -301,11 +304,27 @@ def _shade(cell, fill):
     properties.append(shading)
 
 
-def _cell_text(cell, text, bold=False, runs=None):
+def _cell_text(cell, text, bold=False, runs=None, *, definition=False, first=False):
     cell.text = ''
     paragraph = cell.paragraphs[0]
-    _spacing(paragraph, Pt(2), Pt(2))
-    _write_runs(paragraph, str(text), runs, bold=bold or None, size=TABLE_FONT)
+    gap = Pt(6) if definition else Pt(2)
+    _spacing(paragraph, Pt(0) if definition and first else gap, gap)
+    _write_runs(paragraph, str(text), runs, bold=bold or None, size=Pt(11) if definition else TABLE_FONT)
+
+
+def _definition_table(table):
+    properties = table._tbl.tblPr
+    indent = OxmlElement('w:tblInd')
+    indent.set(qn('w:type'), 'dxa')
+    indent.set(qn('w:w'), '380')  # start the terms 19 pt in from the body margin
+    properties.append(indent)
+    margins = OxmlElement('w:tblCellMar')
+    for side in ('top', 'left', 'bottom', 'right'):
+        margin = OxmlElement(f'w:{side}')
+        margin.set(qn('w:type'), 'dxa')
+        margin.set(qn('w:w'), '0')
+        margins.append(margin)
+    properties.append(margins)
 
 
 def _table(document, columns, rows, block=None):
@@ -317,17 +336,21 @@ def _table(document, columns, rows, block=None):
     banner = [line for line in block.get('banner') or [] if isinstance(line, (list, tuple)) and len(line) == 2]
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
     width = max([len(columns)] + [len(row) for row in rows]) or 1
+    definition = block.get('table_layout') == 'definitions' and width == 3 and not header
     # Full-width rows above the column header (e.g. "RFT No: ..." / "RFT Title: ..."), as in the
     # approved qualification statement layout.
     captions = [str(text) for text in block.get('caption_rows') or [] if str(text).strip()]
     table = document.add_table(rows=len(captions) + (1 if header else 0), cols=width)
-    style = _style(document, 'Table Grid')
+    style = _style(document, 'Normal Table' if definition else 'Table Grid')
     if style:
         table.style = style
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.alignment = WD_TABLE_ALIGNMENT.LEFT if definition else WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
     shares = block.get('column_shares') or []   # fixed proportions (company forms), else by content
-    if len(shares) == width and all(isinstance(value, (int, float)) and value > 0 for value in shares):
+    if definition:
+        widths = [Pt(117), Pt(18), _usable_width(document) - Pt(154)]
+        _definition_table(table)
+    elif len(shares) == width and all(isinstance(value, (int, float)) and value > 0 for value in shares):
         total = _usable_width(document)
         widths = [Emu(int(total * value / sum(shares))) for value in shares]
     else:
@@ -345,19 +368,26 @@ def _table(document, columns, rows, block=None):
     for row_index, row in enumerate(rows):
         cells = table.add_row().cells
         for column, (cell, text) in enumerate(zip(cells, list(row) + [''] * (width - len(row)))):
-            _cell_text(cell, text, runs=cell_runs.get(f'{row_index}:{column}'))
+            _cell_text(cell, text, runs=cell_runs.get(f'{row_index}:{column}'), definition=definition, first=not row_index)
     _fix_widths(table, widths)
     for index, caption in enumerate(captions):   # merged after the widths are set: spans add up
         cells = table.rows[index].cells
         merged = cells[0].merge(cells[-1]) if width > 1 else cells[0]
         _cell_text(merged, caption, bold=True)
-    _spacing(document.add_paragraph(), Pt(0), Pt(4))
+    if not definition:
+        _spacing(document.add_paragraph(), Pt(0), Pt(4))
     return table
 
 
 def write_blocks(document, blocks, *, numbered):
     for block in blocks:
         kind = block.get('type')
+        # Older saved qualification workspaces anchored the complete signatory block to the
+        # page bottom. Render that legacy metadata in normal flow: the prompt follows the table,
+        # and the writable signing space belongs between the prompt and printed signatory.
+        if kind == 'paragraph' and block.get('anchor') == 'page_bottom':
+            block = {key: value for key, value in block.items() if key != 'anchor'}
+            block.setdefault('space_before', 12 if str(block.get('text') or '').strip() == 'Signed by:' else 48)
         intro = {key: block[key] for key in ('runs', 'align', 'indent') if key in block}
         if kind == 'part' and block.get('hidden'):
             continue   # the part carries its own title (e.g. the Qualification Statement)
@@ -366,9 +396,7 @@ def write_blocks(document, blocks, *, numbered):
         elif kind == 'heading':
             _heading(document, block['text'], int(block.get('level') or 2), numbered, block)
         elif kind == 'paragraph' and block.get('text'):
-            paragraph = _body(document, block['text'], block)
-            if block.get('anchor') == 'page_bottom':
-                _anchor_to_page_bottom(document, paragraph)
+            _body(document, block['text'], block)
         elif kind == 'bullets' and block.get('items'):
             if block.get('text'):
                 _body(document, block['text'], intro)
@@ -443,11 +471,12 @@ def contents_entries(blocks):
 
 def _contents(document, title, entries, pages):
     """A section's own table of contents (as in the baseline method statement), then a page break."""
-    for text in (title, 'TABLE OF CONTENTS'):
-        paragraph = _spacing(document.add_paragraph(), Pt(6), Pt(6))
-        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for index, text in enumerate((title, 'TABLE OF CONTENTS')):
+        paragraph = _spacing(document.add_paragraph(), Pt(0 if not index else 14), Pt(0 if not index else 13))
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
         run = paragraph.add_run(text)
-        run.bold, run.font.size = True, Pt(12)
+        run.bold, run.font.size = True, Pt(14)
+        run.font.color.rgb = _heading_color(document) or RGBColor(0x00, 0x00, 0xFF)
     width = _usable_width(document)
     for index, (number, text, level) in enumerate(entries):
         paragraph = _spacing(document.add_paragraph(), Pt(3 if level == 1 else 0), Pt(1))
@@ -470,6 +499,7 @@ def _has_contents(section, content):
 def section_document(config, section, content, quote_ref, path, pages=None):
     # The section title is carried by its divider page (PDF) and section heading (Word master).
     document = _body_document(config, quote_ref)
+    # The RFT applicability is stated in the section's own text (with its basis), not as a drafting label.
     if _has_contents(section, content):
         _contents(document, section['contents_title'], contents_entries(content.get('blocks')), pages)
     write_blocks(document, content.get('blocks') or [], numbered=bool(section.get('numbered_headings')))
@@ -515,16 +545,75 @@ def _paged_section_document(config, section, content, quote_ref, path, converter
 
 
 def cover_document(config, facts, path):
-    return fill_tokens(config['templates']['cover'], path, {
+    result = fill_tokens(config['templates']['cover'], path, {
         'quote_ref': facts['quote_ref'], 'tender_title': facts['tender_title'].upper(),
         'rft_number': facts.get('rft_number') or 'TO BE CONFIRMED', 'revision_line': facts['revision_line'],
         'client': facts['client'].upper(),
     })
+    if facts.get('archive_draft'):
+        from docx import Document
+
+        document = Document(path)
+        cover = document.sections[0]
+        header = cover.first_page_header if cover.different_first_page_header_footer else cover.header
+        header.add_paragraph('CONTROLLED INTERNAL DRAFT')
+        document.save(path)
+    return result
+
+
+def _letter_paragraphs(config, facts):
+    validity = facts.get('validity_days')
+    validity_sentence = (f'Our offer is valid for {validity} days from the Technical Bid Submission date.' if validity
+                         else 'Our offer is valid for the period required by the tender.')
+    return [text.format(tender_title=facts['tender_title'], validity_sentence=validity_sentence)
+            for text in config['letter']['paragraphs']]
+
+
+def _keep_signature_together(document):
+    """The closing, signatory name and titles stay on one page (Rev 26 left one title on page 3)."""
+    paragraphs = document.paragraphs
+    start = next((index for index, paragraph in enumerate(paragraphs)
+                  if re.match(r'\s*(?:yours (?:sincerely|faithfully)|sincerely yours)\b', paragraph.text, re.I)), None)
+    if start is None:
+        return
+    block = paragraphs[start:]
+    last = max((index for index, paragraph in enumerate(block) if paragraph.text.strip()), default=0)
+    for paragraph in block[:last + 1]:
+        paragraph.paragraph_format.keep_together = True
+        paragraph.paragraph_format.keep_with_next = paragraph is not block[last]
 
 
 def letter_document(config, facts, path):
-    document = _body_document(config, facts['quote_ref'])
     company = config['company']
+    if config.get('rft_driven') and config['templates'].get('letter'):
+        titles = company['signatory_title']
+        paragraphs = _letter_paragraphs(config, facts)
+        if config.get('letter', {}).get('layout') == 'recipient_block_v2':
+            paragraphs[0] = paragraphs[-1] = ''
+        fields = {**facts, **{key: company.get(key, '') for key in ('name', 'signatory', 'contact_email', 'telephone', 'fax')},
+                  'company': company['name'], 'tender_title': facts['tender_title'].upper(),
+                  'rft_number': facts.get('rft_number') or '',
+                  'submission_due_date': facts.get('submission_due_date') or '',
+                  'signatory_title_1': titles[0] if titles else '', 'signatory_title_2': ' '.join(titles[1:]),
+                  # The tender names no addressee ("For the attention of: …"): a reviewer field, never blank.
+                  'Contact Person': facts.get('contact_person') or '[Insert addressee name and title]',
+                  'Details': facts.get('contact_details') or '',
+                  'Emai': facts.get('contact_email') or '',
+                  'adnoc_uid': facts.get('adnoc_unified_code') or '',
+                  **{f'letter_line_{index}': text for index, text in enumerate(paragraphs)}}
+        fill_tokens(config['templates']['letter'], path, fields)
+        from docx import Document
+
+        document = Document(path)
+        if not fields['submission_due_date']:
+            row = next((row for table in document.tables for row in table.rows
+                        if row.cells[0].text.strip() == 'Scheduled submission:'), None)
+            if row is not None:
+                row._tr.getparent().remove(row._tr)
+        _keep_signature_together(document)
+        document.save(path)
+        return path
+    document = _body_document(config, facts['quote_ref'])
     rows = [('From:', f"{company['signatory']}, {company['name']}"), ('Email:', company['contact_email']),
             ('Telephone:', company['telephone']), ('To:', facts['client']),
             ('Your Ref.:', facts.get('rft_number') or 'To be confirmed'),
@@ -541,11 +630,8 @@ def letter_document(config, facts, path):
             run.bold = bold
     _fix_widths(table, [label_width, _usable_width(document) - label_width])
     _spacing(document.add_paragraph(), Pt(0), Pt(6))
-    validity = facts.get('validity_days')
-    validity_sentence = (f'Our offer is valid for {validity} days from the Technical Bid Submission date.' if validity
-                         else 'Our offer is valid for the period required by the tender.')
-    for text in config['letter']['paragraphs']:
-        _body(document, text.format(tender_title=facts['tender_title'], validity_sentence=validity_sentence))
+    for text in _letter_paragraphs(config, facts):
+        _body(document, text)
     # Room for the signature above the signatory block.
     _spacing(document.add_paragraph(), Pt(0), Pt(36))
     for index, line in enumerate([company['signatory']] + list(company['signatory_title'])):
@@ -601,6 +687,7 @@ def _section_number(label):
 def compliance_content(requirements, traceability, labels):
     """Client-facing Compliance Matrix: a summary per tender document, then the specific
     requirements to be confirmed with COMPANY (at most MAX_CONFIRM_ROWS)."""
+    intelligence = any('candidate_outcome' in row for row in requirements)
     documents = {}
     for requirement in requirements:
         key = (_document_label(requirement), _authority(requirement))
@@ -621,7 +708,7 @@ def compliance_content(requirements, traceability, labels):
     summary = []
     for index, ((label, authority), entry) in enumerate(ordered, 1):
         open_count = entry['total'] - entry['addressed']
-        status = ('Complied' if not open_count else
+        status = ('Review required' if intelligence else 'Complied' if not open_count else
                   f"Complied; {open_count} to be confirmed" if entry['addressed'] else 'To be confirmed')
         sections = sorted(entry['sections'], key=lambda value: [int(part) if part.isdigit() else 0
                                                                  for part in value.split('.')])
@@ -654,15 +741,18 @@ def compliance_content(requirements, traceability, labels):
     open_total = sum(entry['total'] - entry['addressed'] for _, entry in ordered)
     blocks = [
         {'type': 'paragraph', 'text': (
+            f'Table 7.1 indexes the {total} tender requirements, including those of the Tender Bulletins, '
+            f'against the proposal sections that address them.' if intelligence else
             f'The Bidder has reviewed the {total} requirements identified in the tender documents, including the '
             f'Tender Bulletins, and confirms compliance subject to the Qualification Statement (Section 1). '
             f'Table 7.1 summarises compliance per tender document.')},
         {'type': 'paragraph', 'text': 'Table 7.1 - Compliance summary per tender document',
          'runs': [{'text': 'Table 7.1 - Compliance summary per tender document', 'bold': True}]},
-        {'type': 'table', 'columns': ['No.', 'Tender document', 'Authority', 'Items', 'Addressed in', 'Status'],
+        {'type': 'table', 'columns': ['No.', 'Tender document', 'Authority', 'Items',
+                                      'Referenced in' if intelligence else 'Addressed in', 'Status'],
          'rows': summary, 'column_shares': [6, 31, 17, 9, 17, 20]},
     ]
-    if confirm:
+    if confirm and not intelligence:
         blocks += [
             {'type': 'paragraph', 'text': (
                 f'{open_total} requirement(s) are not yet answered explicitly in this proposal. The most specific of '
@@ -719,7 +809,8 @@ def cover_blocks(facts):
         return {'type': 'paragraph', 'text': text, 'align': 'center', 'runs': [{'text': text, 'size': size, 'bold': True}]}
     return [line('PROPOSAL', 14), line(facts['quote_ref'], 20), line(facts['tender_title'].upper(), 16),
             line(f"REFERENCE NUMBER {facts.get('rft_number') or 'TO BE CONFIRMED'}", 12),
-            line('TECHNICAL PROPOSAL', 14), line(facts['revision_line'], 12),
+            line('TECHNICAL PROPOSAL', 14), line(facts['revision_line'] + (
+                ' | CONTROLLED INTERNAL DRAFT' if facts.get('archive_draft') else ''), 12),
             line(f"SUBMITTED TO {facts['client'].upper()}", 12)]
 
 
@@ -815,9 +906,20 @@ def _row(path, key):
 
 def build_plan(config, files):
     """Binder plan (see proposal_engine.binder) over generated section documents."""
+    sections = config['sections']
+    by_key = {section['key']: section for section in sections}
+    included = set(files) & by_key.keys()
+    for key in list(included):
+        while parent := by_key[key].get('parent'):
+            if parent not in by_key or parent in included:
+                break
+            included.add(parent)
+            key = parent
     plan = []
-    for section in config['sections']:
+    for section in sections:
         kind = section['kind']
+        if config.get('rft_driven') and section['key'] not in included and kind != 'toc':
+            continue
         parent = section.get('parent')
         numbered = bool(section.get('number'))
         paths = files.get(section['key'])
@@ -827,7 +929,8 @@ def build_plan(config, files):
             'role': 'submitted' if kind in ('cover', 'letter') else 'authored'}]
         plan.append({
             'key': section['key'], 'title': section['title'], 'number': section.get('number'),
-            'label': section_label(section), 'depth': 2 if parent else 1, 'parent': parent,
+            'label': section_label(section), 'depth': section.get('depth', 2 if parent else 1), 'parent': parent,
+            'exact_title': bool(section.get('rft')),
             'divider': numbered and kind not in ('cover', 'letter', 'toc'), 'subdivider': False,
             'required': False, 'generated': 'toc' if kind == 'toc' else None, 'toc': numbered,
             'not_applicable': kind == 'not_applicable', 'components': component,
@@ -836,7 +939,7 @@ def build_plan(config, files):
 
 
 def render(config, facts, sections, requirements, traceability, converter, workdir, attachments=None, layout=None,
-           letter=None):
+           letter=None, evidence_manifest=None):
     """Write every section document, compile the PDF binder and the Word master.
 
     `sections` maps section key → {'blocks': [...]} for authored/evidence/not-applicable sections;
@@ -847,7 +950,8 @@ def render(config, facts, sections, requirements, traceability, converter, workd
     given it is the letter page instead of the template letter, unless a reviewer override applies.
     Returns {'pdf', 'docx', 'section_pages', 'findings', 'generated', 'layout'}.
     """
-    from .binder import build_binder
+    from .binder import bind_authored_master, build_binder
+    from .client_content import filter_evidence, is_experience_evidence, printable_blocks, validate_outputs
     from .master import build_master
 
     workdir = Path(workdir)
@@ -859,11 +963,23 @@ def render(config, facts, sections, requirements, traceability, converter, workd
             section['title'] = title.strip()
     effective_layout = apply_layout(config, layout, workdir)
     findings, files = [], {}
+    controlled = bool(config.get('rft_driven'))
+    excluded_evidence = {}
+    if controlled:
+        attachments, evidence_manifest, excluded_evidence = filter_evidence(
+            config, facts, attachments, evidence_manifest, workdir, findings, converter=converter)
+        facts = {**facts, 'archive_draft': False}
+        letter = None
     labels = dict(review_units(config))
-    generated_blocks = {}
+    generated_blocks, generated = {}, []
     for section in config['sections']:
         key, kind = section['key'], section['kind']
         path = workdir / 'sections' / f'{len(files) + 1:02d}-{key}.docx'
+        current_attachments = list((attachments or {}).get(key) or [])
+        content = dict(sections.get(key) or {})
+        if controlled:
+            content['blocks'] = printable_blocks(content.get('blocks') or [], section['title'], facts, findings)
+        pending = [entry for entry in (evidence_manifest or {}).get(key, []) if entry.get('reuse_status') == 'pending_approval']
         if kind in GENERATED_KINDS:
             generated_blocks[key] = (cover_blocks(facts) if kind == 'cover' else compliance_content(
                 requirements, traceability, labels)['blocks'] if kind == 'compliance' else
@@ -873,45 +989,97 @@ def render(config, facts, sections, requirements, traceability, converter, workd
             files[key] = [letter.get('pdf') or letter['docx']]
             continue
         if kind in GENERATED_KINDS and (sections.get(key) or {}).get('override'):
-            files[key] = section_document(config, section, sections[key], facts['quote_ref'], path)
+            files[key] = section_document(config, section, content, facts['quote_ref'], path)
         elif kind == 'cover':
             files[key] = cover_document(config, facts, path)
         elif kind == 'letter':
             files[key] = letter_document(config, facts, path)
+            if controlled:
+                generated_blocks[key] = letter_file_blocks(path)
         elif kind == 'compliance':
             files[key] = section_document(config, section, compliance_content(requirements, traceability, labels),
                                           facts['quote_ref'], path)
-        elif kind == 'evidence' and (attachments or {}).get(key):
-            files[key] = list(attachments[key])
+        elif kind == 'evidence' and current_attachments and not content.get('blocks'):
+            files[key] = current_attachments
         elif kind == 'authored' and (attachments or {}).get(key) and section.get('evidence_mode') == 'replace':
             files[key] = list(attachments[key])     # e.g. the signed qualification statement
         elif kind == 'authored' and (attachments or {}).get(key):
             # Drafted text first, then the documents the reviewer enclosed.
-            files[key] = [_paged_section_document(config, section, sections.get(key) or {}, facts['quote_ref'], path,
+            files[key] = [_paged_section_document(config, section, content, facts['quote_ref'], path,
                                                   converter), *attachments[key]]
-        elif kind in ('authored', 'evidence', 'not_applicable'):
-            files[key] = _paged_section_document(config, section, sections.get(key) or {}, facts['quote_ref'], path,
-                                                 converter)
+        elif kind == 'evidence' and current_attachments:
+            files[key] = [_paged_section_document(config, section, content, facts['quote_ref'], path, converter),
+                          *current_attachments]
+        elif kind in ('authored', 'evidence', 'not_applicable') or (kind == 'divider' and
+                (section.get('rft') or {}).get('instructions', '') not in ('', 'To include the following:')):
+            if kind == 'divider':
+                if controlled:
+                    continue  # the RFT instruction stays in review; this is the parent's divider
+                content = {'blocks': [{'type': 'paragraph', 'text': section['rft']['instructions']}]}
+            if controlled and not content.get('blocks'):
+                continue  # the divider still represents the section when supporting material is pending
+            files[key] = _paged_section_document(config, section, content, facts['quote_ref'], path, converter)
+        if path.exists():
+            generated.append(path)
+        if kind == 'letter' and current_attachments:
+            files[key] = [files[key], *current_attachments]
+        if pending:
+            pending_names = {entry['name'] for entry in pending}
+            history_path = path.with_name(path.stem + '-archive-notice.docx')
+            table = {'type': 'table', 'columns': ['Document', 'Source', 'Source pages'], 'rows': [
+                [entry['name'], entry['origin'], entry['source_pages']] for entry in pending]}
+            section_document(config, section, {'blocks': [{'type': 'heading', 'level': 1,
+                'text': 'Controlled internal draft — historical evidence'}, {'type': 'paragraph',
+                'text': 'Current-bid applicability and reuse approval are pending for the following documents.'}, table]},
+                facts['quote_ref'], history_path)
+            section_files = files[key] if isinstance(files[key], list) else [files[key]]
+            first_archive = next((i for i, item in enumerate(current_attachments)
+                                  if Path(item).name.split('-', 1)[-1] in pending_names), 0)
+            insert_at = len(section_files) - len(current_attachments) + first_archive
+            section_files.insert(max(0, insert_at), history_path)
+            files[key] = section_files
     config['_title'] = f"{facts['quote_ref']} Technical Proposal Rev {facts['revision']}"
+    config['_controlled_evidence_draft'] = facts.get('archive_draft', False)
+    config.setdefault('_build_identity', facts.get('_build_identity'))
     plan = build_plan(config, files)
     pdf = workdir / 'proposal.pdf'
-    page_map = build_binder(plan, config, converter, workdir, pdf, findings)
+    docx = workdir / 'proposal.docx'
+    if controlled:
+        exhibits = {str(path): record for key, paths in (attachments or {}).items()
+                    for path, record in zip(paths, evidence_manifest[key])}
+        for entry in plan:
+            for component in entry['components']:
+                for row in component['files']:
+                    if record := exhibits.get(row['path']):
+                        row['attachment_name'] = record['name']
+                        row['experience_evidence'] = is_experience_evidence(record, entry['key'])
+        page_map = bind_authored_master(plan, config, converter, docx, pdf, findings)
+        validate_outputs(pdf, docx, page_map, config, facts, findings)
+    else:
+        page_map = build_binder(plan, config, converter, workdir, pdf, findings)
     if letter and letter.get('pdf') and letter.get('docx'):
         for entry in plan:
             for component in entry['components']:
                 if any(row['path'] == str(Path(letter['pdf'])) for row in component['files']):
                     component['files'] = [_row(Path(letter['docx']), entry['key'])]
-    docx = workdir / 'proposal.docx'
-    build_master(plan, config, {'facts': {'quote_ref': {'value': facts['quote_ref']}}}, {}, [], docx, findings,
-                 annex_index=False)
+    if not controlled:
+        build_master(plan, config, {'facts': {'quote_ref': {'value': facts['quote_ref']}}}, {}, [], docx, findings,
+                     annex_index=False)
     section_pages = {}
     for item in page_map:
         section_pages.setdefault(item['section'], [item['page'], item['page']])
         section_pages[item['section']][1] = item['page']
-    generated = [path for path in files.values() if not isinstance(path, list)]
+    evidence_pages = {}
+    for key, entries in (evidence_manifest or {}).items():
+        for entry, path in zip(entries, (attachments or {}).get(key, [])):
+            matched = [row['page'] for row in page_map
+                       if row['section'] == key and Path(row['source']).name == Path(path).name]
+            if matched:
+                evidence_pages[entry['id']] = [matched[0], matched[-1]]
     findings.extend(_reference_leaks(generated, facts['quote_ref']))
     return {'pdf': pdf, 'docx': docx, 'section_pages': section_pages, 'findings': findings,
-            'generated': generated_blocks, 'layout': effective_layout}
+            'generated': generated_blocks, 'layout': effective_layout, 'evidence_pages': evidence_pages,
+            'excluded_evidence': excluded_evidence}
 
 
 def _reference_leaks(paths, quote_ref):

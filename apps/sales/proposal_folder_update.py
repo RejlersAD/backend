@@ -47,6 +47,7 @@ def technical_proposal_files(deal):
     from .document_versions import current_uploads
     from .models import OpportunityWorkspaceUpload
     from .proposal_evidence import EVIDENCE_PREFIX
+    from .proposal_supporting_documents import is_shared_default
 
     uploads = current_uploads(OpportunityWorkspaceUpload.objects.filter(
         workspace__opportunity=deal, provider='radai', folder_key=PROPOSAL_FOLDER, status='ready',
@@ -58,7 +59,8 @@ def technical_proposal_files(deal):
     rows = []
     for upload in uploads.order_by('pk')[:MAX_FILES + 1]:
         path = _path(upload)
-        if path.startswith(EVIDENCE_PREFIX) or (upload.source_path or '').startswith((EVIDENCE_PREFIX, PDF_MARK)):
+        if (is_shared_default(upload) or path.startswith(EVIDENCE_PREFIX)
+                or (upload.source_path or '').startswith((EVIDENCE_PREFIX, PDF_MARK))):
             continue
         parts = PurePosixPath(path).parts
         index = next((i for i, part in enumerate(parts[:-1]) if ROOT_SEGMENT.search(part)), None)
