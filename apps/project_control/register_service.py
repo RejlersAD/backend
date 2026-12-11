@@ -197,6 +197,14 @@ def row_payload(row, today, by_id):
             'blocked_by': blocking}
 
 
+def team_project_managers(project):
+    """People marked Project Manager on the project's team. They decide who uses RADAI Intelligence on it."""
+    rows = (project.memberships.filter(role='project_manager', is_active=True, user__is_active=True)
+            .select_related('user').order_by('joined_at'))
+    return [{'user_id': row.user_id, 'name': (row.user.get_full_name() or '').strip() or row.user.email,
+             'email': row.user.email} for row in rows]
+
+
 def register_summary(project, today=None):
     """Rows plus the workbook's progress figures (planned, actual, SPI) per project and per discipline."""
     today = today or timezone.localdate()
@@ -222,6 +230,7 @@ def register_summary(project, today=None):
         counts[item['status']] = counts.get(item['status'], 0) + 1
     soon = (today + timedelta(days=14)).isoformat()
     info = EngineeringRegisterInfo.objects.filter(project=project).first()
+    managers = team_project_managers(project)
     return {
         'rows': payload,
         'summary': {
@@ -237,7 +246,12 @@ def register_summary(project, today=None):
                             for name, items in sorted(disciplines.items())],
         },
         'info': {'kom_date': info.kom_date.isoformat() if info and info.kom_date else None,
-                 'project_manager': info.project_manager if info else '', 'source': info.source if info else '',
+                 'project_manager': ', '.join(person['name'] for person in managers)
+                 or (info.project_manager if info else ''),
+                 # From the project team (Project Control). When set, the typed name above is not used.
+                 'team_project_managers': managers,
+                 'typed_project_manager': info.project_manager if info else '',
+                 'source': info.source if info else '',
                  'source_file': info.source_file if info else '',
                  'imported_at': info.imported_at.isoformat() if info and info.imported_at else None},
         'statuses': [{'value': code, 'label': label} for code, label in STATUS_CHOICES],

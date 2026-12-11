@@ -406,23 +406,104 @@ def web_search_status(user, models, workspace=None):
     return {'allowed': True, 'code': '', 'reason': '', 'notice': notice, 'providers': ['anthropic']}
 
 
-def role_for(user, workspace):
-    if workspace.owner_id == user.pk:
-        return 'owner'
-    if workspace.visibility != 'shared':
+# Project team roles (core.ProjectMember) that only read in a linked AI project.
+TEAM_READ_ONLY_ROLES = ('viewer', 'reviewer')
+
+
+def linked_team_role(user, workspace):
+    """The person's role on the enterprise project this AI project is linked to, or None.
+
+    The enterprise project's owner counts as its Project Manager. A person with several team rows who is
+    Project Manager on any of them is the Project Manager.
+    """
+    project = workspace.enterprise_project if workspace.enterprise_project_id else None
+    if not project or project.is_deleted or not user or not user.is_active:
         return None
-    role = AIWorkspaceMember.objects.filter(workspace=workspace, user=user, status='active').values_list(
-        'role', flat=True).first()
-    return role if role and module_allowed(user) else None
+    if project.owner_id == user.pk:
+        return 'project_manager'
+    roles = set(project.memberships.filter(user=user, is_active=True).values_list('role', flat=True))
+    if 'project_manager' in roles:
+        return 'project_manager'
+    return next(iter(sorted(roles)), None)
+
+
+def role_for(user, workspace):
+    """Who may open an AI project, and at what level.
+
+    - The Project Manager of the linked enterprise project manages it like its owner: they add and remove people.
+    - The creator keeps owner rights only while they hold RADAI Intelligence access (Super Administrator or the
+      RADAI Intelligence Project Manager role).
+    - Everyone else needs the project: a place on the linked project's team, or an accepted invitation from the
+      owner or Project Manager. That gives access to this project only; RBAC access is not needed for it.
+    """
+    if not user or not user.is_active:
+        return None
+    team = linked_team_role(user, workspace)
+    if team == 'project_manager':
+        return 'owner'
+    if workspace.owner_id == user.pk:
+        return 'owner' if module_allowed(user) else None
+    roles = set()
+    if team:
+        roles.add('viewer' if team in TEAM_READ_ONLY_ROLES else 'editor')
+    if workspace.visibility == 'shared':
+        member = AIWorkspaceMember.objects.filter(workspace=workspace, user=user, status='active').values_list(
+            'role', flat=True).first()
+        if member:
+            roles.add(member)
+    return 'editor' if 'editor' in roles else ('viewer' if roles else None)
+
+
+def candidate_workspaces(user):
+    """AI projects the person might open (role_for makes the final decision)."""
+    return AIWorkspace.objects.filter(archived_at__isnull=True).filter(
+        Q(owner=user) | Q(visibility='shared', members__user=user, members__status='active')
+        | Q(enterprise_project__owner=user, enterprise_project__is_deleted=False)
+        | Q(enterprise_project__memberships__user=user, enterprise_project__memberships__is_active=True,
+            enterprise_project__is_deleted=False)).distinct()
+
+
+def accessible_workspace_ids(user):
+    return [row.pk for row in candidate_workspaces(user).select_related('enterprise_project')
+            if role_for(user, row)]
 
 
 RADAI_MODULE = 'radai_intelligence'
 
 
 def module_allowed(user):
-    """RBAC: the person's roles include the RADAI Intelligence module."""
+    """RBAC: full RADAI Intelligence (general chat, new AI projects). Super Administrators always have it;
+    others need a role with the RADAI Intelligence module (the RADAI Intelligence Project Manager role)."""
     from apps.rbac.utils import check_module_access
-    return bool(user and user.is_active and check_module_access(user, RADAI_MODULE))
+    return bool(user and user.is_active and (user.is_superuser or check_module_access(user, RADAI_MODULE)))
+
+
+def require_full_access(user):
+    if not module_allowed(user):
+        raise PermissionDenied('General chat and new AI projects need RADAI Intelligence access. '
+                               'Ask a Super Administrator, or ask your Project Manager to add you to a project.')
+
+
+def access_payload(user, project_count=None):
+    """What the person can use in RADAI Intelligence (drives the menu item and the page)."""
+    full = module_allowed(user)
+    if project_count is None:
+        project_count = len(accessible_workspace_ids(user))
+    return {'full': full, 'general_chat': full, 'create_projects': full, 'project_count': project_count,
+            'visible': bool(full or project_count)}
+
+
+class AIWorkspaceAccessView(APIView):
+    """Whether RADAI Intelligence is open to the signed-in person, and how far."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(access_payload(request.user))
+
+
+def member_can_join(user):
+    """A person invited by the owner or Project Manager may join: the project itself is the grant."""
+    return bool(user and user.is_active)
 
 
 def workspace_for(user, workspace_id, *, minimum='viewer'):
@@ -509,12 +590,14 @@ class AIWorkspaceListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        rows = AIWorkspace.objects.filter(archived_at__isnull=True).filter(
-            Q(owner=request.user) | Q(visibility='shared', members__user=request.user, members__status='active')).distinct().order_by('-updated_at', '-pk')
-        rows = project_list_stats(rows, request.user)
-        return Response({'results': [project_payload(row, request.user) for row in rows[:100]]})
+        rows = candidate_workspaces(request.user).order_by('-updated_at', '-pk')
+        rows = project_list_stats(rows, request.user).select_related('enterprise_project')
+        results = [payload for payload in (project_payload(row, request.user) for row in rows[:200])
+                   if payload['role']][:100]
+        return Response({'results': results, 'access': access_payload(request.user, len(results))})
 
     def post(self, request):
+        require_full_access(request.user)
         name = text_field(request.data, 'name', 160)
         if not name:
             raise ValidationError({'name': 'Name is required.'})
@@ -608,7 +691,7 @@ class AIWorkspaceMembersView(APIView):
             members = members.filter(status='active')
         rows.extend({'user_id': row.user_id, 'email': row.user.email, 'role': row.role, 'status': row.status,
                      'invited_at': row.invited_at.isoformat() if row.invited_at else None,
-                     'rbac_access': module_allowed(row.user), '_user': row.user} for row in members)
+                     'rbac_access': member_can_join(row.user), '_user': row.user} for row in members)
         # Linked project: what each person can open there (Files, Register). The owner sees it for everyone,
         # others only for themselves. Nothing is granted here.
         from .ai_project_link import can_manage_team, project_access
@@ -654,11 +737,8 @@ class AIWorkspaceMembersView(APIView):
                   {'member_user_id': user.pk, 'role': role, 'invitation': member.status == 'invited'})
             if created:
                 transaction.on_commit(lambda: notify_invitation(member.pk))
-        rbac = module_allowed(user)
         return Response({'user_id': member.user_id, 'email': user.email, 'role': role, 'status': member.status,
-                         'rbac_access': rbac,
-                         'warning': '' if rbac else (f'{user.email} has no RADAI Intelligence access in RBAC yet. They can '
-                                                     'accept the invitation once an administrator grants it in Roles & Access.')},
+                         'rbac_access': member_can_join(user), 'warning': ''},
                         status=201 if created else 200)
 
 
@@ -763,7 +843,7 @@ def invitation_payload(member):
         'created_at': (member.invited_at or member.created_at).isoformat(),
         'department': workspace.folder,
         'access': ROLE_ACCESS.get(member.role, []),
-        'rbac_access': module_allowed(member.user),
+        'rbac_access': member_can_join(member.user),
         'project': {
             'id': workspace.pk, 'name': workspace.name, 'description': workspace.description,
             'folder': workspace.folder, 'visibility': workspace.visibility,
@@ -802,8 +882,6 @@ def notify_invitation(member_id):
         lines.append(workspace.description[:300])
     lines.append(f"Owner: {details['owner_name']} - {details['members']} member(s), {details['documents']} knowledge file(s).")
     lines.append('Open Approvals to review the project details and accept or decline.')
-    if not module_allowed(member.user):
-        lines.append('You need RADAI Intelligence access in RBAC before you can accept; ask an administrator.')
     notify(member.user, sender=member.added_by, title=f'Project invitation: {workspace.name}', message='\n'.join(lines),
            category='APPROVAL', priority='HIGH', send_email=True, action_url='/approvals',
            action_label='Review invitation',
@@ -838,9 +916,6 @@ class AIWorkspaceInvitationDecisionView(APIView):
                 raise NotFound('This invitation is no longer pending.')
             workspace = member.workspace
             if decision == 'accept':
-                if not module_allowed(request.user):
-                    raise PermissionDenied('You need RADAI Intelligence access in RBAC to join this project. '
-                                           'Ask an administrator to grant it in Roles & Access, then accept again.')
                 member.status, member.responded_at = 'active', timezone.now()
                 member.save(update_fields=['status', 'responded_at'])
                 audit(request.user, 'update', workspace, {'member_user_id': request.user.pk, 'invitation': 'accepted'})
@@ -1158,10 +1233,10 @@ def recent_conversation_rows(user, term='', limit=50):
     from django.db.models import Count, IntegerField, OuterRef, Subquery
     from django.db.models.functions import Coalesce
     from .ai_workspace_models import AIWorkspaceAttachment
-    open_projects = AIWorkspace.objects.filter(archived_at__isnull=True).filter(
-        Q(owner=user) | Q(members__user=user, members__status='active')).values('pk')
-    rows = AIWorkspaceConversation.objects.filter(owner=user, archived_at__isnull=True).filter(
-        Q(workspace__isnull=True) | Q(workspace__in=open_projects))
+    open_projects = Q(workspace__in=accessible_workspace_ids(user))
+    if module_allowed(user):  # general chat is part of full RADAI Intelligence access
+        open_projects |= Q(workspace__isnull=True)
+    rows = AIWorkspaceConversation.objects.filter(owner=user, archived_at__isnull=True).filter(open_projects)
     if term:
         rows = rows.filter(Q(title__icontains=term) | Q(messages__content__icontains=term)).distinct()
     last = AIWorkspaceMessage.objects.filter(conversation=OuterRef('pk')).order_by('-created_at', '-pk')
@@ -1198,6 +1273,7 @@ class AIRecentConversationsView(APIView):
 
 
 def general_conversation_for(user, conversation_id):
+    require_full_access(user)
     row = AIWorkspaceConversation.objects.filter(pk=conversation_id, workspace__isnull=True,
                                                   owner=user, archived_at__isnull=True).first()
     if not row:
@@ -1218,6 +1294,7 @@ class AIWorkspaceGeneralConversationView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        require_full_access(request.user)
         rows = AIWorkspaceConversation.objects.filter(workspace__isnull=True, owner=request.user,
                                                       archived_at__isnull=True)
         term = request.query_params.get('q', '').strip()
@@ -1226,6 +1303,7 @@ class AIWorkspaceGeneralConversationView(APIView):
         return Response({'results': [conversation_payload(row) for row in rows.order_by('-updated_at', '-pk')[:100]]})
 
     def post(self, request):
+        require_full_access(request.user)
         title = text_field(request.data, 'title', 160) or 'New conversation'
         with transaction.atomic():
             row = AIWorkspaceConversation.objects.create(owner=request.user, title=title)
@@ -2029,6 +2107,7 @@ class AIWorkspaceDocumentGenerationView(APIView):
     parser_classes = [JSONParser]
 
     def post(self, request, conversation_id):
+        require_full_access(request.user)
         row = AIWorkspaceConversation.objects.filter(pk=conversation_id, workspace__isnull=True,
                                                      owner=request.user, archived_at__isnull=True).first()
         if not row:
@@ -2134,6 +2213,7 @@ class AIWorkspaceGeneratedDocumentDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, conversation_id, doc_id):
+        require_full_access(request.user)
         row = AIWorkspaceConversation.objects.filter(pk=conversation_id, workspace__isnull=True,
                                                      owner=request.user, archived_at__isnull=True).first()
         if not row:

@@ -41,6 +41,16 @@ def enable_local_model():
         'data_policy': 'onprem', 'chain': ['ollama:qwen3:8b']})
 
 
+def allow_full_intelligence(testcase):
+    """Give the test users full RADAI Intelligence (as the RADAI Intelligence Project Manager role does).
+
+    Who gets that access is covered by RadaiIntelligenceAccessTests; these tests are about chat and projects.
+    """
+    patcher = patch('apps.core.ai_workspace_views.module_allowed', side_effect=lambda user: bool(user and user.is_active))
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 # Model catalogs and free-source pauses are cached; keep tests off the shared (live) Redis cache.
 PRIVATE_CACHE = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'ai-workspace-tests'}}
 
@@ -54,6 +64,7 @@ def patch_chat_models(rows):
 @override_settings(CACHES=PRIVATE_CACHE)
 class AIWorkspaceHTTPTests(TestCase):
     def setUp(self):
+        allow_full_intelligence(self)
         enable_local_model()
         users = get_user_model().objects
         self.owner = users.create_user(username='ai-owner', email='owner@example.test')
@@ -498,6 +509,7 @@ class AIWorkspaceConcurrencyTests(TransactionTestCase):
                      allow_cascade=True, inhibit_post_migrate=True)
 
     def setUp(self):
+        allow_full_intelligence(self)
         call_command('flush', database='default', verbosity=0, interactive=False,
                      allow_cascade=True, inhibit_post_migrate=True)
         enable_local_model()
@@ -543,6 +555,7 @@ class AIWorkspaceStreamingTests(TransactionTestCase):
                      allow_cascade=True, inhibit_post_migrate=True)
 
     def setUp(self):
+        allow_full_intelligence(self)
         call_command('flush', database='default', verbosity=0, interactive=False,
                      allow_cascade=True, inhibit_post_migrate=True)
         enable_local_model()
@@ -617,6 +630,9 @@ class AIWorkspaceStreamingTests(TransactionTestCase):
 
 class AIWorkspaceLiveStreamingTests(LiveServerTestCase):
     """Over a real HTTP connection, answer text reaches the client while the model is still writing."""
+    def setUp(self):
+        super().setUp()
+        allow_full_intelligence(self)
 
     def _fixture_teardown(self):
         call_command('flush', database='default', verbosity=0, interactive=False,
@@ -657,6 +673,9 @@ class AIWorkspaceLiveStreamingTests(LiveServerTestCase):
 
 class ProviderStreamingTests(TestCase):
     """answer_question passes text to on_delta as the provider streams it, and still returns the full result."""
+    def setUp(self):
+        super().setUp()
+        allow_full_intelligence(self)
 
     def test_claude_streams_text_and_returns_final_message(self):
         from types import SimpleNamespace
@@ -711,6 +730,7 @@ class ModelChoiceAndFallbackTests(TestCase):
               {'provider': 'gemini', 'model_id': 'gemini-2.5-flash', 'label': 'Gemini'}]
 
     def setUp(self):
+        allow_full_intelligence(self)
         self.user = get_user_model().objects.create_user(username='ai-fallback', email='ai-fallback@example.test')
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
@@ -838,6 +858,7 @@ class FreeGeneralChatTests(TestCase):
     MODELS = ModelChoiceAndFallbackTests.MODELS
 
     def setUp(self):
+        allow_full_intelligence(self)
         from django.core.cache import cache
         cache.delete('radai:free-chat-pause:groq')
         self.user = get_user_model().objects.create_user(username='ai-free', email='ai-free@example.test')
@@ -887,6 +908,10 @@ class FreeGeneralChatTests(TestCase):
 
 
 class GeminiAndOpenAIStreamingTests(TestCase):
+    def setUp(self):
+        super().setUp()
+        allow_full_intelligence(self)
+
     def test_gemini_streams_text_with_usage(self):
         from types import SimpleNamespace
         from unittest import mock
@@ -932,6 +957,7 @@ class ProjectModelsAndUsageTests(TestCase):
     MODELS = ModelChoiceAndFallbackTests.MODELS
 
     def setUp(self):
+        allow_full_intelligence(self)
         users = get_user_model().objects
         self.owner = users.create_user(username='ai-models-owner', email='ai-models-owner@example.test')
         self.member = users.create_user(username='ai-models-member', email='ai-models-member@example.test')
@@ -1012,7 +1038,7 @@ class ProjectModelsAndUsageTests(TestCase):
 
 
 class ProjectInvitationTests(TestCase):
-    """Adding someone invites them; they join from Approvals, and RBAC must include RADAI Intelligence."""
+    """Adding someone invites them; they join from Approvals, and the invitation is their access to that project."""
 
     def setUp(self):
         users = get_user_model().objects
@@ -1066,11 +1092,11 @@ class ProjectInvitationTests(TestCase):
         members = self.owner_client.get(f'/api/v1/ai-workspaces/{self.project.pk}/members/').data['results']
         self.assertEqual([row['status'] for row in members], ['active', 'invited'])
 
-    def test_owner_is_warned_when_the_person_lacks_rbac_access(self):
+    def test_the_project_is_the_grant_so_no_rbac_warning(self):
         self.rbac[self.guest.pk] = False
         added = self.invite()
-        self.assertEqual(added.data['status'], 'invited')
-        self.assertIn('Roles & Access', added.data['warning'])
+        self.assertEqual((added.data['status'], added.data['warning'], added.data['rbac_access']), ('invited', '', True))
+        self.assertNotIn('RBAC', self.notify.call_args.kwargs['message'])
 
     def test_accept_grants_the_role_and_tells_the_owner(self):
         self.invite('viewer')
@@ -1085,19 +1111,23 @@ class ProjectInvitationTests(TestCase):
         self.assertEqual(self.guest_client.put(f'/api/v1/ai-workspaces/{self.project.pk}/instructions/',
                                                {'goals': 'x', 'expected_version': 0}, format='json').status_code, 403)
 
-    def test_accepting_needs_the_rbac_module_and_revoking_it_removes_access(self):
+    def test_an_invited_person_without_rbac_access_gets_this_project_only(self):
+        self.rbac[self.guest.pk] = False  # a Default user: no RADAI Intelligence role
         self.invite()
         [invitation] = self.pending()
-        self.rbac[self.guest.pk] = False
-        self.assertFalse(self.pending()[0]['rbac_access'])
-        refused = self.decide(invitation, 'accept')
-        self.assertEqual(refused.status_code, 403)
-        self.assertIn('RADAI Intelligence access', str(refused.data['detail']))
-        self.rbac[self.guest.pk] = True
         self.assertEqual(self.decide(invitation, 'accept').status_code, 200)
-        self.assertEqual(self.guest_client.get(f'/api/v1/ai-workspaces/{self.project.pk}/').status_code, 200)
-        self.rbac[self.guest.pk] = False  # an administrator revokes the module
+        self.assertEqual(self.guest_client.get(f'/api/v1/ai-workspaces/{self.project.pk}/').data['role'], 'viewer')
+        listed = self.guest_client.get('/api/v1/ai-workspaces/').data
+        self.assertEqual(([row['id'] for row in listed['results']], listed['access']['full'], listed['access']['visible']),
+                         ([self.project.pk], False, True))
+        # No general chat and no new projects of their own.
+        self.assertEqual(self.guest_client.post('/api/v1/ai-workspaces/', {'name': 'Mine'}, format='json').status_code, 403)
+        self.assertEqual(self.guest_client.post('/api/v1/ai-workspaces/general/conversations/', {}, format='json').status_code, 403)
+        # The owner removes them: the project is gone for them.
+        self.assertEqual(self.owner_client.delete(
+            f'/api/v1/ai-workspaces/{self.project.pk}/members/{self.guest.pk}/').status_code, 204)
         self.assertEqual(self.guest_client.get(f'/api/v1/ai-workspaces/{self.project.pk}/').status_code, 404)
+        self.assertEqual(self.guest_client.get('/api/v1/ai-workspaces/access/').data['visible'], False)
 
     def test_decline_cancel_and_other_people(self):
         self.invite()
@@ -1134,6 +1164,7 @@ class DrawingAttachmentTests(TestCase):
     """A P&ID whose text has none of the question's words still reaches the model."""
 
     def setUp(self):
+        allow_full_intelligence(self)
         from apps.core.ai_workspace_models import AIWorkspaceConversation
         enable_local_model()
         user = get_user_model().objects.create_user(username='ai-drawing', email='ai-drawing@example.test')
@@ -1172,6 +1203,9 @@ class DrawingAttachmentTests(TestCase):
 @override_settings(CACHES={'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'project-key-catalog'}})
 class ProjectKeyCatalogTests(TestCase):
     """A project with its own key lists the models that key can use, apart from the shared key's list."""
+    def setUp(self):
+        super().setUp()
+        allow_full_intelligence(self)
 
     def test_rejected_shared_key_does_not_limit_a_project_with_its_own_key(self):
         from apps.core import ai_model_catalog as catalog
@@ -1188,3 +1222,125 @@ class ProjectKeyCatalogTests(TestCase):
         self.assertEqual([row['model_id'] for row in shared], ['claude-sonnet-5-5'])
         self.assertEqual([row['model_id'] for row in own], ['claude-sonnet-5-5', 'claude-opus-5-5'])
         self.assertEqual(project_key('anthropic'), '')
+
+
+class RadaiIntelligenceAccessTests(TestCase):
+    """Real RBAC, no patches: only Super Administrators and the RADAI Intelligence Project Manager role get full
+    RADAI Intelligence; everyone else reaches one project at a time through that project's team or an invitation."""
+
+    def setUp(self):
+        users = get_user_model().objects
+        self.org = Organization.objects.create(name='Access org', code='access-org')
+        self.super_admin = users.create_superuser(username='ri-super', email='ri-super@example.test', password='x')
+        self.pm = users.create_user(username='ri-pm', email='ri-pm@example.test')
+        self.engineer = users.create_user(username='ri-eng', email='ri-eng@example.test')
+        self.reviewer = users.create_user(username='ri-rev', email='ri-rev@example.test')
+        self.default_user = users.create_user(username='ri-default', email='ri-default@example.test')
+        default_role, _ = Role.objects.get_or_create(code='default', defaults={'name': 'Default', 'level': 4})
+        admin_role, _ = Role.objects.get_or_create(code='admin', defaults={'name': 'Administrator', 'level': 2})
+        # As before this change (migration 0028): every role had the module. Then run migration 0029.
+        module, _ = Module.objects.get_or_create(code='radai_intelligence', defaults={'name': 'RADAI Intelligence'})
+        Module.objects.get_or_create(code='project_control', defaults={'name': 'Project Control'})
+        for role in (default_role, admin_role):
+            RoleModule.objects.get_or_create(role=role, module=module)
+        self.run_migration_0029()
+        for user in (self.super_admin, self.pm, self.engineer, self.reviewer, self.default_user):
+            profile, _ = UserProfile.objects.get_or_create(user=user, defaults={'organization': self.org})
+            UserRole.objects.get_or_create(user_profile=profile, role=default_role)
+        self.pm_role = Role.objects.get(code='radai_intelligence_pm')
+        UserRole.objects.get_or_create(user_profile=self.pm.rbac_profile, role=self.pm_role)
+        self.enterprise = Project.objects.create(name='Train 5 FEED', code='RI-ACCESS-1', owner=self.super_admin)
+        from apps.core.project_models import ProjectMember
+        self.team = {user: ProjectMember.objects.create(project=self.enterprise, user=user, role=role)
+                     for user, role in ((self.pm, 'project_manager'), (self.engineer, 'engineer'),
+                                        (self.reviewer, 'reviewer'))}
+        self.workspace = AIWorkspace.objects.create(name='Train 5 deliverables', owner=self.super_admin,
+                                                    enterprise_project=self.enterprise)
+
+    @staticmethod
+    def run_migration_0029():
+        from importlib import import_module
+        from django.apps import apps as registry
+        from django.db import connection
+        migration = import_module('apps.core.migrations.0029_radai_intelligence_pm_role')
+        migration.apply(registry, type('Editor', (), {'connection': connection})())
+
+    def client_for(self, user):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return client
+
+    def test_the_migration_leaves_the_module_on_super_admin_and_the_pm_role_only(self):
+        holders = set(RoleModule.objects.filter(module__code='radai_intelligence').values_list('role__code', flat=True))
+        self.assertTrue(holders <= {'super_admin', 'radai_intelligence_pm'}, holders)
+        self.assertIn('radai_intelligence_pm', holders)
+        granted = set(RolePermission.objects.filter(role=self.pm_role).values_list(
+            'permission__module__code', 'permission__action'))
+        self.assertIn(('project_control', 'read'), granted)
+        self.assertNotIn(('project_control', 'update'), granted)
+        self.assertTrue({('radai_intelligence', 'read'), ('radai_intelligence', 'create')} <= granted)
+        self.assertFalse(RoleModule.objects.filter(role=self.pm_role).exclude(
+            module__code__in=['radai_intelligence', 'project_control']).exists())
+
+    def test_default_users_have_no_access_at_all(self):
+        client = self.client_for(self.default_user)
+        access = client.get('/api/v1/ai-workspaces/access/').data
+        self.assertEqual((access['full'], access['visible'], access['project_count']), (False, False, 0))
+        self.assertEqual(client.get('/api/v1/ai-workspaces/general/conversations/').status_code, 403)
+        self.assertEqual(client.post('/api/v1/ai-workspaces/general/conversations/', {}, format='json').status_code, 403)
+        self.assertEqual(client.post('/api/v1/ai-workspaces/', {'name': 'Mine'}, format='json').status_code, 403)
+        self.assertEqual(client.get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').status_code, 404)
+        self.assertEqual(client.get('/api/v1/ai-workspaces/').data['results'], [])
+
+    def test_super_admin_and_pm_role_have_full_access(self):
+        for user in (self.super_admin, self.pm):
+            client = self.client_for(user)
+            self.assertTrue(client.get('/api/v1/ai-workspaces/access/').data['full'])
+            self.assertEqual(client.post('/api/v1/ai-workspaces/general/conversations/', {}, format='json').status_code, 201)
+            self.assertEqual(client.post('/api/v1/ai-workspaces/', {'name': f'New {user.username}'},
+                                         format='json').status_code, 201)
+
+    def test_the_project_team_decides_who_opens_the_linked_project(self):
+        self.assertEqual(self.client_for(self.pm).get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').data['role'], 'owner')
+        self.assertEqual(self.client_for(self.engineer).get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').data['role'], 'editor')
+        self.assertEqual(self.client_for(self.reviewer).get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').data['role'], 'viewer')
+        engineer = self.client_for(self.engineer)
+        access = engineer.get('/api/v1/ai-workspaces/access/').data
+        self.assertEqual((access['full'], access['visible'], access['project_count']), (False, True, 1))
+        # A team member is not given general chat or new projects.
+        self.assertEqual(engineer.post('/api/v1/ai-workspaces/general/conversations/', {}, format='json').status_code, 403)
+        # Leaving the team ends access.
+        self.team[self.engineer].is_active = False
+        self.team[self.engineer].save(update_fields=['is_active'])
+        self.assertEqual(engineer.get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').status_code, 404)
+
+    def test_the_project_manager_adds_and_removes_people(self):
+        pm, person = self.client_for(self.pm), self.client_for(self.default_user)
+        with patch('apps.notifications.services.NotificationService.create_notification'):
+            with self.captureOnCommitCallbacks(execute=True):
+                added = pm.post(f'/api/v1/ai-workspaces/{self.workspace.pk}/members/',
+                                {'user_id': self.default_user.pk, 'role': 'editor'}, format='json')
+            self.assertEqual((added.status_code, added.data['warning']), (201, ''))
+            [invitation] = person.get('/api/v1/ai-workspaces/invitations/').data['results']
+            accepted = person.post(f"/api/v1/ai-workspaces/invitations/{invitation['id']}/accept/", {}, format='json')
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertEqual(person.get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').data['role'], 'editor')
+        self.assertEqual(pm.delete(f'/api/v1/ai-workspaces/{self.workspace.pk}/members/{self.default_user.pk}/').status_code, 204)
+        # Accepting also put them on the project team (when the inviter may change it); take that away too.
+        from apps.core.project_models import ProjectMember
+        ProjectMember.objects.filter(project=self.enterprise, user=self.default_user).update(is_active=False)
+        self.assertEqual(person.get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').status_code, 404)
+        # Engineers on the team cannot manage people.
+        self.assertEqual(self.client_for(self.engineer).post(
+            f'/api/v1/ai-workspaces/{self.workspace.pk}/members/',
+            {'user_id': self.default_user.pk, 'role': 'viewer'}, format='json').status_code, 403)
+
+    def test_a_creator_who_loses_the_role_loses_their_projects(self):
+        pm = self.client_for(self.pm)
+        created = pm.post('/api/v1/ai-workspaces/', {'name': 'Unlinked'}, format='json').data
+        UserRole.objects.filter(user_profile=self.pm.rbac_profile, role=self.pm_role).delete()
+        from django.core.cache import cache
+        cache.clear()
+        self.assertEqual(pm.get(f"/api/v1/ai-workspaces/{created['id']}/").status_code, 404)
+        # Still the Project Manager of the linked project, so that one stays open.
+        self.assertEqual(pm.get(f'/api/v1/ai-workspaces/{self.workspace.pk}/').data['role'], 'owner')
