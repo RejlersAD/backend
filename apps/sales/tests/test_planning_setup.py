@@ -39,10 +39,12 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
             workspace=self.workspace, request_id=uuid4(), actor=self.actor, folder_key=folder, name=name,
             size=size, sha256=uuid4().hex * 2, provider=provider, status='ready')
 
-    def scope(self, uploads, days=None, version=None):
+    def scope(self, uploads, days=274, version=None, *, months=None):
         version = version or (QuoteTenderScope.objects.filter(quote=self.quote).count() + 1)
         content = {'schema': 'tender_scope_v1', 'scope_packages': [{'title': 'Process design'}],
                    'completion_period': {'text': f'{days} days', 'days': days} if days else None}
+        if months is not None:
+            content['completion_period'] = {'text': f'{months} months'}
         return QuoteTenderScope.objects.create(
             quote=self.quote, version=version, scope_hash=uuid4().hex * 2, source_keys=[f'upload:{u.pk}' for u in uploads],
             content=content, created_by=self.actor)
@@ -55,7 +57,7 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
         # Pricing inside the RFT folder is excluded even though "RFT" marks a tender source.
         rft_pricing = self.upload('02_Tender/02_RFT/Doc313450091/RFT/PricingSchedule_Th-F.pdf')
         unpriced_sof = self.upload('RFT Unpriced SoF.docx')
-        scope = self.scope([rft, mdr, fees, commercial, remote, rft_pricing, unpriced_sof])
+        scope = self.scope([rft, mdr, fees, commercial, remote, rft_pricing, unpriced_sof], months=9)
 
         job = queue_setup(self.quote, self.actor, scope)
         result = run_setup(job.pk)
@@ -64,7 +66,8 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
         self.assertEqual((result['status'], job.status), ('succeeded', 'succeeded'), job.summary)
         row = BidPreparation.objects.get(opportunity=self.deal)
         self.assertEqual(row.source_basis['origin'], 'tender_scope')
-        self.assertEqual(row.source_basis['duration_basis'], 'opportunity')
+        self.assertEqual(row.source_basis['duration_basis'], 'tender_completion_period')
+        self.assertEqual(row.planning_project.duration_months, Decimal('9'))
         self.assertEqual(row.planning_project.scope_summary, 'Opportunity scope')   # an existing summary is kept
         files = PlanningFile.objects.filter(project=row.planning_project)
         self.assertEqual(sorted(files.values_list('category', flat=True)), ['mdr', 'other'])
@@ -79,7 +82,7 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
         rft = self.upload('RFT Main Document.pdf')
         run_setup(queue_setup(self.quote, self.actor, self.scope([rft])).pk)
         addendum = self.upload('Addendum 1.pdf')
-        job = queue_setup(self.quote, self.actor, self.scope([rft, addendum]))
+        job = queue_setup(self.quote, self.actor, self.scope([rft, addendum], months=9))
         run_setup(job.pk)
 
         job.refresh_from_db()
@@ -87,6 +90,8 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
         self.assertFalse(job.summary['created'])
         self.assertEqual([item['name'] for item in job.summary['copied']], [f'radai-{addendum.pk}.pdf'])
         self.assertEqual(BidPreparation.objects.count(), 1)
+        project = BidPreparation.objects.get(opportunity=self.deal).planning_project
+        self.assertEqual(project.duration_months, Decimal('9'))
         self.assertEqual(PlanningFile.objects.count(), 2)
 
     def test_superseded_scope_is_skipped(self, *_):
@@ -125,7 +130,7 @@ class PlanningSetupTests(PreparationFixtures, TestCase):
     def test_duration_from_tender_completion_period_or_skipped(self, *_):
         self.deal.project_duration_months = None
         self.deal.save(update_fields=['project_duration_months'])
-        job = queue_setup(self.quote, self.actor, self.scope([]))
+        job = queue_setup(self.quote, self.actor, self.scope([], days=None))
         run_setup(job.pk)
         job.refresh_from_db()
         self.assertEqual((job.status, job.error_code), ('skipped', 'duration_unknown'))

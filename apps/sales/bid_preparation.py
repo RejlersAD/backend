@@ -284,9 +284,10 @@ def connect_preparation(deal_id, actor, data):
     return {'bid_preparation': bid_projection(deal.pk, actor), 'replayed': False}
 
 
-def _create_project(actor, deal, data):
+def _create_project(actor, deal, data, *, tender_duration=None):
     from apps.planning_intelligence.models import PlanningProject
-    known = deal.project_duration_months if deal.project_duration_months and deal.project_duration_months > 0 else None
+    known = tender_duration if tender_duration is not None else (
+        deal.project_duration_months if deal.project_duration_months and deal.project_duration_months > 0 else None)
     try:
         duration = Decimal(str(known if known else data.get('duration_months', '')))
         if not duration.is_finite() or not Decimal('0') < duration < Decimal('10000') or duration.as_tuple().exponent < -4:
@@ -304,7 +305,6 @@ def _create_project(actor, deal, data):
 
 
 TENDER_SCOPE_ORIGIN = 'tender_scope'
-DAYS_PER_MONTH = Decimal('30.4375')
 
 
 @transaction.atomic
@@ -313,7 +313,7 @@ def connect_from_tender_scope(deal_id, actor, scope):
 
     The same rules as a reviewer's "create" connection, checked for `actor`: approved Go decision,
     active proposal stage, permitted client, one known organization and Planning create access.
-    The duration is the opportunity's, else the tender's completion period. Idempotent per scope.
+    The duration comes from the tender scope. Idempotent per scope.
     Returns the BidPreparation; raises PermissionDenied, ValidationError or PreparationConflict.
     """
     from uuid import NAMESPACE_URL, uuid5
@@ -335,14 +335,9 @@ def connect_from_tender_scope(deal_id, actor, scope):
         return prior.preparation
     if BidPreparation.objects.filter(opportunity=deal).exists():
         raise PreparationConflict('This opportunity already has a preparation workspace.')
-    known = deal.project_duration_months if deal.project_duration_months and deal.project_duration_months > 0 else None
-    data = {}
-    if not known:
-        days = (scope.content.get('completion_period') or {}).get('days')
-        if not days:
-            raise ValidationError({'duration_months': 'Neither the opportunity nor the tender states the duration.'})
-        data['duration_months'] = str((Decimal(days) / DAYS_PER_MONTH).quantize(Decimal('0.0001')))
-    project = _create_project(actor, deal, data)
+    from .planning_setup import tender_duration_months
+
+    project = _create_project(actor, deal, {}, tender_duration=tender_duration_months(scope))
     packages = [item['title'] for item in scope.content.get('scope_packages') or [] if item.get('title')]
     if not project.scope_summary and packages:
         project.scope_summary = ('Scope packages: ' + '; '.join(packages))[:4000]
@@ -351,7 +346,7 @@ def connect_from_tender_scope(deal_id, actor, scope):
         opportunity=deal, planning_project=project, created_by=actor,
         reason=f'Created from tender scope {scope.version} (DEC-TP-002)', source_basis={
             'duration_months': str(project.duration_months),
-            'duration_basis': 'opportunity' if known else 'tender_completion_period',
+            'duration_basis': 'tender_completion_period',
             'opportunity_name': deal.deal_name, 'opportunity_updated_at': deal.updated_at.isoformat(),
             'client_id': str(deal.client_id), 'origin': TENDER_SCOPE_ORIGIN, 'tender_scope_id': str(scope.pk),
             'tender_scope_version': scope.version, 'scope_hash': scope.scope_hash})

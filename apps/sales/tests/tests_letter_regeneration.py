@@ -256,8 +256,14 @@ class LetterRegenerationStorageTests(TestCase):
         api.force_authenticate(user=None)
         token = AccessToken.for_user(self.actor)
         with patch('apps.sales.letter_pdf.get_letter_pdf_bytes', return_value=b'%PDF-test'):
+            # V-04: a token in the URL is never accepted, even a valid one.
+            self.assertEqual(api.get(preview_path, {'v': '123'}).status_code, 401)
+            rejected = api.get(preview_path, {'token': str(token), 'v': '123'})
+            self.assertIn(rejected.status_code, (400, 401))
+            self.assertNotEqual(rejected.status_code, 200)
+            api.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
             for method in (api.head, api.get):
-                response = method(preview_path, {'token': str(token), 'v': '123'})
+                response = method(preview_path, {'v': '123'})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response['Content-Type'], 'application/pdf')
                 self.assertNotIn('X-Frame-Options', response)

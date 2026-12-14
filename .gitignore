@@ -173,6 +173,7 @@ test_*.py
 !apps/core/tests/test_ai_workspace_http.py
 # Application regression suites and their isolated test app configuration.
 !apps/sales/tests/test_mailbox_search.py
+!apps/sales/tests/test_proposal_supporting_defaults.py
 !apps/core/tests/test_shared_records.py
 !apps/core/tests/test_shared_records_postgresql.py
 !apps/planning_intelligence/tests/test_shared_record_identity.py
@@ -212,6 +213,7 @@ test_*.py
 !apps/portfolio/tests/*.py
 !apps/rbac/tests/test_organization_catalog_data.py
 *.md
+!AGENTS.md
 !docs/PID_CHECKER_V2_SECURITY.md
 !docs/PID_ENGINEERING_EVIDENCE.md
 !docs/PID_TECHNICAL_REVIEW.md

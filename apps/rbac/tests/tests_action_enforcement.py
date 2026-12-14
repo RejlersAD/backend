@@ -198,15 +198,19 @@ class ActionEnforcementTests(TestCase):
         issue.refresh_from_db()
         self.assertEqual(issue.status, 'pending')
 
-    def test_legacy_iframe_token_still_requires_effective_view_grant(self):
+    def test_invoice_preview_rejects_url_token_and_requires_effective_view_grant(self):
+        # V-04: the legacy ?token= iframe path was removed; only header auth works.
         module = self.module('finance_incoming', ['read'])
         token = str(AccessToken.for_user(self.users[0]))
-        url = '/api/v1/finance/invoices/00000000-0000-0000-0000-000000000001/preview/'
+        url = '/api/v1/finance/invoices/999999999/preview/'
         self.client.credentials()
         self.assertEqual(self.client.get(url).status_code, 401)
-        self.assertEqual(self.client.get(url, {'token': token}).status_code, 404)
+        self.assertEqual(self.client.get(url, {'token': token}).status_code, 401)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+        self.assertEqual(self.client.get(url).status_code, 404)
         self.override(module, 'read')
-        self.assertEqual(self.client.get(url, {'token': token}).status_code, 403)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.client.credentials()
         self.assertEqual(self.client.get('/api/v1/finance/approval/00000000-0000-0000-0000-000000000001/details/').status_code, 401)
 
     def test_shared_lists_and_critical_feature_cannot_use_sibling_grants(self):

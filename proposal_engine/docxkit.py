@@ -5,11 +5,15 @@ import io
 import re
 import zipfile
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.parts.image import ImagePart
+from lxml import etree
+from docx.shared import Pt
 
 DOTX_TYPE = b'application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml'
 DOCX_TYPE = b'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
@@ -145,7 +149,7 @@ def _text(element):
     return ''.join(node.text or '' for node in element.iter(qn('w:t')))
 
 
-def _set_runs(paragraph, pieces, rpr_from=None):
+def _set_runs(paragraph, pieces, rpr_from=None, *, exact_case=False):
     """Replace a paragraph's content with runs; `pieces` are strings or '\t'. Removes numbering."""
     template_rpr = None
     source = rpr_from if rpr_from is not None else paragraph
@@ -184,6 +188,17 @@ def _set_runs(paragraph, pieces, rpr_from=None):
         run = OxmlElement('w:r')
         if template_rpr is not None:
             run.append(deepcopy(template_rpr))
+        if exact_case:
+            properties = run.find(qn('w:rPr'))
+            if properties is None:
+                properties = OxmlElement('w:rPr')
+                run.append(properties)
+            for name in ('caps', 'smallCaps'):
+                node = properties.find(qn(f'w:{name}'))
+                if node is None:
+                    node = OxmlElement(f'w:{name}')
+                    properties.insert(0, node)
+                node.set(qn('w:val'), '0')
         if piece == '\t':
             run.append(OxmlElement('w:tab'))
         else:
@@ -194,7 +209,8 @@ def _set_runs(paragraph, pieces, rpr_from=None):
         paragraph.append(run)
 
 
-def build_frontmatter(template_path, toc_entries, dividers, out_path):
+def build_frontmatter(template_path, toc_entries, dividers, out_path, *, exact_case=False,
+                      toc_pages=None, include_toc=True):
     """Write a DOCX whose page 1 is the TOC and each following page one divider.
 
     The divider template's own layout is reused: its first page (up to the first page break)
@@ -220,7 +236,7 @@ def build_frontmatter(template_path, toc_entries, dividers, out_path):
         same = [c for c in toc_items if len([p for p in re.match(r'^[\d.]*', _text(c)).group(0).split('.') if p]) == depth]
         return (same or toc_items or [None])[0]
     emitted = False
-    for element in toc_page:
+    for element in toc_page if include_toc else []:
         if _style(element).lower().startswith('toc'):
             if emitted or not toc_items:
                 continue
@@ -228,7 +244,23 @@ def build_frontmatter(template_path, toc_entries, dividers, out_path):
                 paragraph = deepcopy(toc_proto(number))
                 for bookmark in list(paragraph.iter(qn('w:bookmarkStart'))) + list(paragraph.iter(qn('w:bookmarkEnd'))):
                     bookmark.getparent().remove(bookmark)
-                _set_runs(paragraph, [number, '\t', title] if number else [title])
+                page = (toc_pages or {}).get(number)
+                pieces = [number, '\t', title] if number else [title]
+                if page:
+                    from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
+                    from docx.text.paragraph import Paragraph
+
+                    section = document.sections[0]
+                    width = section.page_width - section.left_margin - section.right_margin
+                    formatting = Paragraph(paragraph, document).paragraph_format
+                    indent = Pt(12 * (len(number.rstrip('.').split('.')) - 1))
+                    formatting.left_indent = indent
+                    formatting.first_line_indent = Pt(0)
+                    formatting.tab_stops.clear_all()
+                    formatting.tab_stops.add_tab_stop(indent + Pt(26), WD_TAB_ALIGNMENT.LEFT)
+                    formatting.tab_stops.add_tab_stop(width - Pt(5), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+                    pieces.extend(['\t', str(page)])
+                _set_runs(paragraph, pieces, exact_case=exact_case)
                 sect.addprevious(paragraph)
             emitted = True
             continue
@@ -238,8 +270,8 @@ def build_frontmatter(template_path, toc_entries, dividers, out_path):
         title = block[-1]
         for bookmark in list(title.iter(qn('w:bookmarkStart'))) + list(title.iter(qn('w:bookmarkEnd'))):
             bookmark.getparent().remove(bookmark)
-        _set_runs(title, [label])
-        for element in block:
+        _set_runs(title, [label], exact_case=exact_case)
+        for element in block if include_toc else block[1:]:
             sect.addprevious(element)
     document.save(str(out_path))
     return out_path
@@ -314,23 +346,27 @@ class DocxMerger:
     def __init__(self, master):
         self.master = master
         self.dropped = []
+        self._images = {}
+        self._style_sets = {}
         self._numbering = master.part.numbering_part.element
         ids = [int(n.get(qn('w:numId'))) for n in self._numbering.findall(qn('w:num'))]
         abstract = [int(n.get(qn('w:abstractNumId'))) for n in self._numbering.findall(qn('w:abstractNum'))]
         self._next_num = max(ids or [0]) + 1
         self._next_abstract = max(abstract or [0]) + 1
 
-    def append(self, path, letterhead=True):
+    def append(self, path, letterhead=True, *, preserve_layout=False):
         """Append `path`; the component keeps its page setup in its own section (next page)."""
         source = Document(str(path))
         num_map = self._copy_numbering(source)
-        self._copy_styles(source, num_map)
+        styles = self._layout_styles(source, num_map) if preserve_layout else {}
+        if not preserve_layout:
+            self._copy_styles(source, num_map)
         body = self.master.element.body
         sect = body.find(qn('w:sectPr'))
         children = [c for c in source.element.body if c.tag != qn('w:sectPr')]
         skip = set()
         for index, child in enumerate(children):
-            if self._is_component_toc(child):
+            if not preserve_layout and self._is_component_toc(child):
                 skip.add(index)
                 if index and re.fullmatch(r'\s*table of contents\s*', _text(children[index - 1]), re.I):
                     skip.add(index - 1)
@@ -342,8 +378,9 @@ class DocxMerger:
                 inner.getparent().remove(inner)
             self._remap_relationships(source, element, Path(path).name)
             self._remap_numbering(element, num_map)
+            self._remap_styles(element, styles)
             sect.addprevious(element)
-        self._close_section(source, sect, letterhead)
+        self._close_section(source, sect, letterhead, preserve_layout=preserve_layout, styles=styles)
 
     def close_letterhead_section(self):
         """End the current section with the master's own page setup and letterhead."""
@@ -354,7 +391,7 @@ class DocxMerger:
         paragraph.append(ppr)
         sect.addprevious(paragraph)
 
-    def _close_section(self, source, master_sect, letterhead):
+    def _close_section(self, source, master_sect, letterhead, *, preserve_layout=False, styles=None):
         """End the merged component with a section break carrying the component's own page
         setup (size, orientation, margins, columns) and the master's header/footer, or no
         header/footer at all (`letterhead=False`, e.g. the cover)."""
@@ -365,7 +402,13 @@ class DocxMerger:
         for child in list(new):
             if child.tag in (qn('w:headerReference'), qn('w:footerReference'), qn('w:titlePg'), qn('w:type')):
                 new.remove(child)
-        if letterhead:
+        if preserve_layout:
+            for kind in ('header', 'footer'):
+                for variant in ('default', 'first') if src_sect.find(qn('w:titlePg')) is not None else ('default',):
+                    self._copy_section_story(source, src_sect, new, kind, variant, styles or {})
+            if src_sect.find(qn('w:titlePg')) is not None:
+                new.append(deepcopy(src_sect.find(qn('w:titlePg'))))
+        elif letterhead:
             for reference in reversed([c for c in master_sect if c.tag in (qn('w:headerReference'), qn('w:footerReference'))]):
                 new.insert(0, deepcopy(reference))
         paragraph = OxmlElement('w:p')
@@ -373,6 +416,22 @@ class DocxMerger:
         ppr.append(new)
         paragraph.append(ppr)
         master_sect.addprevious(paragraph)
+
+    def _copy_section_story(self, source, src_sect, target, kind, variant, styles):
+        tag = qn(f'w:{kind}Reference')
+        reference = next((node for node in src_sect.findall(tag) if node.get(qn('w:type')) == variant), None)
+        create = self.master.part.add_header_part if kind == 'header' else self.master.part.add_footer_part
+        part, rid = create()
+        if reference is not None:
+            original = source.part.related_parts[reference.get(qn('r:id'))]
+            copied = deepcopy(original.element)
+            self._remap_relationships(original, copied, kind, target=part)
+            self._remap_styles(copied, styles)
+            part._element = copied
+        part_ref = OxmlElement(f'w:{kind}Reference')
+        part_ref.set(qn('w:type'), variant)
+        part_ref.set(qn('r:id'), rid)
+        target.insert(0, part_ref)
 
     @staticmethod
     def _is_component_toc(element):
@@ -386,20 +445,27 @@ class DocxMerger:
             return True
         return any((node.text or '').strip().upper().startswith('TOC ') for node in element.iter(qn('w:instrText')))
 
-    def _remap_relationships(self, source, element, label):
+    def _remap_relationships(self, source, element, label, *, target=None):
+        source_part = source if hasattr(source, 'rels') else source.part
+        target = target if target is not None else self.master.part
         for node in list(element.iter()):
             for attr in R_ATTRS:
                 rid = node.get(attr)
                 if not rid:
                     continue
-                rel = source.part.rels.get(rid)
+                rel = source_part.rels.get(rid)
                 if rel is None:
                     continue
                 if rel.is_external:
-                    node.set(attr, self.master.part.relate_to(rel.target_ref, rel.reltype, is_external=True))
+                    node.set(attr, target.relate_to(rel.target_ref, rel.reltype, is_external=True))
                 elif rel.reltype == IMAGE_REL:
-                    new_rid, _ = self.master.part.get_or_add_image(io.BytesIO(rel.target_part.blob))
-                    node.set(attr, new_rid)
+                    original = rel.target_part
+                    digest = sha256(original.blob).digest()
+                    if digest not in self._images:
+                        ext = original.partname.ext
+                        partname = self.master.part.package.next_partname(f'/word/media/rejlers-image%d.{ext}')
+                        self._images[digest] = ImagePart(partname, original.content_type, original.blob)
+                    node.set(attr, target.relate_to(self._images[digest], IMAGE_REL))
                 else:
                     self.dropped.append(f'{label}: {rel.reltype.rsplit("/", 1)[-1]}')
                     holder = next((a for a in node.iterancestors() if a.tag in (qn('w:object'), qn('w:drawing'), qn('w:pict'))), None)
@@ -453,6 +519,41 @@ class DocxMerger:
             self._remap_numbering(element, num_map)
             target.append(element)
             existing.add(style_id)
+
+    @staticmethod
+    def _remap_styles(element, styles):
+        for tag in ('pStyle', 'rStyle', 'tblStyle', 'basedOn', 'link', 'next'):
+            for node in element.iter(qn(f'w:{tag}')):
+                value = node.get(qn('w:val'))
+                if value in styles:
+                    node.set(qn('w:val'), styles[value])
+
+    def _layout_styles(self, source, num_map):
+        """Word style IDs collide across the approved divider, cover and body templates."""
+        def xml(element):
+            return etree.tostring(element, method='c14n', exclusive=True)
+
+        key = sha256(xml(source.styles.element)).digest()
+        if key in self._style_sets:
+            return self._style_sets[key]
+        existing = {style.style_id: xml(style.element) for style in self.master.styles}
+        aliases = {style.style_id: f'Rejlers{len(self._style_sets) + 1}_{style.style_id}'
+                   for style in source.styles if style.style_id in existing and xml(style.element) != existing[style.style_id]}
+        for style in source.styles:
+            if style.style_id in existing and style.style_id not in aliases:
+                continue
+            element = deepcopy(style.element)
+            if style.style_id in aliases:
+                element.set(qn('w:styleId'), aliases[style.style_id])
+                element.attrib.pop(qn('w:default'), None)
+                name = element.find(qn('w:name'))
+                if name is not None:
+                    name.set(qn('w:val'), f'{name.get(qn("w:val"))} ({len(self._style_sets) + 1})')
+            self._remap_styles(element, aliases)
+            self._remap_numbering(element, num_map)
+            self.master.styles.element.append(element)
+        self._style_sets[key] = aliases
+        return aliases
 
 
 def body_text_pages_hint(path):
