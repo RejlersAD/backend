@@ -1,6 +1,6 @@
 from django.urls import path
-from .ai_workspace_views import (AIWorkspaceArchivedListView, AIWorkspaceRestoreView, AIWorkspacePermanentDeleteView, AIWorkspaceListView, AIWorkspaceModelsView, AIChatModelCatalogView, AIWorkspaceInvitationListView, AIWorkspaceInvitationDecisionView, AIWorkspaceUsageView, AIWorkspaceDetailView, AIWorkspaceMembersView,
-    AIWorkspaceMemberDetailView, AIWorkspaceInstructionsView, AIWorkspaceActivityView,
+from .ai_workspace_views import (AIWorkspaceAccessView, AIWorkspaceArchivedListView, AIWorkspaceRestoreView, AIWorkspacePermanentDeleteView, AIWorkspaceListView, AIWorkspaceModelsView, AIChatModelCatalogView, AIWorkspaceInvitationListView, AIWorkspaceInvitationDecisionView, AIWorkspaceUsageView, AIWorkspaceDetailView, AIWorkspaceMembersView,
+    AIWorkspaceMemberDetailView, AIWorkspaceMemberProjectTeamView, AIWorkspaceInstructionsView, AIWorkspaceActivityView,
     AIWorkspaceKnowledgeView, AIWorkspaceKnowledgeDetailView, AIWorkspaceKnowledgeDownloadView,
     AIWorkspaceConversationView, AIWorkspaceConversationDetailView,
     AIWorkspaceConversationShareView, AIWorkspaceConversationSendView,
@@ -10,13 +10,15 @@ from .ai_workspace_views import (AIWorkspaceArchivedListView, AIWorkspaceRestore
     AIWorkspaceDocumentGenerationView, AIWorkspaceGeneratedDocumentDownloadView,
     AIConnectorListView, AIConnectorSearchView, AIWorkspaceAttachmentConnectView, AIWorkspaceAddToProjectView,
     AISkillListView, AISkillDetailView, AIRecentConversationsView)
-from .ai_project_link_views import (AIEngineeringStandardView, AIWorkspaceProjectDocumentImportView,
+from .ai_project_link_views import (AIEngineeringStandardView, AIWorkspaceAdvisorView, AIWorkspaceProjectDocumentImportView,
                                     AIWorkspaceProjectPulseView, AIWorkspaceRegisterImportView,
-                                    AIWorkspaceRegisterRowView, AIWorkspaceRegisterView)
+                                    AIWorkspaceRegisterRowView, AIWorkspaceRegisterScheduleView,
+                                    AIWorkspaceRegisterView)
 
 urlpatterns = [
     path('models/', AIWorkspaceModelsView.as_view()),
     path('models/catalog/', AIChatModelCatalogView.as_view()),
+    path('access/', AIWorkspaceAccessView.as_view()),
     path('usage/', AIWorkspaceUsageView.as_view()),
     path('invitations/', AIWorkspaceInvitationListView.as_view()),
     path('invitations/<int:invitation_id>/<str:decision>/', AIWorkspaceInvitationDecisionView.as_view()),
@@ -44,11 +46,14 @@ urlpatterns = [
     path('<int:workspace_id>/', AIWorkspaceDetailView.as_view()),
     path('<int:workspace_id>/members/', AIWorkspaceMembersView.as_view()),
     path('<int:workspace_id>/members/<int:user_id>/', AIWorkspaceMemberDetailView.as_view()),
+    path('<int:workspace_id>/members/<int:user_id>/project-team/', AIWorkspaceMemberProjectTeamView.as_view()),
     path('<int:workspace_id>/instructions/', AIWorkspaceInstructionsView.as_view()),
     path('<int:workspace_id>/project-pulse/', AIWorkspaceProjectPulseView.as_view()),
     path('<int:workspace_id>/project-pulse/documents/', AIWorkspaceProjectDocumentImportView.as_view()),
     path('<int:workspace_id>/register/', AIWorkspaceRegisterView.as_view()),
     path('<int:workspace_id>/register/import/', AIWorkspaceRegisterImportView.as_view()),
+    path('<int:workspace_id>/register/schedule/', AIWorkspaceRegisterScheduleView.as_view()),
+    path('<int:workspace_id>/advisor/', AIWorkspaceAdvisorView.as_view()),
     path('<int:workspace_id>/register/<str:doc_id>/', AIWorkspaceRegisterRowView.as_view()),
     path('<int:workspace_id>/activity/', AIWorkspaceActivityView.as_view()),
     path('<int:workspace_id>/knowledge/', AIWorkspaceKnowledgeView.as_view()),

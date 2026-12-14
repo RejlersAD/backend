@@ -68,13 +68,15 @@ def filter_chat_models(user, models):
     """Keep only models on the organization's approved list (an empty list approves all).
 
     Entries may be a bare model id ("claude-sonnet-4-6") or "provider:model" ("ollama:qwen3:8b").
+    "free" approves every free source: their models rotate, so they can't be listed one by one.
     Returns (models, restricted) where restricted is True when the policy removed any model.
     """
     allowed = set((active_policy(user) or {}).get('allowed_chat_models') or [])
     if not allowed:
         return models, False
     kept = [row for row in models
-            if row['model_id'] in allowed or f"{row['provider']}:{row['model_id']}" in allowed]
+            if row['model_id'] in allowed or f"{row['provider']}:{row['model_id']}" in allowed
+            or (row.get('free') and 'free' in allowed)]
     return kept, len(kept) < len(models)
 
 
@@ -82,6 +84,37 @@ def filter_chat_models(user, models):
 def web_search_allowed(user):
     """Web search sends questions to the public internet, so it needs an explicit organization opt-in."""
     return bool((active_policy(user) or {}).get('allow_web_search'))
+
+
+def web_search_blocker(user):
+    """(code, reason) why the organization does not allow web search, for someone web_search_allowed() refused."""
+    from django.apps import apps
+    off = 'disabled', 'Web search needs Teams & Governance, which is switched off on this server.'
+    if not apps.is_installed('apps.enterprise'):
+        return off
+    from . import access as acl
+    if not acl.enterprise_enabled():
+        return off
+    org = acl.organization_for(user)
+    if not org:
+        return 'no_organization', 'Web search needs an organization, and your account is not linked to an active one.'
+    if acl.effective_edition(org) != 'enterprise':
+        if acl.edition_for(org).edition == 'enterprise':
+            return 'expired', ("Your organization's Enterprise edition has expired, so web search is paused. "
+                               'A platform administrator can renew it in Teams & Governance.')
+        return 'edition', ('Web search needs the Enterprise edition. A platform administrator can change the edition '
+                           'in Teams & Governance, then turn web search on.')
+    return 'policy', 'Web search is off for your organization. An admin can turn it on in Teams & Governance.'
+
+
+def forget_policy(org):
+    """Make a saved policy or edition apply to everyone in the organization now, not when the cache expires."""
+    from apps.rbac.models import UserProfile
+    try:
+        cache.delete_many([_policy_key(pk) for pk in
+                           UserProfile.objects.filter(organization=org).values_list('user_id', flat=True)])
+    except Exception:  # the cache still expires by itself within a minute
+        logger.exception('Enterprise policy cache could not be cleared.')
 
 
 # ---------------------------------------------------------------- session idle timeout

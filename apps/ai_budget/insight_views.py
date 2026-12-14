@@ -13,7 +13,9 @@ from rest_framework.views import APIView
 from apps.core.project_models import Project
 from . import services
 from .models import AISpend, ProjectProviderKey
+from .extra import team_state
 from .permissions import can_view_project_budget, is_platform_admin
+from .views import ai_projects
 
 PROVIDERS = (('anthropic', 'Claude'), ('openai', 'OpenAI'), ('gemini', 'Gemini'))
 REFRESH_SECONDS = 30  # soft-coded: how often the live utilisation panel refreshes
@@ -31,7 +33,8 @@ def _month_usage_by_project():
 
 
 class DedicatedKeyCandidatesView(APIView):
-    """Administrators: every project, with what helps decide whether it should use this key."""
+    """Administrators: the RADAI Intelligence projects (and any project already on this key, so that saving never
+    drops one unseen), with what helps decide whether they should use this key."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request, credential_id):
@@ -46,12 +49,15 @@ class DedicatedKeyCandidatesView(APIView):
             for project_id in assignment.projects.values_list('id', flat=True):
                 others[project_id] = {'id': str(assignment.credential_id), 'label': assignment.credential.label}
         usage, last = _month_usage_by_project()
+        linked = ai_projects()
+        offered = {pk for pk in {*linked, *assigned} if pk}
         rows = []
-        for project in Project.objects.filter(is_deleted=False).order_by('code'):
+        for project in Project.objects.filter(is_deleted=False, pk__in=offered).order_by('code'):
             budget = services.status(project)
             month = usage.get(project.pk, {})
             rows.append({
-                'id': project.pk, 'code': project.code, 'name': project.name, 'client': project.client_name or '',
+                'id': project.pk, 'code': project.code, 'name': project.name,
+                'ai_projects': [row['name'] for row in linked.get(project.pk, [])], 'client': project.client_name or '',
                 'status': project.status, 'assigned': project.pk in assigned, 'other_key': others.get(project.pk),
                 'budget_state': budget['state'], 'remaining_usd': budget['remaining_usd'],
                 'spent_month_usd': _q(month.get('cost')), 'ai_calls_month': month.get('calls', 0),
@@ -123,7 +129,9 @@ class WorkspaceUtilisationView(APIView):
                    'cost_usd': _q(row.cost_usd, '0.0001'), 'tokens': row.tokens_input + row.tokens_output,
                    'project_key': row.dedicated_key} for row in spend[:8]]
         by_source = month.values('source').annotate(cost=Sum('cost_usd'), calls=Count('id')).order_by('-cost')[:6]
-        budget = services.status(project) if project and can_view_project_budget(request.user, project) else None
+        # Same rule as the project budget card it replaces: budget viewers, and the AI project's owner.
+        budget = (services.status(project) if project and (can_view_project_budget(request.user, project)
+                                                           or workspace.owner_id == request.user.pk) else None)
         return Response({
             'generated_at': timezone.now(), 'refresh_seconds': REFRESH_SECONDS,
             'scope': 'project' if project else 'ai_project',
@@ -131,5 +139,5 @@ class WorkspaceUtilisationView(APIView):
             'providers': providers, 'recent': recent,
             'by_source': [{'source': row['source'], 'calls': row['calls'], 'cost_usd': _q(row['cost'], '0.0001')} for row in by_source],
             'month_cost_usd': _q(month.aggregate(total=Sum('cost_usd'))['total']), 'month_calls': month.count(),
-            'budget': budget,
+            'budget': budget, 'extra': team_state(project),
         })

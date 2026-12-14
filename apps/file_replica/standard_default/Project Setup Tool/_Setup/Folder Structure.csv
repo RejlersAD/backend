@@ -1,0 +1,378 @@
+Path
+1. Contract & Commercial
+2. Project Management
+3. Correspondence
+4. Client Input Data
+5. Engineering
+6. Procurement
+7. Quality
+8. Deliverables & Transmittals
+9. Archive
+5. Engineering\5.1 Process
+5. Engineering\5.2 Mechanical
+5. Engineering\5.3 Piping
+5. Engineering\5.4 Electrical
+5. Engineering\5.5 Instrumentation & Control
+5. Engineering\5.6 Civil & Structural
+5. Engineering\5.7 HSE
+5. Engineering\5.8 Pipeline
+5. Engineering\5.9 Corrosion & Integrity
+5. Engineering\5.1 Process\00 Inputs Received
+5. Engineering\5.2 Mechanical\00 Inputs Received
+5. Engineering\5.3 Piping\00 Inputs Received
+5. Engineering\5.4 Electrical\00 Inputs Received
+5. Engineering\5.5 Instrumentation & Control\00 Inputs Received
+5. Engineering\5.6 Civil & Structural\00 Inputs Received
+5. Engineering\5.7 HSE\00 Inputs Received
+5. Engineering\5.8 Pipeline\00 Inputs Received
+5. Engineering\5.9 Corrosion & Integrity\00 Inputs Received
+5. Engineering\5.1 Process\00 Templates
+5. Engineering\5.2 Mechanical\00 Templates
+5. Engineering\5.3 Piping\00 Templates
+5. Engineering\5.4 Electrical\00 Templates
+5. Engineering\5.5 Instrumentation & Control\00 Templates
+5. Engineering\5.6 Civil & Structural\00 Templates
+5. Engineering\5.7 HSE\00 Templates
+5. Engineering\5.8 Pipeline\00 Templates
+5. Engineering\5.9 Corrosion & Integrity\00 Templates
+5. Engineering\5.1 Process\PRO-001 Process Design Basis
+5. Engineering\5.1 Process\PRO-002 Process Simulation - Calculation
+5. Engineering\5.1 Process\PRO-003 PFD & Heat and Mass Balance
+5. Engineering\5.1 Process\PRO-004 Process Study Reports
+"5. Engineering\5.1 Process\PRO-005 Operation, Control, Safeguarding & Shutdown Philosophies"
+5. Engineering\5.1 Process\PRO-006 P&IDs
+5. Engineering\5.1 Process\PRO-007 Design Review
+5. Engineering\5.1 Process\PRO-008 Process Datasheets
+5. Engineering\5.1 Process\PRO-009 Equipment List
+5. Engineering\5.1 Process\PRO-010 Line List
+5. Engineering\5.1 Process\PRO-011 HAZOP Workshop & Report
+"5. Engineering\5.1 Process\PRO-012 Precommissioning, Commissioning & Start-up Procedures"
+5. Engineering\5.1 Process\PRO-013 Operating & Maintenance Manuals
+5. Engineering\5.1 Process\PRO-014 HAZOP Close-out Report
+5. Engineering\5.1 Process\PRO-015 Commissioning - Start-up Support
+5. Engineering\5.2 Mechanical\MEC-001 Mechanical Design Basis
+5. Engineering\5.2 Mechanical\MEC-002 Mechanical Study & Reports
+5. Engineering\5.2 Mechanical\MEC-003 Specifications for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-004 Datasheets for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-005 Preliminary Calculations for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-006 Equipment Layouts for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-007 Mechanical Equipment List - MTO
+5. Engineering\5.2 Mechanical\MEC-008 MRs for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-009 TBE for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-010 VDRs for Mechanical Equipment & Packages
+5. Engineering\5.2 Mechanical\MEC-011 HVAC Drawings
+5. Engineering\5.3 Piping\PIP-001 Piping Design Basis
+5. Engineering\5.3 Piping\PIP-002 Overall Plot Plan
+5. Engineering\5.3 Piping\PIP-003 Piping Material Specifications
+5. Engineering\5.3 Piping\PIP-004 Piping Wall Thickness Calculations
+5. Engineering\5.3 Piping\PIP-005 Piping Specifications
+5. Engineering\5.3 Piping\PIP-006 3D Modelling (Start)
+5. Engineering\5.3 Piping\PIP-007 Routing Studies
+5. Engineering\5.3 Piping\PIP-008 Unit Plot Plans
+5. Engineering\5.3 Piping\PIP-009 Piping Standard Drawings - Pipe Support Standards
+5. Engineering\5.3 Piping\PIP-010 Datasheets for Valves & Piping Speciality Items
+5. Engineering\5.3 Piping\PIP-011 Stress Critical Line List
+5. Engineering\5.3 Piping\PIP-012 3D Model Review (30%)
+5. Engineering\5.3 Piping\PIP-013 Tie-in Schedule
+5. Engineering\5.3 Piping\PIP-014 Stress Analysis (Preliminary)
+5. Engineering\5.3 Piping\PIP-015 Updating 3D Model for Piperack - Pipe Supports
+5. Engineering\5.3 Piping\PIP-016 3D Model Review (60%)
+5. Engineering\5.3 Piping\PIP-017 Stress Analysis Report
+5. Engineering\5.3 Piping\PIP-018 3D Model Review (90%)
+5. Engineering\5.3 Piping\PIP-019 Key Plan for Piping GAs
+5. Engineering\5.3 Piping\PIP-020 Piping Isometrics
+5. Engineering\5.3 Piping\PIP-021 Piping GAs - Layouts
+5. Engineering\5.3 Piping\PIP-022 Piping MTO (Preliminary)
+5. Engineering\5.3 Piping\PIP-023 Piping Material Requisitions
+5. Engineering\5.3 Piping\PIP-024 Piping MTO (Intermediate)
+5. Engineering\5.3 Piping\PIP-025 Piping TBE
+5. Engineering\5.3 Piping\PIP-026 Piping Vendor Drawing Review
+5. Engineering\5.3 Piping\PIP-027 Piping MTO (Final)
+5. Engineering\5.3 Piping\PIP-028 Piping As-builts
+5. Engineering\5.4 Electrical\ELE-001 Electrical Design Basis
+5. Engineering\5.4 Electrical\ELE-002 Specification for HV - MV Systems
+5. Engineering\5.4 Electrical\ELE-003 Specification for LV Systems
+"5. Engineering\5.4 Electrical\ELE-004 Other Electrical Specifications (DCS interface, CP)"
+5. Engineering\5.4 Electrical\ELE-005 Load List
+5. Engineering\5.4 Electrical\ELE-006 Transformer Sizing Calculation
+5. Engineering\5.4 Electrical\ELE-007 Generator Sizing Calculation
+5. Engineering\5.4 Electrical\ELE-008 Cable Sizing Calculation
+5. Engineering\5.4 Electrical\ELE-009 Illumination Calculation (Indoor - Outdoor)
+5. Engineering\5.4 Electrical\ELE-010 AC UPS Sizing Calculation
+5. Engineering\5.4 Electrical\ELE-011 DC UPS Sizing Calculation
+5. Engineering\5.4 Electrical\ELE-012 Substation Sizing
+5. Engineering\5.4 Electrical\ELE-013 Single Line Diagram
+"5. Engineering\5.4 Electrical\ELE-014 Power System Study (Load Flow, Short Circuit, Transient)"
+5. Engineering\5.4 Electrical\ELE-015 Electrical Equipment List
+5. Engineering\5.4 Electrical\ELE-016 Datasheets for HV - MV Systems
+5. Engineering\5.4 Electrical\ELE-017 Datasheets for LV - DC Systems
+5. Engineering\5.4 Electrical\ELE-018 Other Electrical Datasheets
+5. Engineering\5.4 Electrical\ELE-019 Cable Schedule
+5. Engineering\5.4 Electrical\ELE-020 HVAC Equipment Room Layout
+5. Engineering\5.4 Electrical\ELE-021 Cable Routing Tray - Trench Layouts
+5. Engineering\5.4 Electrical\ELE-022 Hazardous Area Classification Drawings - Schedule
+5. Engineering\5.4 Electrical\ELE-023 Power Layouts
+5. Engineering\5.4 Electrical\ELE-024 Lighting Layouts
+5. Engineering\5.4 Electrical\ELE-025 Earthing Layouts
+5. Engineering\5.4 Electrical\ELE-026 Final BOMs - BOQs
+5. Engineering\5.4 Electrical\ELE-027 MR for Electrical Equipment
+5. Engineering\5.4 Electrical\ELE-028 MR for Bulk Materials
+5. Engineering\5.4 Electrical\ELE-029 Electrical TBE
+5. Engineering\5.4 Electrical\ELE-030 Electrical Vendor Document - Drawing Review
+5. Engineering\5.4 Electrical\ELE-031 Electrical Interconnection Diagram
+5. Engineering\5.4 Electrical\ELE-032 Relay Coordination - Relay Settings
+5. Engineering\5.4 Electrical\ELE-033 Electrical As-builts
+5. Engineering\5.5 Instrumentation & Control\INS-001 Instrumentation Design Basis
+5. Engineering\5.5 Instrumentation & Control\INS-002 Instrument Control Philosophy
+5. Engineering\5.5 Instrumentation & Control\INS-003 System Architecture Diagram
+5. Engineering\5.5 Instrumentation & Control\INS-004 Specification for Package Instruments
+5. Engineering\5.5 Instrumentation & Control\INS-005 Specification for Inline Instruments
+5. Engineering\5.5 Instrumentation & Control\INS-006 Specification for Other Instruments
+5. Engineering\5.5 Instrumentation & Control\INS-007 Instrument Index
+5. Engineering\5.5 Instrumentation & Control\INS-008 I-O List
+5. Engineering\5.5 Instrumentation & Control\INS-009 Control Room GA
+5. Engineering\5.5 Instrumentation & Control\INS-010 Fire & Gas Layout (Control Room)
+5. Engineering\5.5 Instrumentation & Control\INS-011 Datasheets for Inline Instruments
+5. Engineering\5.5 Instrumentation & Control\INS-012 Datasheets for Other Instruments
+5. Engineering\5.5 Instrumentation & Control\INS-013 Instrument Material Requisitions
+5. Engineering\5.5 Instrumentation & Control\INS-014 Instrument TBE
+5. Engineering\5.5 Instrumentation & Control\INS-015 Instrument Vendor Document - Drawing Review
+5. Engineering\5.5 Instrumentation & Control\INS-016 ESD Cause & Effect Diagrams
+5. Engineering\5.5 Instrumentation & Control\INS-017 Control Narratives
+5. Engineering\5.5 Instrumentation & Control\INS-018 Cable Block Diagram
+5. Engineering\5.5 Instrumentation & Control\INS-019 Instrument Interconnection Diagrams
+5. Engineering\5.5 Instrumentation & Control\INS-020 Hook-up Diagrams
+5. Engineering\5.5 Instrumentation & Control\INS-021 Instrument Location Plan
+5. Engineering\5.5 Instrumentation & Control\INS-022 Field Fire & Gas Layout
+"5. Engineering\5.5 Instrumentation & Control\INS-023 Instrument List, I-O List & Datasheets (Fire & Gas)"
+5. Engineering\5.5 Instrumentation & Control\INS-024 Instrument Cable Tray - Trench Layout
+5. Engineering\5.5 Instrumentation & Control\INS-025 Control Valve - Instrument Sizing & Tag Numbers
+"5. Engineering\5.5 Instrumentation & Control\INS-026 Instrument Load Requirements (UPS, DCS interface)"
+5. Engineering\5.5 Instrumentation & Control\INS-027 Instrumentation As-builts
+5. Engineering\5.6 Civil & Structural\CIV-001 Civil - Structural Design Basis
+5. Engineering\5.6 Civil & Structural\CIV-002 Specification for Topo - Underground Survey
+5. Engineering\5.6 Civil & Structural\CIV-003 Specification for Geotechnical Investigation
+5. Engineering\5.6 Civil & Structural\CIV-004 Typical - Standard Drawings
+5. Engineering\5.6 Civil & Structural\CIV-005 TBE for Topo - Underground Survey
+5. Engineering\5.6 Civil & Structural\CIV-006 TBE for Geotechnical Investigation
+5. Engineering\5.6 Civil & Structural\CIV-007 Topo - Geotechnical Survey & Reports
+5. Engineering\5.6 Civil & Structural\CIV-008 Grading Drawings
+5. Engineering\5.6 Civil & Structural\CIV-009 Civil 3D Modelling
+5. Engineering\5.6 Civil & Structural\CIV-010 Road & Fence Layouts
+5. Engineering\5.6 Civil & Structural\CIV-011 Building - Shelter GAs
+5. Engineering\5.6 Civil & Structural\CIV-012 Design Calculations (Buildings - Shelters)
+5. Engineering\5.6 Civil & Structural\CIV-013 Design Calculations (Equipment Foundations)
+"5. Engineering\5.6 Civil & Structural\CIV-014 Design Calculations (Piperack, Pipe Supports)"
+5. Engineering\5.6 Civil & Structural\CIV-015 Building Structural Drawings
+5. Engineering\5.6 Civil & Structural\CIV-016 Structural Details for Piperacks - Pipe Bridges
+5. Engineering\5.6 Civil & Structural\CIV-017 Structural Details for Pipe Supports
+5. Engineering\5.6 Civil & Structural\CIV-018 Foundation Details for Equipment
+5. Engineering\5.6 Civil & Structural\CIV-019 Foundation Details for Piperacks - Pipe Bridges
+5. Engineering\5.6 Civil & Structural\CIV-020 Foundation Details for Pipe Supports
+5. Engineering\5.6 Civil & Structural\CIV-021 Civil Layout - Drainage Layout (incl. UG Layout)
+5. Engineering\5.6 Civil & Structural\CIV-022 Civil Vendor Documents Review
+5. Engineering\5.6 Civil & Structural\CIV-023 Civil BOMs - BOQs
+5. Engineering\5.6 Civil & Structural\CIV-024 Civil TBE
+5. Engineering\5.6 Civil & Structural\CIV-025 Civil As-builts
+"5. Engineering\5.6 Civil & Structural\CIV-026 Seismic & Wind Report, Anchor Bolt Specs"
+5. Engineering\5.6 Civil & Structural\CIV-027 Civil Specifications
+5. Engineering\5.7 HSE\HSE-001 HSE Philosophy
+5. Engineering\5.7 HSE\HSE-002 HSE Reviews - Workshops
+5. Engineering\5.8 Pipeline\PLN-001 Pipeline Route Plans
+5. Engineering\5.8 Pipeline\PLN-002 Topographical Survey for Pipeline
+5. Engineering\5.8 Pipeline\PLN-003 Pipeline Alignment Sheets
+5. Engineering\5.8 Pipeline\PLN-004 Pipeline Reports
+5. Engineering\5.8 Pipeline\PLN-005 Pipeline Station Approach
+5. Engineering\5.9 Corrosion & Integrity\COR-001 Integrity Management and Assurance Plan
+5. Engineering\5.9 Corrosion & Integrity\COR-002 Corrosion Risk Assessment Study
+5. Engineering\5.9 Corrosion & Integrity\COR-003 Material Selection Report
+5. Engineering\5.9 Corrosion & Integrity\COR-004 Material Selection Diagrams (MSDs)
+5. Engineering\5.9 Corrosion & Integrity\COR-005 MR for Corrosion Risk Assessment Study & Bid Evaluation
+5. Engineering\5.9 Corrosion & Integrity\COR-006 Dead-Leg Register
+5. Engineering\5.9 Corrosion & Integrity\COR-007 Requirements for Well Casing Cathodic Protection
+5. Engineering\5.9 Corrosion & Integrity\COR-008 Fitness for Service & Remaining Life Assessment (Vessels & Piping)
+5. Engineering\5.9 Corrosion & Integrity\COR-009 Painting - Coating and Insulation Specifications
+5. Engineering\5.9 Corrosion & Integrity\COR-010 Passive Fire Protection Specifications
+5. Engineering\5.9 Corrosion & Integrity\COR-011 Inputs to EPC Scope of Work
+5. Engineering\5.1 Process\PRO-001 Process Design Basis\Check
+5. Engineering\5.1 Process\PRO-002 Process Simulation - Calculation\Check
+5. Engineering\5.1 Process\PRO-003 PFD & Heat and Mass Balance\Check
+5. Engineering\5.1 Process\PRO-004 Process Study Reports\Check
+"5. Engineering\5.1 Process\PRO-005 Operation, Control, Safeguarding & Shutdown Philosophies\Check"
+5. Engineering\5.1 Process\PRO-006 P&IDs\Check
+5. Engineering\5.1 Process\PRO-007 Design Review\Check
+5. Engineering\5.1 Process\PRO-008 Process Datasheets\Check
+5. Engineering\5.1 Process\PRO-009 Equipment List\Check
+5. Engineering\5.1 Process\PRO-010 Line List\Check
+5. Engineering\5.1 Process\PRO-011 HAZOP Workshop & Report\Check
+"5. Engineering\5.1 Process\PRO-012 Precommissioning, Commissioning & Start-up Procedures\Check"
+5. Engineering\5.1 Process\PRO-013 Operating & Maintenance Manuals\Check
+5. Engineering\5.1 Process\PRO-014 HAZOP Close-out Report\Check
+5. Engineering\5.1 Process\PRO-015 Commissioning - Start-up Support\Check
+5. Engineering\5.2 Mechanical\MEC-001 Mechanical Design Basis\Check
+5. Engineering\5.2 Mechanical\MEC-002 Mechanical Study & Reports\Check
+5. Engineering\5.2 Mechanical\MEC-003 Specifications for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-004 Datasheets for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-005 Preliminary Calculations for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-006 Equipment Layouts for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-007 Mechanical Equipment List - MTO\Check
+5. Engineering\5.2 Mechanical\MEC-008 MRs for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-009 TBE for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-010 VDRs for Mechanical Equipment & Packages\Check
+5. Engineering\5.2 Mechanical\MEC-011 HVAC Drawings\Check
+5. Engineering\5.3 Piping\PIP-001 Piping Design Basis\Check
+5. Engineering\5.3 Piping\PIP-002 Overall Plot Plan\Check
+5. Engineering\5.3 Piping\PIP-003 Piping Material Specifications\Check
+5. Engineering\5.3 Piping\PIP-004 Piping Wall Thickness Calculations\Check
+5. Engineering\5.3 Piping\PIP-005 Piping Specifications\Check
+5. Engineering\5.3 Piping\PIP-006 3D Modelling (Start)\Check
+5. Engineering\5.3 Piping\PIP-007 Routing Studies\Check
+5. Engineering\5.3 Piping\PIP-008 Unit Plot Plans\Check
+5. Engineering\5.3 Piping\PIP-009 Piping Standard Drawings - Pipe Support Standards\Check
+5. Engineering\5.3 Piping\PIP-010 Datasheets for Valves & Piping Speciality Items\Check
+5. Engineering\5.3 Piping\PIP-011 Stress Critical Line List\Check
+5. Engineering\5.3 Piping\PIP-012 3D Model Review (30%)\Check
+5. Engineering\5.3 Piping\PIP-013 Tie-in Schedule\Check
+5. Engineering\5.3 Piping\PIP-014 Stress Analysis (Preliminary)\Check
+5. Engineering\5.3 Piping\PIP-015 Updating 3D Model for Piperack - Pipe Supports\Check
+5. Engineering\5.3 Piping\PIP-016 3D Model Review (60%)\Check
+5. Engineering\5.3 Piping\PIP-017 Stress Analysis Report\Check
+5. Engineering\5.3 Piping\PIP-018 3D Model Review (90%)\Check
+5. Engineering\5.3 Piping\PIP-019 Key Plan for Piping GAs\Check
+5. Engineering\5.3 Piping\PIP-020 Piping Isometrics\Check
+5. Engineering\5.3 Piping\PIP-021 Piping GAs - Layouts\Check
+5. Engineering\5.3 Piping\PIP-022 Piping MTO (Preliminary)\Check
+5. Engineering\5.3 Piping\PIP-023 Piping Material Requisitions\Check
+5. Engineering\5.3 Piping\PIP-024 Piping MTO (Intermediate)\Check
+5. Engineering\5.3 Piping\PIP-025 Piping TBE\Check
+5. Engineering\5.3 Piping\PIP-026 Piping Vendor Drawing Review\Check
+5. Engineering\5.3 Piping\PIP-027 Piping MTO (Final)\Check
+5. Engineering\5.3 Piping\PIP-028 Piping As-builts\Check
+5. Engineering\5.4 Electrical\ELE-001 Electrical Design Basis\Check
+5. Engineering\5.4 Electrical\ELE-002 Specification for HV - MV Systems\Check
+5. Engineering\5.4 Electrical\ELE-003 Specification for LV Systems\Check
+"5. Engineering\5.4 Electrical\ELE-004 Other Electrical Specifications (DCS interface, CP)\Check"
+5. Engineering\5.4 Electrical\ELE-005 Load List\Check
+5. Engineering\5.4 Electrical\ELE-006 Transformer Sizing Calculation\Check
+5. Engineering\5.4 Electrical\ELE-007 Generator Sizing Calculation\Check
+5. Engineering\5.4 Electrical\ELE-008 Cable Sizing Calculation\Check
+5. Engineering\5.4 Electrical\ELE-009 Illumination Calculation (Indoor - Outdoor)\Check
+5. Engineering\5.4 Electrical\ELE-010 AC UPS Sizing Calculation\Check
+5. Engineering\5.4 Electrical\ELE-011 DC UPS Sizing Calculation\Check
+5. Engineering\5.4 Electrical\ELE-012 Substation Sizing\Check
+5. Engineering\5.4 Electrical\ELE-013 Single Line Diagram\Check
+"5. Engineering\5.4 Electrical\ELE-014 Power System Study (Load Flow, Short Circuit, Transient)\Check"
+5. Engineering\5.4 Electrical\ELE-015 Electrical Equipment List\Check
+5. Engineering\5.4 Electrical\ELE-016 Datasheets for HV - MV Systems\Check
+5. Engineering\5.4 Electrical\ELE-017 Datasheets for LV - DC Systems\Check
+5. Engineering\5.4 Electrical\ELE-018 Other Electrical Datasheets\Check
+5. Engineering\5.4 Electrical\ELE-019 Cable Schedule\Check
+5. Engineering\5.4 Electrical\ELE-020 HVAC Equipment Room Layout\Check
+5. Engineering\5.4 Electrical\ELE-021 Cable Routing Tray - Trench Layouts\Check
+5. Engineering\5.4 Electrical\ELE-022 Hazardous Area Classification Drawings - Schedule\Check
+5. Engineering\5.4 Electrical\ELE-023 Power Layouts\Check
+5. Engineering\5.4 Electrical\ELE-024 Lighting Layouts\Check
+5. Engineering\5.4 Electrical\ELE-025 Earthing Layouts\Check
+5. Engineering\5.4 Electrical\ELE-026 Final BOMs - BOQs\Check
+5. Engineering\5.4 Electrical\ELE-027 MR for Electrical Equipment\Check
+5. Engineering\5.4 Electrical\ELE-028 MR for Bulk Materials\Check
+5. Engineering\5.4 Electrical\ELE-029 Electrical TBE\Check
+5. Engineering\5.4 Electrical\ELE-030 Electrical Vendor Document - Drawing Review\Check
+5. Engineering\5.4 Electrical\ELE-031 Electrical Interconnection Diagram\Check
+5. Engineering\5.4 Electrical\ELE-032 Relay Coordination - Relay Settings\Check
+5. Engineering\5.4 Electrical\ELE-033 Electrical As-builts\Check
+5. Engineering\5.5 Instrumentation & Control\INS-001 Instrumentation Design Basis\Check
+5. Engineering\5.5 Instrumentation & Control\INS-002 Instrument Control Philosophy\Check
+5. Engineering\5.5 Instrumentation & Control\INS-003 System Architecture Diagram\Check
+5. Engineering\5.5 Instrumentation & Control\INS-004 Specification for Package Instruments\Check
+5. Engineering\5.5 Instrumentation & Control\INS-005 Specification for Inline Instruments\Check
+5. Engineering\5.5 Instrumentation & Control\INS-006 Specification for Other Instruments\Check
+5. Engineering\5.5 Instrumentation & Control\INS-007 Instrument Index\Check
+5. Engineering\5.5 Instrumentation & Control\INS-008 I-O List\Check
+5. Engineering\5.5 Instrumentation & Control\INS-009 Control Room GA\Check
+5. Engineering\5.5 Instrumentation & Control\INS-010 Fire & Gas Layout (Control Room)\Check
+5. Engineering\5.5 Instrumentation & Control\INS-011 Datasheets for Inline Instruments\Check
+5. Engineering\5.5 Instrumentation & Control\INS-012 Datasheets for Other Instruments\Check
+5. Engineering\5.5 Instrumentation & Control\INS-013 Instrument Material Requisitions\Check
+5. Engineering\5.5 Instrumentation & Control\INS-014 Instrument TBE\Check
+5. Engineering\5.5 Instrumentation & Control\INS-015 Instrument Vendor Document - Drawing Review\Check
+5. Engineering\5.5 Instrumentation & Control\INS-016 ESD Cause & Effect Diagrams\Check
+5. Engineering\5.5 Instrumentation & Control\INS-017 Control Narratives\Check
+5. Engineering\5.5 Instrumentation & Control\INS-018 Cable Block Diagram\Check
+5. Engineering\5.5 Instrumentation & Control\INS-019 Instrument Interconnection Diagrams\Check
+5. Engineering\5.5 Instrumentation & Control\INS-020 Hook-up Diagrams\Check
+5. Engineering\5.5 Instrumentation & Control\INS-021 Instrument Location Plan\Check
+5. Engineering\5.5 Instrumentation & Control\INS-022 Field Fire & Gas Layout\Check
+"5. Engineering\5.5 Instrumentation & Control\INS-023 Instrument List, I-O List & Datasheets (Fire & Gas)\Check"
+5. Engineering\5.5 Instrumentation & Control\INS-024 Instrument Cable Tray - Trench Layout\Check
+5. Engineering\5.5 Instrumentation & Control\INS-025 Control Valve - Instrument Sizing & Tag Numbers\Check
+"5. Engineering\5.5 Instrumentation & Control\INS-026 Instrument Load Requirements (UPS, DCS interface)\Check"
+5. Engineering\5.5 Instrumentation & Control\INS-027 Instrumentation As-builts\Check
+5. Engineering\5.6 Civil & Structural\CIV-001 Civil - Structural Design Basis\Check
+5. Engineering\5.6 Civil & Structural\CIV-002 Specification for Topo - Underground Survey\Check
+5. Engineering\5.6 Civil & Structural\CIV-003 Specification for Geotechnical Investigation\Check
+5. Engineering\5.6 Civil & Structural\CIV-004 Typical - Standard Drawings\Check
+5. Engineering\5.6 Civil & Structural\CIV-005 TBE for Topo - Underground Survey\Check
+5. Engineering\5.6 Civil & Structural\CIV-006 TBE for Geotechnical Investigation\Check
+5. Engineering\5.6 Civil & Structural\CIV-007 Topo - Geotechnical Survey & Reports\Check
+5. Engineering\5.6 Civil & Structural\CIV-008 Grading Drawings\Check
+5. Engineering\5.6 Civil & Structural\CIV-009 Civil 3D Modelling\Check
+5. Engineering\5.6 Civil & Structural\CIV-010 Road & Fence Layouts\Check
+5. Engineering\5.6 Civil & Structural\CIV-011 Building - Shelter GAs\Check
+5. Engineering\5.6 Civil & Structural\CIV-012 Design Calculations (Buildings - Shelters)\Check
+5. Engineering\5.6 Civil & Structural\CIV-013 Design Calculations (Equipment Foundations)\Check
+"5. Engineering\5.6 Civil & Structural\CIV-014 Design Calculations (Piperack, Pipe Supports)\Check"
+5. Engineering\5.6 Civil & Structural\CIV-015 Building Structural Drawings\Check
+5. Engineering\5.6 Civil & Structural\CIV-016 Structural Details for Piperacks - Pipe Bridges\Check
+5. Engineering\5.6 Civil & Structural\CIV-017 Structural Details for Pipe Supports\Check
+5. Engineering\5.6 Civil & Structural\CIV-018 Foundation Details for Equipment\Check
+5. Engineering\5.6 Civil & Structural\CIV-019 Foundation Details for Piperacks - Pipe Bridges\Check
+5. Engineering\5.6 Civil & Structural\CIV-020 Foundation Details for Pipe Supports\Check
+5. Engineering\5.6 Civil & Structural\CIV-021 Civil Layout - Drainage Layout (incl. UG Layout)\Check
+5. Engineering\5.6 Civil & Structural\CIV-022 Civil Vendor Documents Review\Check
+5. Engineering\5.6 Civil & Structural\CIV-023 Civil BOMs - BOQs\Check
+5. Engineering\5.6 Civil & Structural\CIV-024 Civil TBE\Check
+5. Engineering\5.6 Civil & Structural\CIV-025 Civil As-builts\Check
+"5. Engineering\5.6 Civil & Structural\CIV-026 Seismic & Wind Report, Anchor Bolt Specs\Check"
+5. Engineering\5.6 Civil & Structural\CIV-027 Civil Specifications\Check
+5. Engineering\5.7 HSE\HSE-001 HSE Philosophy\Check
+5. Engineering\5.7 HSE\HSE-002 HSE Reviews - Workshops\Check
+5. Engineering\5.8 Pipeline\PLN-001 Pipeline Route Plans\Check
+5. Engineering\5.8 Pipeline\PLN-002 Topographical Survey for Pipeline\Check
+5. Engineering\5.8 Pipeline\PLN-003 Pipeline Alignment Sheets\Check
+5. Engineering\5.8 Pipeline\PLN-004 Pipeline Reports\Check
+5. Engineering\5.8 Pipeline\PLN-005 Pipeline Station Approach\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-001 Integrity Management and Assurance Plan\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-002 Corrosion Risk Assessment Study\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-003 Material Selection Report\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-004 Material Selection Diagrams (MSDs)\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-005 MR for Corrosion Risk Assessment Study & Bid Evaluation\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-006 Dead-Leg Register\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-007 Requirements for Well Casing Cathodic Protection\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-008 Fitness for Service & Remaining Life Assessment (Vessels & Piping)\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-009 Painting - Coating and Insulation Specifications\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-010 Passive Fire Protection Specifications\Check
+5. Engineering\5.9 Corrosion & Integrity\COR-011 Inputs to EPC Scope of Work\Check
+2. Project Management\Logs
+2. Project Management\Meetings (MoM)
+2. Project Management\Reports
+2. Project Management\Schedule
+2. Project Management\Organisation & RACI
+2. Project Management\Templates
+3. Correspondence\Incoming
+3. Correspondence\Outgoing
+3. Correspondence\TQ-RFI
+7. Quality\Squad Checks
+7. Quality\Audits & NCRs
+7. Quality\Lessons Learned
+8. Deliverables & Transmittals\Transmittals
+8. Deliverables & Transmittals\Client Comments (CRS)
+8. Deliverables & Transmittals\5.1 Process
+8. Deliverables & Transmittals\5.2 Mechanical
+8. Deliverables & Transmittals\5.3 Piping
+8. Deliverables & Transmittals\5.4 Electrical
+8. Deliverables & Transmittals\5.5 Instrumentation & Control
+8. Deliverables & Transmittals\5.6 Civil & Structural
+8. Deliverables & Transmittals\5.7 HSE
+8. Deliverables & Transmittals\5.8 Pipeline
+8. Deliverables & Transmittals\5.9 Corrosion & Integrity

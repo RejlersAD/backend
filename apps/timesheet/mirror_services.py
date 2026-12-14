@@ -1176,12 +1176,63 @@ def _manual_daily_rows(day: dt.date) -> list[dict]:
     return rows
 
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Active-employee roster filter
+# ─────────────────────────────────────────────────────────────────────────────
+# Attendance screens show only people who are current employees in the HR
+# master (EmployeeMaster, the single employee table). Biometric punches from
+# visitors, contractors, cleaners and exited / suspended / duplicate records
+# are left out. Set ATTENDANCE_ACTIVE_EMPLOYEES_ONLY=0 to show every punch.
+import os as _os
+
+_ACTIVE_EMPLOYMENT_STATUSES = ('active', 'probation', 'notice_period')
+
+
+def _active_only_enabled() -> bool:
+    return _os.environ.get('ATTENDANCE_ACTIVE_EMPLOYEES_ONLY', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _filter_active_employees(rows: list[dict]) -> list[dict]:
+    if not _active_only_enabled() or not rows:
+        return rows
+    try:
+        from apps.hr_core.models import EmployeeMaster
+        masters = EmployeeMaster.objects.filter(
+            employment_status__in=_ACTIVE_EMPLOYMENT_STATUSES,
+        ).values_list('employee_number', 'employee_code', 'email', 'user__email')
+    except Exception:
+        return rows  # never hide attendance because the HR lookup failed
+    codes, emails = set(), set()
+    for number, code, email, user_email in masters:
+        for c in (number, code):
+            if c:
+                codes.add(_norm_emp_code(c))
+        for e in (email, user_email):
+            if e:
+                emails.add(_norm_emp_email(e))
+    if not codes and not emails:
+        return rows
+
+    def is_active(row: dict) -> bool:
+        if _norm_emp_code(row.get('employee_code') or '') in codes:
+            return True
+        for key in ('radai_email', 'email', 'office_email'):
+            value = row.get(key)
+            if value and _norm_emp_email(value) in emails:
+                return True
+        return False
+
+    return [row for row in rows if is_active(row)]
+
+
 def daily_report(date: Optional[str] = None) -> dict:
     day = _parse_date(date, _attendance_today())
 
     if ts_config.INPUT_MODE == 'manual':
         rows = _manual_daily_rows(day)
         rows = _enrich_with_rad_users(rows)
+        rows = _filter_active_employees(rows)
         rows.sort(key=lambda r: r.get('radai_full_name') or r.get('name') or '')
         return {'date': day.isoformat(), 'rows': rows, 'variant': 'manual', 'hours_mode': 'manual'}
 
@@ -1197,6 +1248,7 @@ def daily_report(date: Optional[str] = None) -> dict:
         if ts_config.INPUT_MODE == 'hybrid':
             rows = _manual_daily_rows(day)
             rows = _enrich_with_rad_users(rows)
+            rows = _filter_active_employees(rows)
             rows.sort(key=lambda r: r.get('radai_full_name') or r.get('name') or '')
             return {
                 'date': day.isoformat(), 'rows': rows, 'variant': 'hybrid',
@@ -1265,6 +1317,7 @@ def daily_report(date: Optional[str] = None) -> dict:
     rows = _enrich_from_user_master_mirror(rows)
     rows = _enrich_with_rad_users(rows)
     rows = _backfill_email_from_matrix_name(rows)
+    rows = _filter_active_employees(rows)
     rows.sort(key=_daily_first_in_sort_key)
     return {
         'date': day.isoformat(),
@@ -1421,6 +1474,7 @@ def monthly_report(year: Optional[int] = None, month: Optional[int] = None) -> d
     rows = _enrich_from_user_master_mirror(rows)
     rows = _enrich_with_rad_users(rows)
     rows = _backfill_email_from_matrix_name(rows)
+    rows = _filter_active_employees(rows)
     rows.sort(key=lambda x: (x.get('radai_full_name') or x.get('name') or ''))
     return {
         'year': y,

@@ -20,7 +20,7 @@ from apps.rbac.permissions import IsAdmin
 from apps.rbac.utils import create_audit_log
 from .ai_credential_models import AIProviderConfiguration, AIProviderCredential
 from .ai_credentials import (
-    AICredentialUnavailable, PROVIDERS, TestCredential, configuration_metadata, decrypt_api_key,
+    AICredentialUnavailable, KEY_PROVIDERS, PROVIDERS, TestCredential, configuration_metadata, decrypt_api_key,
     encrypt_api_key, encryption_ready,
 )
 from .ai_credential_probes import FAILURE_REASONS, probe_credential
@@ -81,7 +81,8 @@ class ModelField(StrictText):
 
     def to_internal_value(self, value):
         value = super().to_internal_value(value)
-        if value and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]*', value):
+        # Slashes are allowed for gateway ids such as meta-llama/llama-3.3-70b-instruct:free; URLs are not.
+        if value and (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', value) or '//' in value):
             raise ValidationError('Enter a provider model identifier, without URLs or spaces.')
         return value
 
@@ -108,7 +109,7 @@ class RevisionField(serializers.IntegerField):
 
 
 class CreateInput(StrictInput):
-    provider = serializers.ChoiceField(choices=PROVIDERS, error_messages={'invalid_choice': 'Choose a supported provider.'})
+    provider = serializers.ChoiceField(choices=KEY_PROVIDERS, error_messages={'invalid_choice': 'Choose a supported provider.'})
     label = StrictText(max_length=120)
     api_key = KeyField()
     enabled = serializers.BooleanField(default=True)
@@ -161,13 +162,13 @@ def overview():
     configurations = {row.provider: row for row in AIProviderConfiguration.objects.select_related('selected_credential')}
     return {
         'encryption_ready': encryption_ready(),
-        'providers': [configuration_metadata(provider, configurations.get(provider)) for provider in PROVIDERS],
+        'providers': [configuration_metadata(provider, configurations.get(provider)) for provider in KEY_PROVIDERS],
         'credentials': [_public_key(row, configurations) for row in AIProviderCredential.objects.all()],
     }
 
 
 def _provider_lock(provider, expected, *, create=False, actor=None):
-    if provider not in PROVIDERS:
+    if provider not in KEY_PROVIDERS:
         raise NotFound('This AI provider is not supported.')
     row = AIProviderConfiguration.objects.select_for_update().filter(provider=provider).first()
     if (row.revision if row else 0) != expected:

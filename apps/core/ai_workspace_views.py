@@ -69,24 +69,50 @@ def chat_models(user=None, with_restriction=False):
     cloud_models.extend(extra_cloud_chat_models())
     enabled = cloud_models + enabled
     # Team & Enterprise: an organization's approved-model list narrows what members can use.
-    from apps.enterprise.enforcement import filter_chat_models
-    enabled, restricted = filter_chat_models(user, enabled)
+    enabled, restricted = approved_chat_models(user, enabled)
     if len(enabled) > 1:  # with a choice, RADAI can pick and fall back by itself
         enabled.insert(0, dict(AUTO_MODEL))
     return (enabled, restricted) if with_restriction else enabled
 
 
+def approved_chat_models(user, configured):
+    """(models, restricted): one row per provider that the organization's approved-model list allows.
+
+    The list may approve a newer model than the provider's configured one (the settings page offers both). Then
+    that approved model stands in for the provider, instead of the whole provider disappearing from chat.
+    """
+    from apps.enterprise.enforcement import filter_chat_models
+    kept, restricted = filter_chat_models(user, configured)
+    if not restricted:
+        return kept, False
+    from .ai_model_catalog import latest_chat_models
+    rows = []
+    for row in configured:
+        if row in kept:
+            rows.append(row)
+            continue
+        newest = [{key: item[key] for key in ('provider', 'model_id', 'label')} for item in latest_chat_models([row])]
+        rows += filter_chat_models(user, newest)[0][:1]
+    return rows, True
+
+
 AUTO_MODEL = {'provider': 'auto', 'model_id': 'auto', 'label': 'Auto (RADAI picks)'}
 
 
-def offered_chat_models(user, real):
+def workspace_keys(workspace):
+    """{provider: key} restricted to the enterprise project this AI project is linked to (usually none)."""
+    from apps.ai_budget import hooks as ai_budget
+    return ai_budget.dedicated_keys(workspace.enterprise_project) if workspace and workspace.enterprise_project_id else {}
+
+
+def offered_chat_models(user, real, keys=None):
     """Every ready provider's newest chat models (Claude Opus/Sonnet/Haiku, GPT, Gemini...), so people
     can pick a platform and then a model. Self-hosted rows are kept; the organization's approved-model
     policy still applies."""
     from apps.enterprise.enforcement import filter_chat_models
     from .ai_model_catalog import CLOUD_PROVIDERS, latest_chat_models
     rows = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': row['label']}
-            for row in latest_chat_models(real)]
+            for row in (latest_chat_models(real, keys) if keys else latest_chat_models(real))]
     rows += [row for row in real if row['provider'] not in CLOUD_PROVIDERS]
     return filter_chat_models(user, rows)[0]
 
@@ -94,6 +120,20 @@ def offered_chat_models(user, real):
 def merge_models(first, extra):
     seen = {(row['provider'], row['model_id']) for row in first}
     return list(first) + [row for row in extra if (row['provider'], row['model_id']) not in seen]
+
+
+def free_fallback_rows(user, real):
+    """Free sources (Groq, OpenRouter, Gemini free tier, local Ollama) every chat may fall back to after its paid
+    models fail, so people keep getting answers. Soft-coded: setting RADAI_FREE_FALLBACK (default on);
+    RADAI_FREE_FALLBACK_PROJECTS (default on) covers project chats, which send project document extracts.
+    The organization's approved-model policy still applies."""
+    from django.conf import settings
+    from apps.enterprise.enforcement import filter_chat_models
+    from .ai_free_chat import free_rows
+    if not getattr(settings, 'RADAI_FREE_FALLBACK', True):
+        return []
+    rows, _policy = filter_chat_models(user, free_rows(real))
+    return rows
 
 
 def conversation_models(user, workspace=None):
@@ -122,10 +162,14 @@ def conversation_models(user, workspace=None):
     chosen = [{'provider': row['provider'], 'model_id': row['model_id'], 'label': model_label(row['provider'], row['model_id'])}
               for row in (workspace.chat_models or []) if isinstance(row, dict) and row.get('provider') in ready]
     chosen, policy = filter_chat_models(user, chosen)
+    from django.conf import settings
+    # Last resort after the project's models: the free sources (not in the menu; see free_fallback_rows).
+    spare = free_fallback_rows(user, real) if getattr(settings, 'RADAI_FREE_FALLBACK_PROJECTS', True) else []
     if not chosen:  # nothing the owner picked is usable right now: keep the organization's models
-        return merge_models(base, offered_chat_models(user, real)), real, restricted or policy
+        return (merge_models(base, offered_chat_models(user, real, workspace_keys(workspace))),
+                merge_models(real, spare), restricted or policy)
     chosen.sort(key=lambda row: row['model_id'] != workspace.default_chat_model)
-    return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), chosen, restricted or policy
+    return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), merge_models(chosen, spare), restricted or policy
 # Provider id in the model list -> engine name in radai_chat.answer_question.
 CHAT_ENGINES = {'anthropic': 'claude', 'openai': 'openai', 'gemini': 'gemini', 'ollama': 'ollama'}
 
@@ -159,13 +203,16 @@ def chat_candidates(models, provider, model_id, web_search=False):
         # Free sources in rotation, then paid Gemini Flash only when every free one has failed.
         from .ai_free_chat import rotated
         return rotated(free) + [row for row in real if row['provider'] == 'gemini'][:1]
+    # Free sources in the pool come last, after every paid model (never with web search, which needs Claude).
+    from .ai_free_chat import rotated
+    spare = [] if web_search else rotated(free)
     if provider in ('auto', 'free'):
-        return real
+        return real + spare
     chosen = [row for row in real if row['provider'] == provider and row['model_id'] == model_id]
     if not chosen and provider in CHAT_ENGINES and model_id:
         # A newer model picked from the menu: try it first, then the configured models as fallback.
         chosen = [{'provider': provider, 'model_id': model_id}]
-    return chosen + [row for row in real if row not in chosen]
+    return chosen + [row for row in real if row not in chosen] + spare
 
 
 # Provider availability (soft-coded): a provider that reports it is out of credit, or rate-limits, is skipped
@@ -284,7 +331,7 @@ class AIWorkspaceModelsView(APIView):
                          'default_model': models[0]['model_id'] if models else None,
                          'scope': 'project' if workspace else 'general',
                          'project_choice': bool(workspace and workspace.chat_models),
-                         'web_search': web_search_status(request.user, pool)})
+                         'web_search': web_search_status(request.user, pool, workspace)})
 
 
 def whole_number(value, field):
@@ -299,9 +346,18 @@ class AIChatModelCatalogView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        from .ai_model_catalog import latest_chat_models
+        from .ai_model_catalog import latest_chat_models, provider_status
         real = [row for row in chat_models(request.user) if row['provider'] != 'auto']
-        return Response({'models': latest_chat_models(real)})
+        keys = {}
+        if request.query_params.get('project'):  # a project with its own key lists what that key can use
+            keys = workspace_keys(workspace_for(request.user, whole_number(request.query_params['project'], 'project'))[0])
+        catalog = latest_chat_models(real, keys)
+        try:
+            from apps.ai_budget.permissions import is_platform_admin
+            can_manage = is_platform_admin(request.user)
+        except Exception:  # noqa: BLE001 - optional app
+            can_manage = bool(request.user.is_superuser)
+        return Response({'models': catalog, 'providers': provider_status(catalog, keys), 'can_manage_keys': can_manage})
 
 
 class AIWorkspaceUsageView(APIView):
@@ -328,33 +384,126 @@ class AIWorkspaceUsageView(APIView):
         return Response(data)
 
 
-def web_search_status(user, models):
-    """Whether this user may turn on web search, and why not when they can't."""
-    from apps.enterprise.enforcement import web_search_allowed
+def web_search_status(user, models, workspace=None):
+    """Whether this user may turn on web search, and why not (code + reason) when they can't."""
+    from apps.enterprise.enforcement import web_search_allowed, web_search_blocker
     if not web_search_allowed(user):
-        return {'allowed': False, 'reason': 'Web search is off for your organization. An admin can turn it on in Teams & Governance.'}
+        code, reason = web_search_blocker(user)
+        return {'allowed': False, 'code': code, 'reason': reason}
     if not any(row['provider'] == 'anthropic' for row in models):
-        return {'allowed': False, 'reason': 'Web search needs a Claude model, and none is configured.'}
-    return {'allowed': True, 'reason': '', 'providers': ['anthropic']}
+        everything, restricted = chat_models(user, with_restriction=True)
+        if workspace and any(row['provider'] == 'anthropic' for row in everything):
+            return {'allowed': False, 'code': 'project_models', 'reason':
+                    "Web search needs a Claude model, and this project's models don't include one. The project owner can add Claude."}
+        if restricted:
+            return {'allowed': False, 'code': 'approved_models', 'reason':
+                    "Web search needs a Claude model. Check that Claude is set up and on your organization's approved AI models."}
+        return {'allowed': False, 'code': 'no_claude', 'reason':
+                'Web search needs a Claude model, and none is configured. An administrator can add a Claude key in AI API keys.'}
+    state = provider_cooldown('anthropic') if not workspace_keys(workspace).get('anthropic') else None
+    notice = (f"Claude did not answer last time: {UNAVAILABLE_LABELS.get(state['reason'], 'Unavailable').lower()}. "
+              'Web search may fail until that is fixed.') if state else ''
+    return {'allowed': True, 'code': '', 'reason': '', 'notice': notice, 'providers': ['anthropic']}
+
+
+# Project team roles (core.ProjectMember) that only read in a linked AI project.
+TEAM_READ_ONLY_ROLES = ('viewer', 'reviewer')
+
+
+def linked_team_role(user, workspace):
+    """The person's role on the enterprise project this AI project is linked to, or None.
+
+    The enterprise project's owner counts as its Project Manager. A person with several team rows who is
+    Project Manager on any of them is the Project Manager.
+    """
+    project = workspace.enterprise_project if workspace.enterprise_project_id else None
+    if not project or project.is_deleted or not user or not user.is_active:
+        return None
+    if project.owner_id == user.pk:
+        return 'project_manager'
+    roles = set(project.memberships.filter(user=user, is_active=True).values_list('role', flat=True))
+    if 'project_manager' in roles:
+        return 'project_manager'
+    return next(iter(sorted(roles)), None)
 
 
 def role_for(user, workspace):
-    if workspace.owner_id == user.pk:
-        return 'owner'
-    if workspace.visibility != 'shared':
+    """Who may open an AI project, and at what level.
+
+    - The Project Manager of the linked enterprise project manages it like its owner: they add and remove people.
+    - The creator keeps owner rights only while they hold RADAI Intelligence access (Super Administrator or the
+      RADAI Intelligence Project Manager role).
+    - Everyone else needs the project: a place on the linked project's team, or an accepted invitation from the
+      owner or Project Manager. That gives access to this project only; RBAC access is not needed for it.
+    """
+    if not user or not user.is_active:
         return None
-    role = AIWorkspaceMember.objects.filter(workspace=workspace, user=user, status='active').values_list(
-        'role', flat=True).first()
-    return role if role and module_allowed(user) else None
+    team = linked_team_role(user, workspace)
+    if team == 'project_manager':
+        return 'owner'
+    if workspace.owner_id == user.pk:
+        return 'owner' if module_allowed(user) else None
+    roles = set()
+    if team:
+        roles.add('viewer' if team in TEAM_READ_ONLY_ROLES else 'editor')
+    if workspace.visibility == 'shared':
+        member = AIWorkspaceMember.objects.filter(workspace=workspace, user=user, status='active').values_list(
+            'role', flat=True).first()
+        if member:
+            roles.add(member)
+    return 'editor' if 'editor' in roles else ('viewer' if roles else None)
+
+
+def candidate_workspaces(user):
+    """AI projects the person might open (role_for makes the final decision)."""
+    return AIWorkspace.objects.filter(archived_at__isnull=True).filter(
+        Q(owner=user) | Q(visibility='shared', members__user=user, members__status='active')
+        | Q(enterprise_project__owner=user, enterprise_project__is_deleted=False)
+        | Q(enterprise_project__memberships__user=user, enterprise_project__memberships__is_active=True,
+            enterprise_project__is_deleted=False)).distinct()
+
+
+def accessible_workspace_ids(user):
+    return [row.pk for row in candidate_workspaces(user).select_related('enterprise_project')
+            if role_for(user, row)]
 
 
 RADAI_MODULE = 'radai_intelligence'
 
 
 def module_allowed(user):
-    """RBAC: the person's roles include the RADAI Intelligence module."""
+    """RBAC: full RADAI Intelligence (general chat, new AI projects). Super Administrators always have it;
+    others need a role with the RADAI Intelligence module (the RADAI Intelligence Project Manager role)."""
     from apps.rbac.utils import check_module_access
-    return bool(user and user.is_active and check_module_access(user, RADAI_MODULE))
+    return bool(user and user.is_active and (user.is_superuser or check_module_access(user, RADAI_MODULE)))
+
+
+def require_full_access(user):
+    if not module_allowed(user):
+        raise PermissionDenied('General chat and new AI projects need RADAI Intelligence access. '
+                               'Ask a Super Administrator, or ask your Project Manager to add you to a project.')
+
+
+def access_payload(user, project_count=None):
+    """What the person can use in RADAI Intelligence (drives the menu item and the page)."""
+    full = module_allowed(user)
+    if project_count is None:
+        project_count = len(accessible_workspace_ids(user))
+    return {'full': full, 'general_chat': full, 'create_projects': full, 'project_count': project_count,
+            'visible': bool(full or project_count)}
+
+
+class AIWorkspaceAccessView(APIView):
+    """Whether RADAI Intelligence is open to the signed-in person, and how far."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(access_payload(request.user))
+
+
+def member_can_join(user):
+    """A person invited by the owner or Project Manager may join: the project itself is the grant."""
+    return bool(user and user.is_active)
 
 
 def workspace_for(user, workspace_id, *, minimum='viewer'):
@@ -441,12 +590,14 @@ class AIWorkspaceListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        rows = AIWorkspace.objects.filter(archived_at__isnull=True).filter(
-            Q(owner=request.user) | Q(visibility='shared', members__user=request.user, members__status='active')).distinct().order_by('-updated_at', '-pk')
-        rows = project_list_stats(rows, request.user)
-        return Response({'results': [project_payload(row, request.user) for row in rows[:100]]})
+        rows = candidate_workspaces(request.user).order_by('-updated_at', '-pk')
+        rows = project_list_stats(rows, request.user).select_related('enterprise_project')
+        results = [payload for payload in (project_payload(row, request.user) for row in rows[:200])
+                   if payload['role']][:100]
+        return Response({'results': results, 'access': access_payload(request.user, len(results))})
 
     def post(self, request):
+        require_full_access(request.user)
         name = text_field(request.data, 'name', 160)
         if not name:
             raise ValidationError({'name': 'Name is required.'})
@@ -540,8 +691,17 @@ class AIWorkspaceMembersView(APIView):
             members = members.filter(status='active')
         rows.extend({'user_id': row.user_id, 'email': row.user.email, 'role': row.role, 'status': row.status,
                      'invited_at': row.invited_at.isoformat() if row.invited_at else None,
-                     'rbac_access': module_allowed(row.user)} for row in members)
-        return Response({'results': rows})
+                     'rbac_access': member_can_join(row.user), '_user': row.user} for row in members)
+        # Linked project: what each person can open there (Files, Register). The owner sees it for everyone,
+        # others only for themselves. Nothing is granted here.
+        from .ai_project_link import can_manage_team, project_access
+        mine = project_access(request.user, workspace)
+        for row in rows:
+            person = row.pop('_user', None) or workspace.owner
+            if role == 'owner' or person.pk == request.user.pk:
+                row['project_access'] = project_access(person, workspace)
+        return Response({'results': rows, 'project_access': mine,
+                         'can_add_to_team': role == 'owner' and can_manage_team(request.user, workspace)})
 
     def post(self, request, workspace_id):
         workspace, _ = workspace_for(request.user, workspace_id, minimum='owner')
@@ -577,12 +737,69 @@ class AIWorkspaceMembersView(APIView):
                   {'member_user_id': user.pk, 'role': role, 'invitation': member.status == 'invited'})
             if created:
                 transaction.on_commit(lambda: notify_invitation(member.pk))
-        rbac = module_allowed(user)
         return Response({'user_id': member.user_id, 'email': user.email, 'role': role, 'status': member.status,
-                         'rbac_access': rbac,
-                         'warning': '' if rbac else (f'{user.email} has no RADAI Intelligence access in RBAC yet. They can '
-                                                     'accept the invitation once an administrator grants it in Roles & Access.')},
+                         'rbac_access': member_can_join(user), 'warning': ''},
                         status=201 if created else 200)
+
+
+def join_project_team(workspace, member, actor):
+    """Add an AI project member to the linked enterprise project's team, so its Project Files (read and upload) and
+    register open for them. Only when `actor` may change that team (owner, project manager, authorized administrator):
+    otherwise nothing happens and the Members tab offers it to someone who may. Editors join as Engineer, viewers as
+    Viewer. Returns the team role, or '' when nothing was added."""
+    from rest_framework.exceptions import PermissionDenied as Denied
+    from .project_assignment_policy import require_membership_change
+    from .project_models import ProjectMember
+    project = workspace.enterprise_project if workspace.enterprise_project_id else None
+    if not project or project.is_deleted or not actor:
+        return ''
+    if project.owner_id == member.user_id:
+        return 'owner'
+    current = ProjectMember.objects.select_for_update().filter(project=project, user=member.user).first()
+    if current and current.is_active:
+        return current.role
+    role = 'engineer' if member.role == 'editor' else 'viewer'
+    try:
+        require_membership_change(actor, project, member.user, role, current)
+    except Denied:
+        return ''
+    if current:
+        current.role, current.is_active = role, True
+        current.save(update_fields=['role', 'is_active'])
+    else:
+        ProjectMember.objects.create(project=project, user=member.user, role=role)
+    audit(actor, 'update', workspace, {'project_team_added': member.user_id, 'enterprise_project_id': project.pk,
+                                       'team_role': role})
+    return role
+
+
+class AIWorkspaceMemberProjectTeamView(APIView):
+    """Owner: add an AI project member to the linked enterprise project's team, so Project Files and the register
+    open for them. Allowed only to people who may change that project's team anyway (owner, project manager,
+    authorized administrator); editors join as Engineer, viewers as Viewer. Module rights stay in Roles & Access."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, workspace_id, user_id):
+        from .ai_project_link import project_access
+        from .project_assignment_policy import require_membership_change
+        from .project_models import ProjectMember
+        workspace, _ = workspace_for(request.user, workspace_id, minimum='owner')
+        project = workspace.enterprise_project if workspace.enterprise_project_id else None
+        if not project or project.is_deleted:
+            raise ValidationError({'detail': 'Link this AI project to a RADAI project first (Connections).'})
+        member = workspace.members.select_related('user').filter(user_id=user_id, status__in=('active', 'invited')).first()
+        if not member:
+            raise ValidationError({'detail': 'Only people on this AI project can be added to its project team.'})
+        role = 'engineer' if member.role == 'editor' else 'viewer'
+        with transaction.atomic():
+            current = ProjectMember.objects.select_for_update().filter(project=project, user=member.user).first()
+            if current and current.is_active:
+                return Response({'user_id': member.user_id, 'team_role': current.role,
+                                 'project_access': project_access(member.user, workspace)})
+            require_membership_change(request.user, project, member.user, role, current)  # says why when refused
+            role = join_project_team(workspace, member, request.user)
+        return Response({'user_id': member.user_id, 'team_role': role, 'project_access': project_access(member.user, workspace)},
+                        status=201)
 
 
 class AIWorkspaceMemberDetailView(APIView):
@@ -626,7 +843,7 @@ def invitation_payload(member):
         'created_at': (member.invited_at or member.created_at).isoformat(),
         'department': workspace.folder,
         'access': ROLE_ACCESS.get(member.role, []),
-        'rbac_access': module_allowed(member.user),
+        'rbac_access': member_can_join(member.user),
         'project': {
             'id': workspace.pk, 'name': workspace.name, 'description': workspace.description,
             'folder': workspace.folder, 'visibility': workspace.visibility,
@@ -665,8 +882,6 @@ def notify_invitation(member_id):
         lines.append(workspace.description[:300])
     lines.append(f"Owner: {details['owner_name']} - {details['members']} member(s), {details['documents']} knowledge file(s).")
     lines.append('Open Approvals to review the project details and accept or decline.')
-    if not module_allowed(member.user):
-        lines.append('You need RADAI Intelligence access in RBAC before you can accept; ask an administrator.')
     notify(member.user, sender=member.added_by, title=f'Project invitation: {workspace.name}', message='\n'.join(lines),
            category='APPROVAL', priority='HIGH', send_email=True, action_url='/approvals',
            action_label='Review invitation',
@@ -701,12 +916,12 @@ class AIWorkspaceInvitationDecisionView(APIView):
                 raise NotFound('This invitation is no longer pending.')
             workspace = member.workspace
             if decision == 'accept':
-                if not module_allowed(request.user):
-                    raise PermissionDenied('You need RADAI Intelligence access in RBAC to join this project. '
-                                           'Ask an administrator to grant it in Roles & Access, then accept again.')
                 member.status, member.responded_at = 'active', timezone.now()
                 member.save(update_fields=['status', 'responded_at'])
                 audit(request.user, 'update', workspace, {'member_user_id': request.user.pk, 'invitation': 'accepted'})
+                # By default new members get the linked project's Files (read and upload): join its team on the
+                # inviter's authority, when the inviter may change that team.
+                join_project_team(workspace, member, member.added_by or workspace.owner)
                 message = f'{person_name(request.user)} accepted your invitation to "{workspace.name}" as {member.role}.'
             else:
                 reason = str(request.data.get('reason') or request.data.get('note') or '').strip()[:500]
@@ -825,11 +1040,18 @@ class AIWorkspaceKnowledgeView(APIView):
         term = request.query_params.get('q', '').strip()
         if term:
             rows = rows.filter(name__icontains=term)
+        from .ai_project_files import knowledge_folder
+        folder = knowledge_folder(request.user, workspace)
         return Response({'results': [document_payload(row) for row in rows.order_by('-created_at', '-pk')[:100]],
-                         'can_edit': role in ('owner', 'editor')})
+                         'can_edit': role in ('owner', 'editor'), 'project_folder': folder})
 
     def post(self, request, workspace_id):
         workspace, _ = workspace_for(request.user, workspace_id, minimum='editor')
+        from .ai_project_files import knowledge_folder
+        if knowledge_folder(request.user, workspace):
+            # One copy of each document: a project with a project folder keeps its knowledge there ("Use in chat").
+            raise ValidationError({'file': 'This project keeps its knowledge in the project folder. Upload it in Knowledge '
+                                           'or Files; it is saved to the project folder and used in chat.'})
         uploaded = request.FILES.get('file')
         if not uploaded:
             raise ValidationError({'file': 'Choose a document.'})
@@ -953,6 +1175,11 @@ def attachment_citation_rows(attachments, question, limit=5, excerpt_chars=1200)
                   for attachment, pages in representative if index < len(pages)]
     else:
         ranked.sort(key=lambda item: (-item[0], item[1].pk, item[2].get('location', '')))
+    if not ranked and not page_request:
+        # Drawings rarely contain the words of the question ("extract the line list"): use their first pages.
+        depth = max((len(attachment.extracted_pages) for attachment in attachments), default=0)
+        ranked = [(0, attachment, attachment.extracted_pages[index]) for index in range(min(depth, limit))
+                  for attachment in attachments if index < len(attachment.extracted_pages)]
     return [{'source_id': f'attachment-{attachment.pk}', 'document': attachment.name,
              'revision': None, 'location': page['location'], 'approval': 'user upload',
              'sha256': attachment.sha256, 'excerpt': str(page['text'])[:excerpt_chars]}
@@ -1006,10 +1233,10 @@ def recent_conversation_rows(user, term='', limit=50):
     from django.db.models import Count, IntegerField, OuterRef, Subquery
     from django.db.models.functions import Coalesce
     from .ai_workspace_models import AIWorkspaceAttachment
-    open_projects = AIWorkspace.objects.filter(archived_at__isnull=True).filter(
-        Q(owner=user) | Q(members__user=user, members__status='active')).values('pk')
-    rows = AIWorkspaceConversation.objects.filter(owner=user, archived_at__isnull=True).filter(
-        Q(workspace__isnull=True) | Q(workspace__in=open_projects))
+    open_projects = Q(workspace__in=accessible_workspace_ids(user))
+    if module_allowed(user):  # general chat is part of full RADAI Intelligence access
+        open_projects |= Q(workspace__isnull=True)
+    rows = AIWorkspaceConversation.objects.filter(owner=user, archived_at__isnull=True).filter(open_projects)
     if term:
         rows = rows.filter(Q(title__icontains=term) | Q(messages__content__icontains=term)).distinct()
     last = AIWorkspaceMessage.objects.filter(conversation=OuterRef('pk')).order_by('-created_at', '-pk')
@@ -1046,6 +1273,7 @@ class AIRecentConversationsView(APIView):
 
 
 def general_conversation_for(user, conversation_id):
+    require_full_access(user)
     row = AIWorkspaceConversation.objects.filter(pk=conversation_id, workspace__isnull=True,
                                                   owner=user, archived_at__isnull=True).first()
     if not row:
@@ -1066,6 +1294,7 @@ class AIWorkspaceGeneralConversationView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        require_full_access(request.user)
         rows = AIWorkspaceConversation.objects.filter(workspace__isnull=True, owner=request.user,
                                                       archived_at__isnull=True)
         term = request.query_params.get('q', '').strip()
@@ -1074,6 +1303,7 @@ class AIWorkspaceGeneralConversationView(APIView):
         return Response({'results': [conversation_payload(row) for row in rows.order_by('-updated_at', '-pk')[:100]]})
 
     def post(self, request):
+        require_full_access(request.user)
         title = text_field(request.data, 'title', 160) or 'New conversation'
         with transaction.atomic():
             row = AIWorkspaceConversation.objects.create(owner=request.user, title=title)
@@ -1232,7 +1462,9 @@ def send_conversation(request, row, workspace=None, on_delta=None):
         if not any(row['provider'] == selected_provider and row['model_id'] == selected_model for row in models):
             raise ValidationError({'model': 'Choose an available chat model.'})
         if selected_provider in ('auto', 'free') and str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on'):
-            selected_provider = 'anthropic'  # web search runs on Claude only; chat_candidates keeps it there
+            # Web search runs on Claude only: use the first Claude model ("auto"/"free" is not a Claude model name).
+            selected_provider = 'anthropic'
+            selected_model = next((row['model_id'] for row in pool if row['provider'] == 'anthropic'), '')
         from .ai_skills import resolve_skill, skill_prompt
         skill = None
         if request.data.get('skill_id'):
@@ -1241,7 +1473,7 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                 raise ValidationError({'skill_id': 'Unknown skill.'})
         use_web = str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on')
         if use_web:
-            status_row = web_search_status(request.user, pool)
+            status_row = web_search_status(request.user, pool, workspace)
             if not status_row['allowed']:
                 raise ValidationError({'web_search': status_row['reason']})
             if selected_provider != 'anthropic':
@@ -1339,6 +1571,13 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                         project_file_sources.extend(files_context['sources'])
             else:
                 context['notes'] = 'General chat. No project or document evidence is available. Do not claim access to project records.'
+            if attachments and 'domain_prompt' not in context and re.search(r'\bline[\s-]*(?:list|number)', question.casefold()):
+                # No project folder here, so the line list action (reads the whole drawing, OCR) can't be proposed.
+                context['notes'] += (
+                    ' Only part of the drawing text is supplied, so never present a line list from it as complete. List only '
+                    'line numbers that appear in the excerpts, then tell the user that a full line list is built in an AI '
+                    'project linked to an enterprise project: attach the P&ID there and use the "Build draft line list" '
+                    'skill, which reads the whole drawing with OCR.')
             # RADAI engineering standard: dependency facts when the question is about deliverables (Doc IDs, sequence, impact).
             from .ai_engineering_standard import dependency_context
             dependency = dependency_context(question)
@@ -1391,14 +1630,18 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                     note_free_failure(candidate, failure_reason(exc))
                     if candidate['provider'] not in dedicated:  # a project key's problem is not the platform's
                         note_provider_failure(candidate, exc)
-                    if streamed or index == len(candidates) - 1:
+                    if streamed:
                         raise
                     skipped.append({'provider': candidate['provider'], 'model': candidate['model_id'],
                                     'reason': failure_reason(exc)})
+                    if index == len(candidates) - 1:
+                        raise ChatUnavailable(unavailable_detail(skipped)) from exc
             if result is None:
                 raise ChatUnavailable()
         except ChatConfigurationError as exc:
             raise ValidationError({'provider': str(exc)})
+        except ChatUnavailable:
+            raise
         except Exception:
             raise ChatUnavailable()
         attachment_refs = []
@@ -1557,6 +1800,26 @@ class Conflict(APIException):
 class ChatUnavailable(APIException):
     status_code = 502
     default_detail = 'The assistant is unavailable. The message was not saved.'
+
+
+PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini', 'groq': 'Groq', 'openrouter': 'OpenRouter',
+                  'gemini-free': 'Gemini free tier', 'ollama': 'Local model'}
+REASON_TEXT = {'limit': 'out of credit or over its usage limit', 'credentials': 'its API key was rejected',
+               'not_configured': 'no working API key is set up', 'unavailable': 'busy or not answering'}
+
+
+def unavailable_detail(failures):
+    """Say which AI providers could not answer and why (no key material), so people know what to fix."""
+    seen = {}
+    for row in failures:
+        name = PROVIDER_NAMES.get(row.get('provider'), str(row.get('provider') or 'AI').title())
+        seen.setdefault(name, REASON_TEXT.get(row.get('reason'), 'not answering'))
+    if not seen:
+        return ChatUnavailable.default_detail
+    reasons = '; '.join(f'{name}: {why}' for name, why in seen.items())
+    fix = (' An administrator can add credit or check the keys in AI Keys & Budgets.'
+           if any(why != REASON_TEXT['unavailable'] for why in seen.values()) else ' Try again in a few minutes.')
+    return f'No AI model could answer ({reasons}). Your message is kept in the box: send it again in a moment.{fix}'
 
 
 ATTACHMENT_ALLOWED = {'.pdf', '.docx', '.xlsx', '.csv', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
@@ -1844,6 +2107,7 @@ class AIWorkspaceDocumentGenerationView(APIView):
     parser_classes = [JSONParser]
 
     def post(self, request, conversation_id):
+        require_full_access(request.user)
         row = AIWorkspaceConversation.objects.filter(pk=conversation_id, workspace__isnull=True,
                                                      owner=request.user, archived_at__isnull=True).first()
         if not row:
@@ -1949,6 +2213,7 @@ class AIWorkspaceGeneratedDocumentDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, conversation_id, doc_id):
+        require_full_access(request.user)
         row = AIWorkspaceConversation.objects.filter(pk=conversation_id, workspace__isnull=True,
                                                      owner=request.user, archived_at__isnull=True).first()
         if not row:

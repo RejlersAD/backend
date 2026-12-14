@@ -12,6 +12,7 @@ file — pattern, service whitelist, DPI, tile size, overlap, PSMs.
 from __future__ import annotations
 
 import io
+import time
 import re
 from dataclasses import dataclass, asdict
 from typing import Iterable
@@ -143,7 +144,8 @@ def _preprocess_for_ocr(img: Image.Image) -> Image.Image:
     return gray.point(lambda p: 255 if p > OCR_BINARISATION_THRESHOLD else 0, mode='1')
 
 
-def _extract_via_ocr(pdf_bytes: bytes, found: dict[str, LineTag]) -> None:
+def _extract_via_ocr(pdf_bytes: bytes, found: dict[str, LineTag], deadline: float | None = None) -> bool:
+    """Read every page with OCR. Returns False when `deadline` (time.monotonic()) stopped it early."""
     doc = pymupdf.open(stream=pdf_bytes, filetype='pdf')
     mat = pymupdf.Matrix(OCR_RENDER_DPI / 72, OCR_RENDER_DPI / 72)
     for page in doc:
@@ -153,14 +155,17 @@ def _extract_via_ocr(pdf_bytes: bytes, found: dict[str, LineTag]) -> None:
         for tile in _tiles(img, OCR_TILE_SIZE, OCR_TILE_OVERLAP):
             for psm in OCR_PSMS:
                 for rot in OCR_ROTATIONS:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return False
                     im = tile.rotate(rot, expand=True) if rot else tile
                     try:
                         text = pytesseract.image_to_string(
-                            im, config=f'--psm {psm} --oem 3'
+                            im, config=f'--psm {psm} --oem 3', timeout=120 if deadline is not None else 0
                         )
                     except Exception:
                         continue
                     _scan_text_blob(text, found)
+    return True
 
 
 # ─── Public API ───────────────────────────────────────────────────────

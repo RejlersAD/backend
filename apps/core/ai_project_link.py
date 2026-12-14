@@ -48,6 +48,46 @@ def linked_project(user, workspace):
     return project
 
 
+def project_access(user, workspace):
+    """What this person can open in the linked enterprise project, and what is missing (None when not linked).
+
+    Project Files follow the enterprise project's team: team members use its managed folder (read and upload) by
+    default (file_replica team access); people reaching it through a folder grant only also need File Storage read
+    access in Roles & Access. The engineering register needs the team AND Project Control read access.
+    """
+    project = getattr(workspace, 'enterprise_project', None) if workspace and workspace.enterprise_project_id else None
+    if not project or project.is_deleted:
+        return None
+    from apps.planning_intelligence.access import can_access_enterprise_project
+    from .ai_project_files import project_scope_for
+    role = project.memberships.filter(user=user, is_active=True).values_list('role', flat=True).first()
+    if project.owner_id == user.pk:
+        role = 'owner'
+    on_team = can_access_enterprise_project(user, project)
+    control = _allowed(user, 'project_control')
+    from apps.file_replica.permissions import team_access_enabled
+    storage = _allowed(user, 'file_storage') or (on_team and team_access_enabled())
+    folder = bool(project_scope_for(user, workspace))
+    missing = (([] if on_team or folder else ['team']) + ([] if storage or not (on_team or folder) else ['file_storage'])
+               + ([] if control else ['project_control']))
+    return {'project_code': project.code, 'project_name': project.name, 'team_role': role,
+            'files': folder and storage, 'register': on_team and control, 'missing': missing}
+
+
+def can_manage_team(user, workspace):
+    """True when this person may add people to the linked enterprise project's team (same rule as the project page)."""
+    project = getattr(workspace, 'enterprise_project', None) if workspace and workspace.enterprise_project_id else None
+    if not project or project.is_deleted:
+        return False
+    from rest_framework.exceptions import PermissionDenied
+    from .project_assignment_policy import require_assignment_manager
+    try:
+        require_assignment_manager(user, project)
+    except PermissionDenied:
+        return False
+    return True
+
+
 def _money(value):
     return None if value is None else float(value)
 

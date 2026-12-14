@@ -8,8 +8,10 @@ chat costs nothing while any free allowance is left:
 - OpenRouter         OPENROUTER_API_KEY   (its ":free" models only; OpenAI-compatible)
 - Local Ollama       models enabled for RADAI Intelligence in the Model Hub (no key)
 
-Keys live in the server environment (.env.local), never in the database or the browser. Each source's
-current free models are read from the provider and cached; *_FREE_MODELS settings override the list.
+Groq and OpenRouter keys are managed on Administration > AI API keys (stored encrypted, like the paid keys);
+until one is saved there the server environment variable is used, and disabling the provider there stops it.
+The Gemini free key lives in the server environment. Each source's current free models are read from the
+provider and cached; *_FREE_MODELS settings override the list, then the model set in Provider settings.
 A source that reports a limit is skipped for a while. When every free source fails, the caller falls
 back to paid Gemini Flash.
 """
@@ -47,8 +49,22 @@ def _setting(name):
     return str(getattr(settings, name, None) or os.environ.get(name, '') or '').strip()
 
 
+def _managed(source):
+    """(key, default model) from the AI API keys page, or None when the page has never managed this source."""
+    from .ai_credentials import FREE_PROVIDERS, resolve_provider_credential
+    if source not in FREE_PROVIDERS:
+        return None
+    try:
+        key, metadata = resolve_provider_credential(source, fallback=None)
+    except Exception as exc:  # noqa: BLE001 - an unreadable registry falls back to the environment key
+        logger.warning('RADAI free chat: saved %s key unavailable (%s)', source, type(exc).__name__)
+        return None
+    return None if not metadata['managed'] else (key or '', metadata.get('model') or '')
+
+
 def source_key(source):
-    return _setting(SOURCES[source]['key'])
+    managed = _managed(source)
+    return managed[0] if managed is not None else _setting(SOURCES[source]['key'])
 
 
 def _listed_models(source, key):
@@ -86,6 +102,9 @@ def source_models(source):
     configured = [name.strip() for name in _setting(spec['models']).split(',') if name.strip()]
     if configured:
         return configured[:MODELS_PER_SOURCE]
+    chosen = (_managed(source) or ('', ''))[1]
+    if chosen:
+        return [chosen]
     key = f'radai:free-chat-models:{source}'
     names = cache.get(key)
     if names is None:

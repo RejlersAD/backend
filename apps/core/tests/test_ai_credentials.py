@@ -420,3 +420,56 @@ class AICredentialProbeTests(SimpleTestCase):
             post.return_value = SimpleNamespace(status_code=403)
             self.assertEqual(probe_credential(TestCredential('gemini', 'synthetic-model', KEY)),
                              {'success': False, 'reason': 'provider_permission'})
+
+
+@override_settings(ROOT_URLCONF=__name__, AI_CREDENTIAL_ENCRYPTION_KEY='synthetic-registry-encryption',
+                   BYOK_ENCRYPTION_KEY=None, GROQ_API_KEY='environment-groq-key-for-tests')
+class FreeSourceKeyTests(TestCase):
+    """Groq and OpenRouter keys are managed on the same page and feed RAD Intelligence's free fallback."""
+    def setUp(self):
+        self.user = get_user_model().objects.create_user('free-key-admin', email='free-key-admin@example.test', is_superuser=True)
+        grant_sales_actions(self.user, 'admin_dashboard')
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def test_saved_free_key_replaces_environment_key_and_disabling_stops_it(self):
+        from apps.core.ai_free_chat import source_key, source_models
+        self.assertEqual(source_key('groq'), 'environment-groq-key-for-tests')
+        response = self.client.post(ROOT, {'provider': 'groq', 'label': 'Groq free', 'api_key': KEY,
+                                           'model': 'openai/gpt-oss-120b', 'expected_provider_revision': 0}, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertIn('groq', [row['provider'] for row in response.data['providers']])
+        self.assertNotIn(KEY, str(response.data))
+        self.assertEqual(source_key('groq'), KEY)
+        self.assertEqual(source_models('groq'), ['openai/gpt-oss-120b'])
+        configuration = AIProviderConfiguration.objects.get(provider='groq')
+        disabled = self.client.patch(ROOT + 'providers/groq/', {'expected_revision': configuration.revision, 'enabled': False}, format='json')
+        self.assertEqual(disabled.status_code, 200, disabled.data)
+        self.assertEqual(source_key('groq'), '')
+
+    def test_status_for_ordinary_users_still_lists_only_paid_providers(self):
+        response = self.client.get('/api/v1/rbac/ai-provider-status/')
+        self.assertEqual([row['provider'] for row in response.data['providers']], ['openai', 'anthropic', 'gemini'])
+
+    def test_gateway_model_ids_are_allowed_but_urls_are_not(self):
+        self.client.post(ROOT, {'provider': 'openrouter', 'label': 'OpenRouter', 'api_key': KEY,
+                                'expected_provider_revision': 0}, format='json')
+        configuration = AIProviderConfiguration.objects.get(provider='openrouter')
+        ok = self.client.patch(ROOT + 'providers/openrouter/', {'expected_revision': configuration.revision,
+                               'model': 'meta-llama/llama-3.3-70b-instruct:free'}, format='json')
+        self.assertEqual(ok.status_code, 200, ok.data)
+        bad = self.client.patch(ROOT + 'providers/openrouter/', {'expected_revision': configuration.revision + 1,
+                                'model': 'https://evil.example/x'}, format='json')
+        self.assertEqual(bad.status_code, 400)
+
+
+class FreeSourceProbeTests(SimpleTestCase):
+    def test_open_model_answer_with_thinking_and_fences_passes(self):
+        reply = SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop', message=SimpleNamespace(
+            content='<think>{"draft": 1}</think>Sure:\n```json\n{"ok": true}\n```'))])
+        client = patch('openai.OpenAI').start()
+        self.addCleanup(patch.stopall)
+        client.return_value.__enter__.return_value.chat.completions.create.return_value = reply
+        result = probe_credential(TestCredential('groq', 'llama-3.3-70b-versatile', KEY))
+        self.assertEqual(result, {'success': True, 'reason': ''})
+        self.assertEqual(client.call_args.kwargs['base_url'], 'https://api.groq.com/openai/v1')

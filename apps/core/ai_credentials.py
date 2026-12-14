@@ -11,6 +11,10 @@ from django.views.decorators.debug import sensitive_variables
 
 
 PROVIDERS = ('openai', 'anthropic', 'gemini')
+# Free, OpenAI-compatible sources RADAI Intelligence falls back to when the paid models fail. Their keys are
+# managed on the same AI API keys page; the server environment variable is used until a key is saved there.
+FREE_PROVIDERS = ('groq', 'openrouter')
+KEY_PROVIDERS = PROVIDERS + FREE_PROVIDERS
 
 
 class AICredentialUnavailable(RuntimeError):
@@ -55,7 +59,7 @@ def decrypt_api_key(value):
 
 
 def _provider_record(provider):
-    if provider not in PROVIDERS:
+    if provider not in KEY_PROVIDERS:
         raise AICredentialUnavailable('unsupported_provider')
     if not apps.ready:
         raise AICredentialUnavailable('registry_not_ready')

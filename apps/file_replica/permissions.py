@@ -60,6 +60,23 @@ def member_access():
     return value if value in ROLE_RANK else 'viewer'
 
 
+def team_access_enabled():
+    """Soft-coded (setting FILE_REPLICA_TEAM_ACCESS_WITHOUT_MODULE, default on): a project's owner and active team
+    members use that project's RADAI-managed folder without module-wide RBAC grants (File Storage, Project Control).
+    Their folder role (member_access, folder grants) still decides what they may do there."""
+    from django.conf import settings
+    return bool(getattr(settings, 'FILE_REPLICA_TEAM_ACCESS_WITHOUT_MODULE', True))
+
+
+def reaches_as_team_member(user, scope):
+    """True when this person reaches this RADAI-managed project folder as the project's owner or an active member."""
+    project = getattr(scope, 'project', None)
+    return bool(team_access_enabled() and user and user.is_authenticated and user.is_active and scope is not None
+                and scope.source.mode == 'managed' and scope.source.purpose == 'projects' and scope.source.enabled
+                and scope.access_enabled and project is not None and not project.is_deleted
+                and (project.owner_id == user.pk or project.memberships.filter(user=user, is_active=True).exists()))
+
+
 def scope_role(user, scope):
     """The person's effective role on a managed project folder ('' when none)."""
     if scope.source.mode != 'managed' or not user or not user.is_authenticated:

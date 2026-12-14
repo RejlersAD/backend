@@ -80,6 +80,13 @@ def _failure_reason(error):
     }.get(type(error).__name__, 'provider_unavailable')
 
 
+def _json_object(text):
+    """Open models may think aloud or fence their JSON; keep the last flat JSON object they wrote."""
+    text = re.sub(r'<think>.*?</think>', '', text or '', flags=re.S)
+    found = re.findall(r'\{[^{}]*\}', text)
+    return found[-1] if found else text
+
+
 @sensitive_variables()
 def probe_credential(credential):
     """One bounded request to the selected official provider; no retries."""
@@ -139,6 +146,18 @@ def probe_credential(credential):
                 if len(candidates) != 1 or candidates[0].get('finishReason') != 'STOP':
                     return {'success': False, 'reason': 'invalid_response'}
                 content = ''.join(part.get('text', '') for part in candidates[0].get('content', {}).get('parts', []))
+            elif credential.provider in ('groq', 'openrouter'):
+                from openai import OpenAI
+                from .ai_free_chat import SOURCES
+                with OpenAI(api_key=credential.api_key, base_url=SOURCES[credential.provider]['base_url'],
+                            timeout=30, max_retries=0) as client:
+                    response = client.chat.completions.create(
+                        model=credential.model, max_tokens=1024, messages=[{'role': 'user', 'content': PROMPT}])
+                if len(response.choices) != 1:
+                    return {'success': False, 'reason': 'invalid_response'}
+                if response.choices[0].finish_reason not in ('stop', 'end_turn', None):
+                    return {'success': False, 'reason': 'provider_incomplete'}
+                content = _json_object(response.choices[0].message.content)
             else:
                 return {'success': False, 'reason': 'provider_request'}
         if not isinstance(content, str) or len(content) > 2000:
