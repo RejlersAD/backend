@@ -330,7 +330,7 @@ def _deliver_legacy_hr(request_id):
             continue
         NotificationService.create_notification(
             recipient=user, title='HR leave approval required', category='APPROVAL',
-            message=f'Please approve the leave request of {request.employee_name} ? {request.days_requested} days requested.',
+            message=f'Please approve the leave request of {request.employee_name} — {request.days_requested} days requested.',
             action_url=f'/approvals?leave={request.pk}', action_label='Review leave',
             metadata={'leave_request_id': str(request.pk), 'requires_action': True},
         )
@@ -350,7 +350,7 @@ def working_days_by_year(request):
 
 def validate_annual_balance(request, allow_negative=False):
     """Reserve pending days without deducting the ledger until final approval."""
-    from decimal import Decimal
+    from decimal import Decimal, ROUND_HALF_UP
     from apps.payroll.models import EmployeeLeaveRecord, LeaveRequest
     if request.leave_type.category != 'annual':
         return
@@ -363,7 +363,10 @@ def validate_annual_balance(request, allow_negative=False):
         if not record:
             raise ValidationError({'balance': f'HR must configure the annual leave balance for {year} before submission.'})
         reserved = sum((working_days_by_year(item).get(year, Decimal('0')) for item in pending), Decimal('0'))
-        if not allow_negative and days > record.leave_balance - reserved:
+        # Twelve months of 22/12 at four decimals add up to 21.9996; compare at
+        # the two decimals the screens show so a full entitlement can be booked.
+        available = (record.leave_balance - reserved).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if not allow_negative and days > available:
             raise ValidationError({'balance': f'Insufficient annual leave balance for {year}, including pending requests.'})
 
 

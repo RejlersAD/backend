@@ -1,11 +1,15 @@
 """Keep annual leave ledgers aligned with the canonical employee master."""
 from __future__ import annotations
 
+from datetime import date
+from decimal import Decimal
+
 from django.db import transaction
 
 from apps.hr_core.models import EmployeeMaster
-from apps.payroll.models import EmployeeLeaveRecord
+from apps.payroll.models import EmployeeLeaveRecord, LeaveRequest
 from apps.payroll.services.leave_accrual import compute_accrual_for_record
+from apps.payroll.services.leave_sync import leave_days_by_month
 from apps.timesheet.identity import norm_code
 
 
@@ -29,6 +33,29 @@ def _employee_name(employee: EmployeeMaster) -> str:
         for part in (employee.first_name or '', employee.last_name or '')
         if part and part.strip()
     ) or _employee_code(employee)
+
+
+def own_leave_code(user) -> str | None:
+    """Ledger code for a signed-in user: employee master first, then profile.
+
+    Ledgers are created with the employee master's code. An RBAC profile may
+    still hold another identifier (such as the biometric number), so the profile
+    is used only when the account is not linked to an employee master record.
+    """
+    employee = EmployeeMaster.objects.filter(user=user).first()
+    if employee:
+        return _employee_code(employee) or None
+    profile = getattr(user, 'rbac_profile', None)
+    return norm_code(profile.employee_id) or None if profile else None
+
+
+def _approved_annual_days(code: str, year: int) -> Decimal:
+    requests = LeaveRequest.objects.filter(
+        employee_code=code, status='APPROVED', leave_type__category='annual',
+        start_date__lte=date(year, 12, 31), end_date__gte=date(year, 1, 1),
+    )
+    return sum((sum(months.values(), Decimal('0'))
+                for _, months in leave_days_by_month(requests, year)), Decimal('0'))
 
 
 def ensure_canonical_leave_records(year: int, employee_code: str | None = None) -> int:
@@ -83,6 +110,11 @@ def ensure_canonical_leave_records(year: int, employee_code: str | None = None) 
                 },
             )
             if created:
+                # Leave approved before this ledger existed could not post to it.
+                approved = _approved_annual_days(code, year)
+                if approved:
+                    record.total_taken = approved
+                    record.save(update_fields=['total_taken'])
                 compute_accrual_for_record(record, target_year=year, dry_run=False)
                 created_count += 1
                 existing_codes.add(code)

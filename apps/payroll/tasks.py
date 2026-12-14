@@ -21,7 +21,6 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from celery import shared_task
-from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -189,34 +188,40 @@ def upload_master_payroll_to_s3(self, import_id: str) -> dict:
 )
 def run_monthly_leave_accrual(self, triggered_by: str = 'celery_beat') -> dict:
     """
-    Credit one month's leave accrual (annual_entitlement / 12) onto every
-    EmployeeLeaveRecord for the current year, recompute leave_balance, and
+    Bring every EmployeeLeaveRecord of the year up to the new month's accrual
+    (annual_entitlement / 12 per full month), recompute leave_balance, and
     log the run to MonthlyLeaveAccrualLog.
 
-    The beat schedule (apps.payroll.config.BEAT_SCHEDULE) fires this daily
-    from the 28th-31st at 20:05 UTC — since crontab can't express "last day
-    of the month" directly, this task re-checks the real Abu Dhabi date
-    itself and only does real work when tomorrow (Asia/Dubai) is the 1st.
-    That makes execution correct regardless of whatever CELERY_TIMEZONE is
-    configured, and safe to invoke manually/via API on any day (it's simply
-    a no-op if it isn't month-end yet, and idempotent per (year, month,
-    triggered_by) if run more than once for the same period).
+    Earned leave is recomputed from the accrual formula instead of being added
+    to: a missed month is caught up, a repeated run changes nothing, the joining
+    month stays pro-rated and the monthly rows agree with the totals.
+
+    The beat schedule (apps.payroll.config.BEAT_SCHEDULE) fires this at 20:05
+    from the 28th-31st. With CELERY_TIMEZONE=UTC that is 00:05 in Abu Dhabi on
+    the next day; with CELERY_TIMEZONE=Asia/Dubai it is 20:05 on the same day.
+    Looking four hours ahead lands on the 1st in exactly one firing per month
+    either way. It is a no-op on any other day and idempotent per (year, month,
+    triggered_by).
     """
+    from datetime import date
+
     from apps.payroll.models import EmployeeLeaveRecord, MonthlyLeaveAccrualLog
+    from apps.payroll.services.leave_accrual import ANNUAL_LEAVE_DAYS, compute_accrual_for_record
 
     now_dubai = timezone.now().astimezone(ZoneInfo('Asia/Dubai'))
-    tomorrow_dubai = now_dubai + timedelta(days=1)
-    if tomorrow_dubai.day != 1:
+    period_start = now_dubai + timedelta(hours=4)
+    if period_start.day != 1:
         logger.debug(
             'run_monthly_leave_accrual: not month-end yet in Asia/Dubai (%s), skipping',
             now_dubai.date(),
         )
         return {'status': 'skipped', 'reason': 'not_month_end', 'checked_date': str(now_dubai.date())}
 
-    target_year, target_month = tomorrow_dubai.year, tomorrow_dubai.month
+    target_year, target_month = period_start.year, period_start.month
 
+    # A failed run is logged too; it must stay retryable.
     if MonthlyLeaveAccrualLog.objects.filter(
-        year=target_year, month=target_month, triggered_by=triggered_by,
+        year=target_year, month=target_month, triggered_by=triggered_by, status='success',
     ).exists():
         logger.info(
             'run_monthly_leave_accrual: already run for %s-%02d (triggered_by=%s), skipping',
@@ -225,54 +230,33 @@ def run_monthly_leave_accrual(self, triggered_by: str = 'celery_beat') -> dict:
         return {'status': 'skipped', 'reason': 'already_run', 'year': target_year, 'month': target_month}
 
     records_processed    = 0
-    monthly_accrual_used = Decimal('0')
+    monthly_accrual_used = (Decimal(ANNUAL_LEAVE_DAYS) / Decimal('12')).quantize(Decimal('0.0001'))
+
+    def log_run(**values):
+        MonthlyLeaveAccrualLog.objects.update_or_create(
+            year=target_year, month=target_month, triggered_by=triggered_by, defaults=values,
+        )
 
     try:
-        with transaction.atomic():
-            records = EmployeeLeaveRecord.objects.filter(year=target_year).select_for_update()
-            for record in records:
-                entitlement = record.annual_entitlement or Decimal('22')
-                accrual     = (entitlement / Decimal('12')).quantize(Decimal('0.0001'))
-                monthly_accrual_used = accrual
-
-                record.total_earned  = (record.total_earned or Decimal('0')) + accrual
-                record.leave_balance = (
-                    record.total_earned - record.total_taken - record.total_encashed + record.carryforward
-                )
-                record.save(update_fields=['total_earned', 'leave_balance'])
-                records_processed += 1
-
-            MonthlyLeaveAccrualLog.objects.create(
-                year                  = target_year,
-                month                 = target_month,
-                triggered_by          = triggered_by,
-                records_processed     = records_processed,
-                records_updated       = records_processed,
-                monthly_accrual_used  = monthly_accrual_used,
-                status                = 'success',
+        # One short transaction per employee: recomputing is repeatable, so a
+        # retry after a failure is safe and approvals are not blocked meanwhile.
+        for record in EmployeeLeaveRecord.objects.filter(year=target_year).order_by('pk'):
+            compute_accrual_for_record(
+                record, target_year, reference_date=date(target_year, target_month, 1),
             )
+            records_processed += 1
 
-    except IntegrityError:
-        # Another worker logged this period between our existence check and create()
-        logger.warning(
-            'run_monthly_leave_accrual: race on log create for %s-%02d — already recorded elsewhere',
-            target_year, target_month,
+        log_run(
+            records_processed=records_processed, records_updated=records_processed,
+            monthly_accrual_used=monthly_accrual_used, status='success', error_message='',
         )
-        return {'status': 'skipped', 'reason': 'race_already_logged', 'year': target_year, 'month': target_month}
 
     except Exception as exc:
         logger.exception('run_monthly_leave_accrual: failed for %s-%02d', target_year, target_month)
-        try:
-            MonthlyLeaveAccrualLog.objects.create(
-                year          = target_year,
-                month         = target_month,
-                triggered_by  = triggered_by,
-                records_processed = 0,
-                status        = 'failed',
-                error_message = str(exc)[:2000],
-            )
-        except IntegrityError:
-            pass
+        log_run(
+            records_processed=records_processed, records_updated=records_processed,
+            status='failed', error_message=str(exc)[:2000],
+        )
         raise self.retry(exc=exc)
 
     logger.info(

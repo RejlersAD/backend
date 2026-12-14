@@ -15,9 +15,9 @@ from celery.schedules import crontab
 # Target: 00:05 Abu Dhabi time (UTC+4) on the 1st of every month
 #       = 20:05 UTC on the LAST day of the previous month.
 # crontab() has no "last day of month" expression, so this fires daily on
-# 28-31 at 20:05 UTC; the task itself (run_monthly_leave_accrual) re-checks
-# the real Asia/Dubai date and only does real work when tomorrow is the 1st
-# — so it's correct regardless of what CELERY_TIMEZONE is actually set to.
+# 28-31 at 20:05; the task itself (run_monthly_leave_accrual) re-checks the
+# real Asia/Dubai date and only does real work for the firing next to the 1st
+# — so it's correct whether CELERY_TIMEZONE is UTC or Asia/Dubai.
 MONTHLY_ACCRUAL_DAYS_OF_MONTH = '28-31'
 MONTHLY_ACCRUAL_HOUR_UTC = 20
 MONTHLY_ACCRUAL_MINUTE_UTC = 5

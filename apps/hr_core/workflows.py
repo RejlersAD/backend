@@ -312,7 +312,7 @@ class HRWorkflowService:
                 NotificationService.create_notification(
                     recipient=recipient,
                     title=('Reminder: ' if reminder else '') + stage.name,
-                    message=(f'Please approve the leave request of {context.get("employee_name", "employee")} ? {context.get("days_requested", "")} days requested.' if is_leave else f'{task.instance.definition.name} requires your review.'),
+                    message=(f'Please approve the leave request of {context.get("employee_name", "employee")} — {context.get("days_requested", "")} days requested.' if is_leave else f'{task.instance.definition.name} requires your review.'),
                     category='APPROVAL',
                     priority='HIGH' if reminder else 'NORMAL',
                     action_url=f'/approvals?leave={task.instance.subject_id}' if is_leave else '/approvals',
