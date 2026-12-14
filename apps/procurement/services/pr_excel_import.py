@@ -348,7 +348,7 @@ def parse_pr_workbook(file_obj) -> tuple[list[ParsedRow], list[dict[str, Any]]]:
                 "payment_terms": payment_terms,
                 "amount_including_vat": str(_parse_decimal(cell("amount_incl_vat")) or ""),
                 "amount_excl_vat_aed": str(_parse_decimal(cell("amount_aed")) or ""),
-                "budget_in_aed": str(budget or ""),
+                "budget_in_aed": "" if budget is None else str(budget),
                 "vendor_country": _clean_text(cell("country")),
                 "source_po_status": _clean_text(cell("po_status")),
                 "icv": _clean_text(cell("icv")),

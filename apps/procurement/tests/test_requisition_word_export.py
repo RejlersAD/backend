@@ -191,6 +191,7 @@ class RequisitionWordDocumentTests(SimpleTestCase):
     def test_budget_retains_its_recorded_currency_without_implying_conversion(self):
         cases = [
             ({'estimated_budget': '123.45'}, 'EUR 123.45'),
+            ({'estimated_budget': '123.45', 'price_remarks_data': {'budget_recorded_currency': 'USD'}}, 'USD 123.45'),
             ({'estimated_budget': '123.45', 'price_remarks_data': {'budget_in_aed': '500.00'}}, 'AED 500.00'),
             ({'estimated_budget': '123.45', 'price_remarks_data': {'budget_in_aed': '0'}}, 'AED 0.00'),
         ]

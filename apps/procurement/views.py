@@ -98,6 +98,7 @@ from .serializers import (
     BudgetSerializer,
 )
 from .services.requisition_workflow import RequisitionWorkflowService
+from .services.requisition_budget import requisition_budget
 from .services.requisition_conversion import RequisitionConversionService
 from .services.purchase_order_numbering import PurchaseOrderNumberService
 from .services.purchase_order_approvals import _entry_matches_user, pending_entries_for, record_decision
@@ -2386,7 +2387,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         ).only(
             'id', 'pr_number', 'status', 'supplier_name', 'vendor_id', 'vendor__name',
             'project_department', 'product_service', 'title', 'total_price', 'net_total_excl_vat',
-            'estimated_budget', 'currency', 'description_reason', 'category', 'required_date',
+            'estimated_budget', 'price_remarks_data', 'currency', 'description_reason', 'category', 'required_date',
             'items', 'purchase_recommendation', 'project_details', 'project', 'enterprise_project_id', 'created_at',
             'issued_by__first_name', 'issued_by__last_name', 'issued_by__email',
             'requested_by__first_name', 'requested_by__last_name', 'requested_by__email',
@@ -2426,6 +2427,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
                 'total_price': requisition.total_price,
                 'net_total_excl_vat': requisition.net_total_excl_vat,
                 'estimated_budget': requisition.estimated_budget,
+                'budget_currency': requisition_budget(requisition)[1],
                 'currency': requisition.currency,
                 'issued_by_name': (
                     issued_by.get_full_name().strip() if issued_by and issued_by.get_full_name().strip()

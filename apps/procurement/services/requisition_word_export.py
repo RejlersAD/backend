@@ -17,6 +17,7 @@ from docx.shared import Mm, Pt, RGBColor
 from .approval_integrity import stage_signature_issue
 from .procurement_vat import CENT, decimal_amount
 from .purchase_order_approval_artwork import approval_image_stream
+from .requisition_budget import budget_with_currency
 from .requisition_rich_text import append_rich_text, is_rich_text, plain_text
 
 
@@ -281,9 +282,8 @@ def build_purchase_requisition_docx(record):
     total = _first(record.get('total_price'), record.get('net_total_excl_vat'))
     items = record.get('items') or metadata.get('price_lines') or []
     items = [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
-    budget = _first(metadata.get('budget_in_aed'), record.get('estimated_budget'))
-    budget_currency = 'AED' if metadata.get('budget_in_aed') not in (None, '') else currency
-    budget_text = f'Budget → {_money(budget, budget_currency)}' if budget is not None else ''
+    budget, budget_currency = budget_with_currency(record.get('estimated_budget'), currency, metadata)
+    budget_text = f'Budget → {_money(budget, budget_currency)}' if budget not in (None, '') else ''
     if not items:
         items = [{'description': record.get('price_description'), 'total': total}]
     for index, item in enumerate(items):

@@ -32,11 +32,11 @@ def source_value(source_type, row):
     if row is None:
         return Decimal('0'), '', ''
     if source_type == 'purchase_requisition':
-        return (
-            _decimal(row.total_price or row.estimated_budget),
-            row.currency,
-            row.pr_number,
+        from apps.procurement.services.requisition_budget import price_or_budget
+        amount, currency = price_or_budget(
+            row.total_price, row.currency, row.estimated_budget, row.price_remarks_data,
         )
+        return _decimal(amount), currency, row.pr_number
     if source_type == 'purchase_order':
         return _decimal(row.total_amount), row.currency, row.po_number
     if source_type == 'invoice_allocation':

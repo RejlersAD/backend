@@ -26,6 +26,7 @@ from apps.procurement.models import (
 from apps.procurement.services.purchase_order_approvals import _entry_matches_user
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService
 from apps.invoice_tracker.services.finance_engine import FINANCE_RULES
+from .requisition_budget import price_or_budget
 
 
 DEFINITION_VERSION = '2026.2'
@@ -103,10 +104,12 @@ def _to_aed(rows):
 
 def _requisition_value_rows(queryset):
     grouped = defaultdict(Decimal)
-    for row in queryset.values('currency', 'net_total_excl_vat', 'total_price', 'estimated_budget'):
-        grouped[(row['currency'] or 'UNSPECIFIED').upper()] += _decimal(
-            row['net_total_excl_vat'] or row['total_price'] or row['estimated_budget']
+    for row in queryset.values('currency', 'net_total_excl_vat', 'total_price', 'estimated_budget', 'price_remarks_data'):
+        amount, currency = price_or_budget(
+            row['net_total_excl_vat'] or row['total_price'], row['currency'],
+            row['estimated_budget'], row['price_remarks_data'],
         )
+        grouped[(currency or 'UNSPECIFIED').upper()] += _decimal(amount)
     return [{'currency': currency, 'amount': str(grouped[currency])} for currency in sorted(grouped)]
 
 
@@ -242,6 +245,9 @@ def _actions(user, prs, pos, receipts, invoices, today):
         )
         overdue = bool(due and due < today)
         if mine or overdue:
+            amount, currency = price_or_budget(
+                pr.net_total_excl_vat or pr.total_price, pr.currency, pr.estimated_budget, pr.price_remarks_data,
+            )
             actions.append({
                 'type': 'pr_approval' if mine else 'overdue_requisition',
                 'severity': 'critical' if overdue else 'warning',
@@ -251,8 +257,8 @@ def _actions(user, prs, pos, receipts, invoices, today):
                 'owner': 'You' if mine else None,
                 'due_date': _iso(due),
                 'age_days': max((today - due).days, 0) if due else None,
-                'currency': (pr.currency or '').upper(),
-                'value': str(_decimal(pr.net_total_excl_vat or pr.total_price or pr.estimated_budget)),
+                'currency': (currency or '').upper(),
+                'value': str(_decimal(amount)),
                 'href': f'/procurement/requisitions/{pr.id}',
             })
 

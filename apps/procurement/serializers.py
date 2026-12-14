@@ -55,6 +55,7 @@ from .services.approval_integrity import (
     protect_requisition_approval_route,
 )
 from .services.procurement_vat import apply_confirmed_input, CONFIRMED_BASES
+from .services.requisition_budget import apply_budget_currency
 from .services.requisition_supplier_contacts import requisition_supplier_contacts
 from .services.purchase_order_content import (
     COMMERCIAL_LOCK_REASON, PO_NUMBER_CORRECTIONS, commercial_edit_locked,
@@ -994,6 +995,7 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
         if not validated_data.get('title') and validated_data.get('product_service'):
             validated_data['title'] = validated_data['product_service'][:300]
         
+        apply_budget_currency(validated_data)
         # Create the PR instance
         instance = super().create(validated_data)
         
@@ -1046,6 +1048,7 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
                 if key in source_metadata:
                     metadata[key] = source_metadata[key]
             validated_data['price_remarks_data'] = metadata
+        apply_budget_currency(validated_data, instance)
         if 'pr_number' in validated_data and validated_data['pr_number'] != instance.pr_number:
             from .services.procurement_lifecycle import RETAINED_ATTACHMENTS, attachment_cleanup_keys
             metadata = dict(validated_data.get('price_remarks_data', source_metadata) or {})
