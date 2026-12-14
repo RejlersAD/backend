@@ -86,6 +86,36 @@ def signature_image():
 
 
 class RequisitionWordDocumentTests(SimpleTestCase):
+    def test_formatted_description_becomes_an_editable_word_table(self):
+        html = ('<p><b>Scope</b> of work</p><table><tbody><tr><th>Item</th><th>Price</th></tr>'
+                '<tr><td>HAZOP &amp; SIL</td><td style="text-align: right">2,500.00</td></tr></tbody></table>'
+                '<ul><li>On site</li></ul><script>alert(1)</script>')
+        document = Document(BytesIO(build_purchase_requisition_docx(self.record(
+            description_reason=html, purchase_recommendation='<div><b>Award</b> to supplier</div>'))))
+        rows = [[cell.text for cell in cells] for cells in table_rows(document)]
+        self.assertIn(['Item', 'Price'], rows)
+        self.assertIn(['HAZOP & SIL', '2,500.00'], rows)
+        text = container_text(document)
+        for expected in ('Scope of work', 'On site', 'Award to supplier'):
+            self.assertIn(expected, text)
+        self.assertNotIn('<', text)
+        self.assertNotIn('alert', text)
+
+    def test_unformatted_text_keeps_tabs_lines_and_angle_brackets(self):
+        source = 'A.1\tHAZOP\t2,500.00\nValve <DN50> a < b'
+        text = docx_text(build_purchase_requisition_docx(self.record(description_reason=source)))
+        self.assertIn('A.1\tHAZOP\t2,500.00', text)
+        self.assertIn('Valve <DN50> a < b', text)
+
+    def test_single_source_justification_prints_only_for_a_single_source_request(self):
+        one, two = [{'name': 'A'}], [{'name': 'A'}, {'name': 'B'}]
+        export = lambda **changes: docx_text(build_purchase_requisition_docx(self.record(**changes)))  # noqa: E731
+        text = export(single_source_justification='As per standard rates from 2021.', selected_vendors=one)
+        self.assertIn('Single source justification', text)
+        self.assertIn('As per standard rates from 2021.', text)
+        self.assertNotIn('Single source', export(single_source_justification='', selected_vendors=one))
+        self.assertNotIn('Single source', export(single_source_justification='Old text', selected_vendors=two))
+
     def record(self, **changes):
         return {
             'pr_number': 'RAD-PRJ-PR-0910_2026', 'status': 'draft', 'status_display': 'Draft',

@@ -21,6 +21,7 @@ from datetime import timedelta
 from apps.core.project_models import Project as CoreProject
 from .services.document_filenames import build_procurement_pdf_filename
 from .services.requisition_word_export import build_purchase_requisition_docx, DOCX_MIME_TYPE
+from .services.requisition_rich_text import plain_text
 from .services.employee_display import normalize_ceo_workflow
 from .services.purchase_order_exports import (
     build_purchase_order_docx,
@@ -441,7 +442,9 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
             str(pr.issued_by_id) != str(self.request.user.id)
             and not RequisitionWorkflowService._is_super_admin(self.request.user)
         ):
-            raise PermissionDenied('Only the requisition issuer may modify this requisition.')
+            raise PermissionDenied(
+                'Only the requisition issuer may delete this requisition.' if deletable
+                else 'Purchase Requisition update permission is required to modify a requisition issued by a colleague.')
 
         if deletable:
             return
@@ -449,9 +452,15 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         # Procurement may correct a requisition at any lifecycle status. The
         # serializer still protects workflow decisions and other audit fields.
 
+    def _enforce_team_mutation(self, pr):
+        """Issuer, or any colleague whose role grants requisition updates."""
+        if not RequisitionWorkflowService.can_maintain(pr, self.request.user):
+            raise PermissionDenied(
+                'Purchase Requisition update permission is required to modify a requisition issued by a colleague.')
+
     def update(self, request, *args, **kwargs):
         # A module-wide update grant includes correcting pending assignments.
-        # Owner-only source-evidence review/deletion use their separate guards.
+        # Deletion and cancellation remain with the issuer.
         from apps.rbac.action_policy import request_action_allowed
         if not request_action_allowed(request, 'procurement_requisitions', 'update'):
             self._enforce_owner_mutation(self.get_object())
@@ -464,7 +473,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         from .services.pr_source_approval_review import SourceApprovalReviewError
 
         pr = self.get_object()
-        self._enforce_owner_mutation(pr)
+        self._enforce_team_mutation(pr)
         try:
             updated = edit_requisition_source_approval(pr.pk, request.user, request.data)
         except SourceApprovalReviewError as exc:
@@ -480,7 +489,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         if not request_action_allowed(request, 'procurement_requisitions', 'update'):
             raise PermissionDenied('Purchase requisition update permission is required to change its source review.')
         pr = self.get_object()
-        self._enforce_owner_mutation(pr)
+        self._enforce_team_mutation(pr)
         try:
             updated = edit_requisition_source_review(pr.pk, request.user, request.data)
         except SourceApprovalReviewError as exc:
@@ -1425,7 +1434,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             observed = self.get_object()
             pr = PurchaseRequisition.objects.select_for_update().get(pk=observed.pk)
-            self._enforce_owner_mutation(pr)
+            self._enforce_team_mutation(pr)
             RequisitionWorkflowService._check_decision_precondition(
                 pr, request.data.get('expected_updated_at', empty),
             )
@@ -1517,7 +1526,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             observed = self.get_object()
             pr = PurchaseRequisition.objects.select_for_update().get(pk=observed.pk)
-            self._enforce_owner_mutation(pr)
+            self._enforce_team_mutation(pr)
             check_requisition_precondition(pr, request.data.get('expected_updated_at', empty))
             workflow = request.data.get('approval_workflow_config')
             if workflow is not None and canonicalize_pr_status(pr.status) == 'draft':
@@ -1563,7 +1572,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def upload_attachment(self, request, pk=None):
         pr = self.get_object()
-        self._enforce_owner_mutation(pr)
+        self._enforce_team_mutation(pr)
         files = request.FILES.getlist('files', [])
         
         if not files:
@@ -1814,6 +1823,25 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         story.append(Table([["", totals_table]], colWidths=[3.9 * inch, 3.6 * inch]))
         story.append(Spacer(1, 12))
 
+        from html import escape
+        from .services.requisition_word_export import applicable_single_source_justification
+        justification = applicable_single_source_justification(
+            getattr(pr, 'single_source_justification', ''), getattr(pr, 'selected_vendors', None),
+            getattr(pr, 'price_remarks_data', None),
+        )
+        if justification:
+            justification_table = Table([
+                [Paragraph('SINGLE SOURCE JUSTIFICATION', style_label)],
+                [Paragraph(escape(justification).replace('\n', '<br/>'), style_value)],
+            ], colWidths=[7.5 * inch])
+            justification_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, -1), BG_LIGHT),
+                ('BOX', (0, 0), (-1, -1), 1, BORDER_COLOR),
+                ('PADDING', (0, 0), (-1, -1), 8),
+            ]))
+            story.append(justification_table)
+            story.append(Spacer(1, 12))
+
         pm_name = pr.pm_name.get_full_name() if pr.pm_name else 'N/A'
         vp_name = pr.vp_op_name.get_full_name() if pr.vp_op_name else 'N/A'
         pm_date = pr.pm_approved_at.strftime('%Y-%m-%d %H:%M UTC') if pr.pm_approved_at else 'N/A'
@@ -1942,7 +1970,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
             
             ws.cell(row=row_num, column=1, value=pr.pr_number)
             ws.cell(row=row_num, column=2, value=pr.po_manually_entered or pr.po_number_reference or 'N/A')
-            ws.cell(row=row_num, column=3, value=pr.product_service or pr.description_reason)
+            ws.cell(row=row_num, column=3, value=pr.product_service or plain_text(pr.description_reason))
             ws.cell(row=row_num, column=4, value=pr.project_department or pr.project)
             ws.cell(row=row_num, column=5, value=pr.supplier_name or 'N/A')
             ws.cell(row=row_num, column=6, value=float(pr.total_price) if pr.total_price else 0)
@@ -2000,7 +2028,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
                 'id': str(pr.id),
                 'pr_number': pr.pr_number,
                 'po_number': pr.po_manually_entered or pr.po_number_reference or 'N/A',
-                'description': pr.product_service or pr.description_reason,
+                'description': pr.product_service or plain_text(pr.description_reason),
                 'project': pr.project_department or pr.project,
                 'supplier': pr.supplier_name,
                 'value': float(pr.total_price) if pr.total_price else 0,
@@ -2031,7 +2059,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
             {
                 'id': str(pr.id),
                 'pr_number': pr.pr_number,
-                'description': pr.product_service or pr.description_reason,
+                'description': pr.product_service or plain_text(pr.description_reason),
                 'rejection_reason': pr.rejection_reason,
                 'rejected_at': pr.updated_at.isoformat() if pr.updated_at else None,
                 'escalated': pr.rejection_escalated_to_moe or pr.rejection_escalated_to_mop
@@ -2046,7 +2074,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
             {
                 'id': str(pr.id),
                 'pr_number': pr.pr_number,
-                'description': pr.product_service or pr.description_reason,
+                'description': pr.product_service or plain_text(pr.description_reason),
                 'escalated_to': 'MoE' if pr.rejection_escalated_to_moe else 'MoP',
                 'escalation_notes': pr.escalation_notes,
                 'resolved': pr.escalation_resolved,

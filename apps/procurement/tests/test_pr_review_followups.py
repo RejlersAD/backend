@@ -240,10 +240,11 @@ class SavedSourceReviewFollowupTests(TestCase):
         self.assertEqual(again.status_code, 200, again.data)
         self.assertEqual(self.snapshot(), after)
 
-    def test_saved_annotation_requires_owner_update_grant_and_current_source(self):
+    def test_saved_annotation_requires_update_grant_and_current_source(self):
         self.seed_additional()
         before = self.snapshot()
         payload = self.review_payload()
+        self.grant(self.reader, 'update', False)
         self.client.force_authenticate(self.reader)
         response = self.client.post(self.detail_url + 'source-review/', payload, format='json')
         self.assertEqual(response.status_code, 403, response.data)

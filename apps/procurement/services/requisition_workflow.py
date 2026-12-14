@@ -105,6 +105,23 @@ class RequisitionWorkflowService:
             return False
 
     @classmethod
+    def can_maintain(cls, pr, actor):
+        """Correct, revise and submit: the issuer, or a colleague RBAC lets update.
+
+        The role grant decides who is on the team; department text is free-form
+        and never used. Deleting and cancelling stay with the issuer, and
+        approval decisions are still limited to the assigned approver.
+        """
+        if str(pr.issued_by_id) == str(getattr(actor, 'pk', None) or getattr(actor, 'id', None)):
+            return True
+        if cls._is_super_admin(actor):
+            return True
+        if not getattr(actor, 'is_authenticated', False):
+            return False
+        from apps.rbac.action_policy import module_action_allowed
+        return module_action_allowed(actor, 'procurement_requisitions', 'update')
+
+    @classmethod
     def _workflow(cls, pr, *, allow_empty=False):
         workflow = normalize_ceo_workflow(
             pr.approval_workflow_config,
@@ -508,9 +525,10 @@ class RequisitionWorkflowService:
 
     @classmethod
     def _submit_locked(cls, pr, actor):
-        if str(pr.issued_by_id) != str(actor.id) and not cls._is_super_admin(actor):
-            raise PermissionDenied('Only the requisition issuer may submit this draft.')
-        
+        if not cls.can_maintain(pr, actor):
+            raise PermissionDenied(
+                'Only the requisition issuer or a colleague with Purchase Requisition update permission may submit this draft.')
+
         current_status = canonicalize_pr_status(pr.status)
         if current_status in cls.ACTIVE_REVIEW_STATUSES:
             return pr
@@ -564,6 +582,18 @@ class RequisitionWorkflowService:
         pr.status = 'submitted'
         pr.rejection_reason = ''
         pr.save()
+        if pr.issued_by_id and str(pr.issued_by_id) != str(getattr(actor, 'pk', None) or actor.id):
+            # The PR keeps its issuer, so record who actually started the review.
+            from apps.rbac.utils import create_audit_log
+            create_audit_log(
+                user=actor,
+                action='update',
+                resource_type='PurchaseRequisition',
+                resource_id=str(pr.pk),
+                resource_repr=pr.pr_number,
+                changes={'status': {'before': current_status, 'after': 'submitted'}},
+                metadata={'command': 'submit_requisition', 'submitted_for_issuer_id': str(pr.issued_by_id)},
+            )
         if first_level is not None:
             cls._notify_level(pr, workflow, first_level)
         return pr

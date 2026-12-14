@@ -35,7 +35,7 @@ def _authorized(pr, request):
     actor = getattr(request, 'user', None)
     return bool(
         actor and actor.is_authenticated and actor.is_active
-        and (str(pr.issued_by_id) == str(actor.pk) or RequisitionWorkflowService._is_super_admin(actor))
+        # Holding the update grant is also what lets a colleague reopen it.
         and request_action_allowed(request, 'procurement_requisitions', 'update')
     )
 
@@ -62,7 +62,7 @@ def _snapshot(pr):
 def reopen_requisition(requisition_id, request, expected_updated_at=empty):
     pr = get_object_or_404(PurchaseRequisition.objects.select_for_update(), pk=requisition_id)
     if not _authorized(pr, request):
-        raise PermissionDenied('Only the requisition issuer with Purchase Requisition update permission may reopen this request.')
+        raise PermissionDenied('Purchase Requisition update permission is required to reopen this request.')
     if expected_updated_at is empty:
         raise ValidationError({'expected_updated_at': 'Reload the requisition before reopening it.'})
     check_requisition_precondition(pr, expected_updated_at)
