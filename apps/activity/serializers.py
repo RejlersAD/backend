@@ -106,7 +106,7 @@ class UserSessionSerializer(serializers.ModelSerializer):
             'user',
             'user_name',
             'user_email',
-            'session_key',
+            # 'session_key' is never returned: it identified a login session (V-01).
             'created_at',
             'last_activity',
             'expires_at',

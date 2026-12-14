@@ -12,6 +12,14 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+@database_sync_to_async
+def activity_feed_allowed(user):
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return False
+    from .views import can_view_all_activity
+    return can_view_all_activity(user)
+
+
 class ActivityStreamConsumer(AsyncWebsocketConsumer):
     """
     WebSocket consumer for real-time activity streaming
@@ -19,6 +27,13 @@ class ActivityStreamConsumer(AsyncWebsocketConsumer):
     
     async def connect(self):
         """Handle WebSocket connection"""
+        # System-wide activity (users, IPs, request details): audit grant only (V-01).
+        if not await activity_feed_allowed(self.scope.get('user')):
+            # Accept only to deliver a distinguishable 4003 close; no data is
+            # sent and the socket never joins the group.
+            await self.accept()
+            await self.close(code=4003)
+            return
         self.room_group_name = 'activity_stream'
         
         # Join room group
@@ -58,6 +73,8 @@ class ActivityStreamConsumer(AsyncWebsocketConsumer):
     
     async def disconnect(self, close_code):
         """Handle WebSocket disconnection"""
+        if not hasattr(self, 'room_group_name'):
+            return  # refused before joining the group
         await self.channel_layer.group_discard(
             self.room_group_name,
             self.channel_name

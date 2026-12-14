@@ -125,6 +125,13 @@ except ImportError:
         },
     }
 
+# Session credentials never leave Production (V-01): a copied session key is a
+# reusable login cookie. These tables are refused even if a generated config
+# or --tables names them.
+NEVER_SYNC_TABLES = frozenset({'django_session', 'user_session'})
+SYNC_TABLE_CONFIG = {table: cfg for table, cfg in SYNC_TABLE_CONFIG.items()
+                     if table not in NEVER_SYNC_TABLES}
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 

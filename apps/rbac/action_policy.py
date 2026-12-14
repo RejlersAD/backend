@@ -66,6 +66,7 @@ ROUTE_MODULES = {
     'sales/quotes/': 'sales_proposals', 'sales/frameworks/': 'sales_frameworks',
     'sales/forecasts/': 'sales_forecasts', 'sales/project-handovers/': 'sales_handovers',
     'sales/mailbox-connections/': 'sales_email_intake', 'sales/email-intakes/': 'sales_email_intake',
+    'sales/company-evidence/': 'sales_company_evidence',
     'sales/': 'sales_overview',
     'hr/self-service-workspace/': 'hr_self_service',
     'hr/service-requests/': 'hr_self_service',
@@ -80,6 +81,9 @@ ROUTE_MODULES = {
     'rbac/organizations/': 'org_settings', 'rbac/audit-logs/': 'audit_logs',
     'rbac/storage/': 'file_storage', 'rbac/analytics/': 'admin_dashboard',
     'rbac/admin/': 'admin_dashboard', 'rbac/ai-champion/': 'ai_champion',
+    # System-wide usage analytics (all users' roster and activity): administrators and
+    # roles explicitly granted the Admin Dashboard service only (V-03).
+    'usage/': 'admin_dashboard',
     'dashboard/personal/project-control/': 'project_control',
     'dashboard/aws-status/': 'file_storage', 'dashboard/aws-report/': 'file_storage',
     'analytics/': 'reports', 'marketing-analytics/': 'reports',
@@ -221,8 +225,16 @@ CREATE_OPERATIONS = {
 }
 
 
-def route_module(path):
+# A DRF format-suffix route ("sales/quotes.json") is the same resource as "sales/quotes/".
+# Registered patterns carry the suffix as a regex group, request paths as ".<format>".
+_PATTERN_FORMAT_SUFFIX = re.compile(r'\\\.\(\?P<format>[^)]*\)[/?$]*$')
+
+
+def route_module(path, format_suffix=None):
     path = re.sub(r'^/?api/v\d+/', '', path)
+    path = _PATTERN_FORMAT_SUFFIX.sub('/', path)
+    if format_suffix:
+        path = re.sub(r'\.%s/?$' % re.escape(format_suffix), '/', path)
     return next((ROUTE_MODULES[prefix] for prefix in sorted(ROUTE_MODULES, key=len, reverse=True)
                  if path.startswith(prefix)), None)
 
@@ -559,7 +571,8 @@ def request_module(request, view):
     from .rbac_config import ALL_MODULES_CATALOGUE
     if view.__class__.__module__ == 'apps.procurement.views' and view.__class__.__name__ == 'PurchaseRequisitionViewSet' and getattr(view, 'action', '') in {'convert_to_po', 'link_purchase_order'}:
         return 'procurement_orders'
-    module = route_module(getattr(request, 'path', ''))
+    match = getattr(request, 'resolver_match', None)
+    module = route_module(getattr(request, 'path', ''), (match.kwargs.get('format') if match else None))
     specific = required_service(view)
     return specific if specific in {row['code'] for row in ALL_MODULES_CATALOGUE} else module or specific
 

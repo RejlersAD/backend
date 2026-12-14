@@ -16,7 +16,7 @@ def _plain(value):
     return project_email_body(value, 'html')['body_text']
 
 
-def extract_analysis_chunks(stream, name, size):
+def extract_analysis_chunks(stream, name, size, *, coverage=None):
     """Return ([(location,text)], diagnostic). A diagnostic denotes incomplete reading."""
     if size > SOURCE_BYTES:
         return [], 'source_too_large'
@@ -26,18 +26,31 @@ def extract_analysis_chunks(stream, name, size):
         import pymupdf
         doc = pymupdf.open(stream=stream.read(SOURCE_BYTES + 1), filetype='pdf')
         try:
+            if coverage is not None:
+                coverage.update(page_count=doc.page_count, pages_processed=[], pages_failed=[], pages_truncated=[])
             total = 0
             for index, page in enumerate(doc):
-                text = page.get_text()
+                try:
+                    text = page.get_text()
+                except (RuntimeError, ValueError):
+                    text = ''
                 if not text.strip():
                     diagnostic = 'some_pages_have_no_text'
+                    if coverage is not None:
+                        coverage['pages_failed'].append(index + 1)
                 if total + len(text) > MAX_TEXT:
                     text = text[:MAX_TEXT - total]
                     diagnostic = 'text_limit'
+                    if coverage is not None:
+                        coverage['pages_truncated'].append(index + 1)
+                elif text.strip() and coverage is not None:
+                    coverage['pages_processed'].append(index + 1)
                 if text.strip():
                     pieces.append((f'Page {index + 1}', text))
                 total += len(text)
                 if total >= MAX_TEXT:
+                    if index + 1 < doc.page_count:
+                        diagnostic = 'text_limit'
                     break
         finally:
             doc.close()
@@ -55,7 +68,9 @@ def extract_analysis_chunks(stream, name, size):
             diagnostic = 'embedded_attachments_not_read'
     elif suffix in {'.docx', '.xlsx', '.pptx'}:
         # XML container budgets remain shared with the existing safe extractor.
-        text = _xml_text(stream, suffix, text_limit=MAX_TEXT, all_parts=True)
+        detail = coverage if coverage is not None else {}
+        docx_parts = [] if suffix == '.docx' else None
+        text = _xml_text(stream, suffix, text_limit=MAX_TEXT, all_parts=True, coverage=detail, docx_parts=docx_parts)
         pieces = [('Document text', text)]
         diagnostic = ''
         if suffix == '.xlsx':
@@ -91,9 +106,13 @@ def extract_analysis_chunks(stream, name, size):
                         break
             finally:
                 workbook.close()
-        # DOCX body only: headers/footers and embedded objects are not read.
         elif suffix == '.docx':
-            diagnostic = 'document_body_only'
+            pieces, remaining = [], MAX_TEXT
+            for path, value in docx_parts:
+                pieces.append((PurePosixPath(path).stem, value[:remaining]))
+                remaining -= min(remaining, len(value))
+            if detail.get('unresolved_parts'):
+                diagnostic = 'docx_embedded_content_unread'
         if len(text) >= MAX_TEXT:
             diagnostic = 'text_limit'
     elif suffix in {'.txt', '.csv', '.md', '.log', '.html', '.htm'}:
@@ -113,8 +132,8 @@ def extract_analysis_chunks(stream, name, size):
     chunks = []
     for location, text in pieces:
         for offset in range(0, len(text), CHUNK_CHARS):
-            value = text[offset:offset + CHUNK_CHARS].strip()
-            if value:
+            value = text[offset:offset + CHUNK_CHARS]
+            if value.strip():
                 chunks.append((f'{location}, part {offset // CHUNK_CHARS + 1}', value))
     return chunks, diagnostic or ('' if chunks else 'no_readable_text')
 

@@ -1413,6 +1413,8 @@ if USE_S3:
         logger.debug("WARNING  USE_S3=True but AWS_STORAGE_BUCKET_NAME not set. Using local storage.")
         MEDIA_ROOT = BASE_DIR / 'media'
         MEDIA_URL = '/media/'
+        # V-05: private document prefixes get expiring signed URLs (apps.core.private_media).
+        DEFAULT_FILE_STORAGE = 'apps.core.private_media.SignedFileSystemStorage'
         STATIC_ROOT = BASE_DIR / 'staticfiles'
         STATIC_URL = '/static/'
         STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
@@ -1420,6 +1422,9 @@ else:
     # Local storage configuration (development/production without S3)
     MEDIA_ROOT = BASE_DIR / 'media'
     MEDIA_URL = '/media/'
+    # V-05: private document prefixes get expiring signed URLs (apps.core.private_media),
+    # the local counterpart of private S3 objects with presigned URLs.
+    DEFAULT_FILE_STORAGE = 'apps.core.private_media.SignedFileSystemStorage'
     STATIC_ROOT = BASE_DIR / 'staticfiles'
     STATIC_URL = '/static/'
     STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'

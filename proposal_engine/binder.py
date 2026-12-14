@@ -2,8 +2,127 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
+from .build_info import pdf_keywords
 from .docxkit import build_frontmatter
+
+
+def bind_authored_master(plan, config, converter, master_path, out_pdf, findings):
+    """Render the editable Word master and replace its annex locator pages with evidence."""
+    import pymupdf
+
+    from .master import SEGMENT_TAG, authored_segments, build_authored_master
+
+    segments = list(authored_segments(plan))
+    external = {index: converter.to_pdf(row['path']) for index, (_, _, row) in enumerate(segments)
+                if row and row['ext'] != 'docx'}
+    lengths = {}
+    for index, path in external.items():
+        with pymupdf.open(str(path)) as source:
+            lengths[index] = len(source)
+
+    wanted = {}
+    for attempt in range(3):
+        stage_findings = []
+        build_authored_master(plan, config, master_path, stage_findings, toc_pages=wanted)
+        with pymupdf.open(str(converter.to_pdf(master_path))) as source:
+            anchors = _master_anchors(source, SEGMENT_TAG, len(segments))
+            starts = {}
+            for index, (entry, _, _) in enumerate(segments):
+                starts.setdefault(entry['key'], 1 + anchors[index][0] + sum(
+                    length - 1 for annex, length in lengths.items() if annex < index))
+            actual = {entry['number']: starts[entry['key']] for entry in plan if entry['toc']}
+            if wanted != actual:
+                wanted = actual
+                continue
+            page_map = _assemble_master_pdf(source, anchors, segments, external, plan, starts, config, out_pdf)
+            _clear_master_anchors(master_path, SEGMENT_TAG)
+            findings.extend(stage_findings)
+            _validate_master_toc(out_pdf, page_map, plan, wanted, findings)
+            return page_map
+    raise ValueError('The Word master pagination did not settle after recalculating the final contents pages.')
+
+
+def _clear_master_anchors(path, tag):
+    from docx import Document
+
+    master = Document(path)
+    for paragraph in master.paragraphs:
+        if re.fullmatch(tag + r'\d{5}', paragraph.text):
+            paragraph.runs[0].text = ''  # retain the line height used for pagination
+    master.save(path)
+
+
+def _master_anchors(pdf, tag, count):
+    anchors = {}
+    for index, page in enumerate(pdf):
+        for word in page.get_text('words'):
+            match = re.fullmatch(tag + r'(\d{5})', word[4])
+            if match:
+                key = int(match[1])
+                if key in anchors:
+                    raise ValueError('The Word master contains a duplicate assembly anchor.')
+                anchors[key] = index, word[:4]
+    if (set(anchors) != set(range(count)) or anchors[0][0] != 0
+            or any(anchors[i][0] >= anchors[i + 1][0] for i in range(count - 1))):
+        raise ValueError(f'The Word master must start each section on its own page ({len(anchors)}/{count} anchors found).')
+    return anchors
+
+
+def _assemble_master_pdf(source, anchors, segments, external, plan, starts, config, out_pdf):
+    import pymupdf
+
+    pages = []
+    with pymupdf.open() as binder:
+        for index, (entry, component, row) in enumerate(segments):
+            first, rect = anchors[index]
+            stop = anchors[index + 1][0] if index + 1 < len(segments) else len(source)
+            if index in external:
+                if stop - first != 1:
+                    raise ValueError(f"The annex locator for {row['name']} must occupy one page.")
+                with pymupdf.open(str(external[index])) as annex:
+                    binder.insert_pdf(annex)
+                    count = len(annex)
+            else:
+                page = source[first]
+                page.add_redact_annot(pymupdf.Rect(rect), fill=False, cross_out=False)
+                page.apply_redactions(images=0, graphics=0, text=0)
+                binder.insert_pdf(source, from_page=first, to_page=stop - 1)
+                count = stop - first
+            start = len(pages)
+            pages.extend({'page': start + offset + 1, 'section': entry['key'], 'component': component,
+                          'source': row['rel'] if row else 'generated', 'source_page': offset + 1,
+                          'experience_evidence': bool(row and row.get('experience_evidence')),
+                          'editable': index not in external} for offset in range(count))
+        outline, previous = [], 0
+        for entry in plan:
+            if entry['key'] in starts:
+                level = min(entry['depth'], previous + 1)
+                outline.append([level, entry['label'], starts[entry['key']]])
+                previous = level
+        binder.set_toc(outline)
+        binder.set_metadata({'title': config['_title'], 'creator': 'proposal_engine', 'producer': 'proposal_engine',
+                             'keywords': pdf_keywords(config.get('_build_identity'))})
+        binder.save(str(out_pdf), garbage=4, deflate=True)
+    return pages
+
+
+def _validate_master_toc(pdf_path, page_map, plan, page_refs, findings):
+    import pymupdf
+
+    with pymupdf.open(str(pdf_path)) as pdf:
+        contents = ' '.join(' '.join(pdf[item['page'] - 1].get_text().split())
+                            for item in page_map if item['component'] == 'generated:toc')
+        for entry in plan:
+            if not entry['toc']:
+                continue
+            number, title = entry['number'], ' '.join(entry['title'].split())
+            expected = page_refs[number]
+            pattern = rf'(?<![\d.]){re.escape(number)}\s*{re.escape(title)}[\s.]+{expected}(?!\d)'
+            if not re.search(pattern, contents, re.I):
+                findings.append(('ERROR', 'TOC_PAGE_REFERENCE_UNVERIFIED',
+                                 f'{entry["label"]}: expected a contents reference to page {expected}.'))
 
 
 def _slice(count, spec):
@@ -13,21 +132,33 @@ def _slice(count, spec):
     return list(range(count))[slice(int(start) if start else None, int(stop) if stop else None)]
 
 
-def build_binder(plan, config, converter, work_dir, out_pdf, findings):
+def build_binder(plan, config, converter, work_dir, out_pdf, findings, *, archived_frontmatter=False):
     import pymupdf
 
     work_dir = Path(work_dir)
-    toc_entries = [(entry['number'] or '', entry['title'].upper()) for entry in plan
-                   if entry['toc'] and entry['depth'] <= 2 and not entry['subdivider'] and entry['number']]
+    toc_entries = [(entry['number'], entry['title'] if entry.get('exact_title') else entry['title'].upper())
+                   for entry in plan if entry['toc'] and not entry['subdivider'] and entry['number']
+                   and (entry.get('exact_title') or entry['depth'] <= 2)]
     divider_entries = [entry for entry in plan if entry['divider'] or entry['subdivider']]
     labels = [entry['label'] for entry in divider_entries]
-    front_docx = build_frontmatter(config['templates']['divider'], toc_entries, labels, work_dir / 'frontmatter.docx')
-    front_pdf = pymupdf.open(str(converter.to_pdf(front_docx, update_fields=True)))
-    if front_pdf.page_count != 1 + len(labels):
-        findings.append(('ERROR', 'FRONTMATTER_LAYOUT',
-                         f'Generated TOC/dividers rendered {front_pdf.page_count} pages; expected {1 + len(labels)} '
-                         '(each divider must be exactly one page)'))
-    divider_page = {entry['key']: index + 1 for index, entry in enumerate(divider_entries)}
+    exact_titles = any(entry.get('exact_title') for entry in plan)
+    front_pdf = None
+    if not archived_frontmatter:
+        front_docx = build_frontmatter(config['templates']['divider'], toc_entries, labels,
+                                       work_dir / 'frontmatter.docx', exact_case=exact_titles)
+        front_pdf = pymupdf.open(str(converter.to_pdf(front_docx, update_fields=True)))
+        if front_pdf.page_count != 1 + len(labels) and not exact_titles:
+            findings.append(('ERROR', 'FRONTMATTER_LAYOUT',
+                             f'Generated TOC/dividers rendered {front_pdf.page_count} pages; expected {1 + len(labels)} '
+                             '(each divider must be exactly one page)'))
+    toc_count = max(1, front_pdf.page_count - len(labels)) if front_pdf is not None else 0
+    divider_page = {entry['key']: index + toc_count for index, entry in enumerate(divider_entries)}
+    if front_pdf is not None and exact_titles:
+        for entry in divider_entries:
+            index = divider_page[entry['key']]
+            if (index >= front_pdf.page_count or ' '.join(entry['label'].split()).casefold()
+                    not in ' '.join(front_pdf[index].get_text().split()).casefold()):
+                findings.append(('ERROR', 'FRONTMATTER_LAYOUT', f"Could not verify the divider for {entry['label']}"))
 
     binder = pymupdf.open()
     page_map, outline = [], []
@@ -44,9 +175,9 @@ def build_binder(plan, config, converter, work_dir, out_pdf, findings):
     for entry in plan:
         level = min(entry['depth'], 3)
         first_page = None
-        if entry['generated'] == 'toc':
-            first_page = add(front_pdf, [0], entry['key'], 'generated:toc', 'generated')
-        if entry['key'] in divider_page:
+        if front_pdf is not None and entry['generated'] == 'toc':
+            first_page = add(front_pdf, list(range(toc_count)), entry['key'], 'generated:toc', 'generated')
+        if front_pdf is not None and entry['key'] in divider_page:
             page = divider_page[entry['key']]
             if page < front_pdf.page_count:
                 first_page = add(front_pdf, [page], entry['key'], 'generated:divider', 'generated')
@@ -66,10 +197,17 @@ def build_binder(plan, config, converter, work_dir, out_pdf, findings):
                         findings.append(('INFO', 'BLANK_PAGE_DROPPED',
                                          f"{row['rel']}: {dropped} trailing page(s) with letterhead only removed"))
                 if not pages:
-                    findings.append(('WARN', 'EMPTY_SLICE', f"{row['rel']}: page range {component['pages']} selects no pages"))
+                    document.close()
+                    severity = 'ERROR' if component.get('reference_pages') else 'WARN'
+                    findings.append((severity, 'EMPTY_SLICE', f"{row['rel']}: page range {component['pages']} selects no pages"))
                     continue
                 start = add(document, pages, entry['key'], component['key'], row['rel'])
+                document.close()
                 first_page = first_page or start
+                expected = component.get('reference_pages')
+                if expected is not None and [start, start + len(pages) - 1] != expected:
+                    findings.append(('ERROR', 'REFERENCE_RANGE_MISMATCH',
+                                     f"{entry['label']} / {component['key']}: expected binder pages {expected}"))
                 component.setdefault('binder_pages', []).append((start, start + len(pages) - 1, row['rel']))
         if first_page:
             outline.append([level, entry['label'], first_page])
@@ -78,12 +216,22 @@ def build_binder(plan, config, converter, work_dir, out_pdf, findings):
     for item in outline:
         item[0] = min(item[0], previous + 1)
         previous = item[0]
-    stamped = apply_stamp(binder, page_map, plan, config.get('templates', {}).get('stamp'))
+    if front_pdf is not None:
+        front_pdf.close()
+    controlled_draft = config.get('_controlled_evidence_draft')
+    if controlled_draft and binder.page_count:
+        # Mark the generated cover once. Never overprint the immutable annex pages.
+        cover = binder[0]
+        if 'CONTROLLED INTERNAL DRAFT' not in ' '.join(cover.get_text().split()).upper():
+            cover.insert_text((32, 26), 'CONTROLLED INTERNAL DRAFT', fontsize=11, fontname='hebo',
+                              color=(0.54, 0.10, 0.11), overlay=True)
+    stamped = None if archived_frontmatter or controlled_draft else apply_stamp(
+        binder, page_map, plan, config.get('templates', {}).get('stamp'))
     if stamped is not None:
         findings.append(('INFO', 'COMPANY_STAMP', f'Company stamp applied to {stamped} pages'))
     binder.set_toc(outline)
     binder.set_metadata({'title': config.get('_title', 'Technical Proposal'), 'creator': 'proposal_engine',
-                         'producer': 'proposal_engine'})
+                         'producer': 'proposal_engine', 'keywords': pdf_keywords(config.get('_build_identity'))})
     # garbage=4 merges identical streams: LibreOffice repeats slide images per page (327 MB → 20 MB, lossless).
     binder.save(str(out_pdf), garbage=4, deflate=True)
     return page_map
