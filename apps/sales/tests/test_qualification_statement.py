@@ -118,15 +118,31 @@ class QualificationWithAITests(SimpleTestCase):
 
 
 class QualificationTableRenderingTests(SimpleTestCase):
-    def test_signatory_is_framed_at_the_foot_of_the_page(self):
+    def test_signing_space_sits_below_the_prompt_in_document_flow(self):
         part, cfg = part_and_config('deterministic')
         blocks = qs.draft_qualification(part, [OPEN], [], FACTS, cfg)['blocks']
-        self.assertEqual([block.get('anchor') for block in blocks[-2:]], ['page_bottom', 'page_bottom'])
+        self.assertEqual([block.get('anchor') for block in blocks[-2:]], [None, None])
+        self.assertEqual(blocks[-2]['space_before'], 12)
+        self.assertEqual(blocks[-1]['space_before'], qs.SIGNATURE_SPACE)
         document = Document()
         write_blocks(document, blocks, numbered=False)
         frame = document.paragraphs[-1]._p.pPr.find(
             '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}framePr')
-        self.assertEqual(frame.get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}yAlign'), 'bottom')
+        self.assertIsNone(frame)
+        self.assertEqual(document.paragraphs[-2].text, 'Signed by:')
+        self.assertEqual(document.paragraphs[-1].paragraph_format.space_before.pt, qs.SIGNATURE_SPACE)
+
+    def test_legacy_bottom_anchored_signatory_is_rendered_in_document_flow(self):
+        document = Document()
+        write_blocks(document, [
+            {'type': 'paragraph', 'text': 'Signed by:', 'anchor': 'page_bottom'},
+            {'type': 'paragraph', 'text': 'Name: Mr. Jarmo Suominen\nTitle: CEO', 'anchor': 'page_bottom'},
+        ], numbered=False)
+        for paragraph in document.paragraphs:
+            self.assertIsNone(paragraph._p.pPr.find(
+                '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}framePr'))
+        self.assertEqual(document.paragraphs[-2].paragraph_format.space_before.pt, 12)
+        self.assertEqual(document.paragraphs[-1].paragraph_format.space_before.pt, qs.SIGNATURE_SPACE)
 
     def test_caption_rows_span_the_table_and_the_index_column_stays_readable(self):
         document = Document()

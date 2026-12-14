@@ -217,9 +217,31 @@ def _anthropic_client(config):
     )
 
 
+def _billing_error(error):
+    """True when the provider refused because the account has no credit or quota left.
+
+    Only the provider's error type/code and one fixed phrase are inspected; the provider's
+    message is never returned, stored or logged. Other 400 responses stay provider_request.
+    """
+    body = getattr(error, 'body', None)
+    # Anthropic: {'type': 'error', 'error': {...}}; OpenAI: the inner error object itself.
+    detail = body.get('error') if isinstance(body, dict) and isinstance(body.get('error'), dict) else body
+    if not isinstance(detail, dict):
+        return False
+    kind = detail.get('type') if isinstance(detail.get('type'), str) else ''
+    code = detail.get('code') if isinstance(detail.get('code'), str) else ''
+    if kind == 'billing_error' or 'insufficient_quota' in (kind, code):
+        return True
+    message = detail.get('message') if isinstance(detail.get('message'), str) else ''
+    return (type(error).__name__ == 'BadRequestError' and kind == 'invalid_request_error'
+            and 'credit balance is too low' in message.casefold())
+
+
 def _provider_error(error):
     # Class names are allowlisted; the provider's body/message/header values may
     # contain private source data and must never escape this boundary.
+    if _billing_error(error):
+        return 'provider_billing'
     return {
         'APITimeoutError': 'provider_timeout',
         'TimeoutError': 'provider_timeout',

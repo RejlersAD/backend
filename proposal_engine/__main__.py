@@ -18,6 +18,8 @@ def main(argv=None):
     build.add_argument('--config', help='proposal standard YAML (default: Rejlers ADNOC standard)')
     build.add_argument('--quote', help='quote reference of the bid being produced, e.g. Q-102134')
     build.add_argument('--reference', help='baseline proposal PDF for structural comparison')
+    build.add_argument('--reproduce-reference', action='store_true',
+                       help='assemble the pinned historical components for the configured reference')
     build.add_argument('--converter', choices=('auto', 'office', 'libreoffice'), default='auto')
     build.add_argument('--no-render', action='store_true', help='scan, extract and validate only')
     curate = sub.add_parser('curate-template', help='make a body template from an approved company document')
@@ -73,9 +75,13 @@ def main(argv=None):
             print(f"{item['severity']} {item['code']}: {item['message']}")
         print(f"change log: {args.out}/CHANGELOG.md")
         return 1 if errors else 0
-    result = build_proposal(args.sources, args.out, config_path=args.config, quote_ref=args.quote,
-                            reference_pdf=args.reference, converter_backend=args.converter,
-                            render=not args.no_render)
+    try:
+        result = build_proposal(args.sources, args.out, config_path=args.config, quote_ref=args.quote,
+                                reference_pdf=args.reference, converter_backend=args.converter,
+                                render=not args.no_render, review_render=not args.reproduce_reference,
+                                reproduce_reference=args.reproduce_reference)
+    except ValueError as error:
+        build.error(str(error))
     counts = result['counts']
     print(f"quote: {result['quote_ref']}  findings: {counts['ERROR']} ERROR / {counts['WARN']} WARN / {counts['INFO']} INFO")
     if result['comparison']:

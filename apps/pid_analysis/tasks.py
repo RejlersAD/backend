@@ -800,7 +800,7 @@ def run_instrument_index_task(
             'total':           len(instruments or []),
             'category_summary': category_summary,
             'excel_url':       (
-                f'/api/v1/pid_analysis/instrument-index/download-excel/{upload_id}/'
+                f'/api/v1/pid/instrument-index/download-excel/{upload_id}/'
                 if excel_available else None
             ),
         }

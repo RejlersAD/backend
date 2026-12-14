@@ -56,7 +56,6 @@ TENDER_SOURCE = re.compile(r'request for tender|\brft\b|scope of work|\bsow\b|te
                            r'\bTBs?(?:[\s_\-]*\d{1,3})?\b|addend|corrigendum|'
                            r'clarification|technical quer|\btq', re.I)
 PRIMARY_TYPES = {'RFT', 'SOW', 'Addendum', 'Bulletin'}
-MAX_COMPLIANCE_ROWS = 300
 
 
 RFT_SOURCE = re.compile(r'request for tender|\brft\b', re.I)
@@ -117,20 +116,21 @@ def gather_tender(quote, actor, source_keys):
     for source in report.sources.filter(source_key__in=list(source_keys)).prefetch_related('chunks').order_by('pk'):
         chunks = [{'location': chunk.location, 'text': chunk.text}
                   for chunk in sorted(source.chunks.all(), key=lambda item: item.ordinal) if chunk.text]
-        if not chunks:
-            continue
         metadata = source.metadata or {}
         sources.append({
             'source_key': source.source_key, 'source_id': source.pk, 'source_identity': source.identity,
             'source_name': metadata.get('name'), 'source_version': str(metadata.get('version') or ''),
+            'sha256': metadata.get('sha256') or '',
             'folder': metadata.get('folder'), 'source_path': metadata.get('source_path') or metadata.get('name'),
-            'parse_status': 'ready', 'parse_reason': source.diagnostic, 'chunks': chunks,
+            'parse_status': source.status, 'parse_reason': source.diagnostic, 'chunks': chunks,
+            'extraction_coverage': metadata.get('extraction_coverage') or {},
         })
     from proposal_engine.precedence import apply_precedence
 
-    requirements, amendments, _ = extract_tender_requirements(sources)
+    requirements, amendments, coverage = extract_tender_requirements(sources, intelligence=True)
     # The latest Tender Bulletin prevails: replaced requirements leave the active set (kept for audit).
     precedence = apply_precedence(requirements, amendments, sources)
+    precedence['extraction'] = coverage
     return precedence['active'], sources, precedence
 
 
@@ -157,7 +157,7 @@ def excerpt_pool(requirements, sources, max_chars):
     for s_index, source in enumerate(sources, 1):
         name = source.get('source_name') or source.get('source_path') or ''
         path = source.get('source_path') or name
-        rank = source_rank(path)
+        rank = source_rank(path, '\n'.join(str(chunk.get('text') or '') for chunk in source.get('chunks') or [])[:12000])
         for c_index, chunk in enumerate(source.get('chunks') or [], 1):
             text = chunk.get('text') or ''
             for w_index, start in enumerate(range(0, len(text), max_chars), 1):
@@ -167,7 +167,7 @@ def excerpt_pool(requirements, sources, max_chars):
                                  'location': str(chunk.get('location') or ''), 'text': window,
                                  'categories': [], 'requirement': False,
                                  'primary': bool(TENDER_SOURCE.search(path) or TENDER_SOURCE.search(name)),
-                                 'source_path': path, 'rank': rank})
+                                 'source_path': path, 'source_key': source.get('source_key'), 'rank': rank})
     return pool
 
 
@@ -228,6 +228,22 @@ def _payload(facts, part, excerpts, reviewer_note, package=None):
 
 TRANSIENT_PROVIDER_ERRORS = {'provider_unavailable', 'provider_rate_limit', 'provider_timeout'}
 RETRY_DELAY_SECONDS = 3
+BILLING_ERROR = 'provider_billing'
+
+
+class ProviderStop:
+    """Shared by every drafting call of one build. Once the AI provider reports that the account
+    has no credit, later calls of the build are not sent; calls already in flight finish normally."""
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    @property
+    def tripped(self):
+        return self._event.is_set()
+
+    def trip(self):
+        self._event.set()
 
 
 def _provider_failure(result):
@@ -235,18 +251,27 @@ def _provider_failure(result):
     return str(result.get('error_code') or '').startswith('provider_') or result.get('status') in ('unavailable', 'disabled')
 
 
-def _call(payload, schema, instructions):
+def _call(payload, schema, instructions, stop=None):
     from .email_ai_provider import analyze_technical_proposal_sources
 
+    def stopped():
+        return stop is not None and stop.tripped
+
+    if stopped():
+        return {'status': 'failed', 'error_code': BILLING_ERROR, 'not_sent': True}
     try:
         result = analyze_technical_proposal_sources(payload, schema, instructions=instructions, output_token_limit=3500)
-        if result.get('error_code') in TRANSIENT_PROVIDER_ERRORS:   # one retry after a short pause
+        if result.get('error_code') in TRANSIENT_PROVIDER_ERRORS and not stopped():   # one retry after a short pause
             time.sleep(RETRY_DELAY_SECONDS)
-            result = analyze_technical_proposal_sources(payload, schema, instructions=instructions, output_token_limit=3500)
-        if result.get('error_code') == 'provider_incomplete':  # output hit the cap: one shorter retry
+            if not stopped():
+                result = analyze_technical_proposal_sources(payload, schema, instructions=instructions,
+                                                            output_token_limit=3500)
+        if result.get('error_code') == 'provider_incomplete' and not stopped():  # output hit the cap: one shorter retry
             result = analyze_technical_proposal_sources(
                 payload, schema, output_token_limit=3500,
                 instructions=f'{instructions}\nBe concise: at most 250 words and at most 3 open points.')
+        if result.get('error_code') == BILLING_ERROR and stop is not None:
+            stop.trip()
         return result
     finally:
         close_old_connections()
@@ -382,7 +407,8 @@ def scope_packages(pool, standard, facts, config, style):
                            f'{style}\nThe tender defines exactly these {len(register)} scope packages, in this '
                            f'order:\n{listing}\nReturn one package per line above, in the same order, with the '
                            f"package's full title as the tender states it (project number first when it has one) "
-                           f'and the ids of that package\'s excerpts as citations. Do not add, merge or split packages.')
+                           f'and the ids of that package\'s excerpts as citations. Do not add, merge or split packages.',
+                           stop=facts.get('_provider_stop'))
             titles = {}
             if result.get('status') == 'completed':
                 for item in (result.get('proposal') or {}).get('packages') or []:
@@ -403,7 +429,8 @@ def scope_packages(pool, standard, facts, config, style):
         result = _call(_payload(facts, SCOPE_PART, excerpts, ''), PACKAGE_SCHEMA,
                        f'{style}\nList every separate scope package or work item the tender defines, in tender '
                        f'order, each with the ids of the excerpts that define it. Titles only, no descriptions. '
-                       f'If the tender has one scope, return one package.') if excerpts else {
+                       f'If the tender has one scope, return one package.',
+                       stop=facts.get('_provider_stop')) if excerpts else {
             'status': 'completed', 'proposal': {'packages': []}}
         allowed = {item['id'] for item in excerpts}
         listed = [item for item in (result.get('proposal') or {}).get('packages') or []
@@ -418,6 +445,21 @@ def scope_packages(pool, standard, facts, config, style):
 def _open_points(label, points):
     return [finding('WARN', 'OPEN_POINT', f'{label}: {point}')
             for point in (points or []) if str(point).strip()][:MAX_OPEN_POINTS]
+
+
+# Parts answered from bid-team inputs ("[Insert …]" fields) or the RFT outline row itself. The model
+# never writes them: it added drafting notes ("not in the supplied material", "in this draft") in
+# Q-102142 Rev 26. The work schedule stays model-drafted from the governing facts; the PDF acceptance
+# check and DURATION_MISMATCH stop a wrong overall duration.
+FIXED_PARTS = {'key_personnel', 'experience_reference', 'subcontractors'}
+
+
+def _uses_deterministic_author(part, facts, config):
+    structured = part.get('mode') == 'packages' or part['key'] in ('introduction', 'objective')
+    if config.get('rft_driven') and (part['key'] in FIXED_PARTS or part.get('rft_row')):
+        return True
+    return (config['author'].get('mode') == 'deterministic' or config.get('rft_driven') and structured
+            and (part['key'] == 'deliverables' or bool(facts.get('_governing_packages'))))
 
 
 def draft_part(part, pool, standard, facts, config, reviewer_note=''):
@@ -444,7 +486,11 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
         from .qualification_statement import draft_qualification
 
         return draft_qualification(part, pool, standard, facts, config, reviewer_note)
-    if author.get('mode') == 'deterministic':
+    if config.get('rft_driven') and part['key'] == 'definitions':
+        from .deterministic_authoring import definitions_part
+
+        return definitions_part(part, pool, facts)
+    if _uses_deterministic_author(part, facts, config):
         # No AI: approved standard text and quoted tender clauses only (DEC-TP-001).
         from .deterministic_authoring import draft_part_deterministic
 
@@ -479,7 +525,7 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
             futures = [(number, title, excerpts_, executor.submit(
                 _call, _payload(facts, part, excerpts_, reviewer_note, package=title), BLOCK_SCHEMA,
                 f"{style}\n{part['guidance']}\nWrite only about this scope package: {title}. "
-                f"Keep it under 450 words.")) for number, title, excerpts_ in jobs]
+                f"Keep it under 450 words.", stop=facts.get('_provider_stop'))) for number, title, excerpts_ in jobs]
             for number, title, excerpts_, future in futures:
                 outcome = future.result()
                 blocks.append({'type': 'heading', 'level': 2, 'text': f'SCOPE {number}: {title.upper()}'})
@@ -508,7 +554,7 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
     shape = ('Present the result as one table block (columns as described) with a short introductory paragraph.'
              if part.get('mode') == 'table' else 'Keep it under 450 words. Do not repeat the part heading.')
     result = _call(_payload(facts, part, excerpts, reviewer_note), BLOCK_SCHEMA,
-                   f"{style}\n{part['guidance']}\n{shape}")
+                   f"{style}\n{part['guidance']}\n{shape}", stop=facts.get('_provider_stop'))
     if result.get('status') != 'completed':
         return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
                 'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',
@@ -536,7 +582,7 @@ def _draft_qualifications(part, pool, standard, facts, config, reviewer_note, st
     if not excerpts:
         return {'blocks': qualification_blocks(facts, config), 'cited': set(), 'findings': []}
     result = _call(_payload(facts, part, excerpts, reviewer_note), QUALIFICATION_SCHEMA,
-                   f"{style}\n{part['guidance']}")
+                   f"{style}\n{part['guidance']}", stop=facts.get('_provider_stop'))
     if result.get('status') != 'completed':
         return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
                 'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',
@@ -622,7 +668,10 @@ def draft_section(section, pool, standard, facts, config, reviewer_note='', prev
         findings.append(finding('WARN', 'OPEN_POINTS_SUMMARISED',
                                 f"{section['title']}: {extra} further open points were noted while writing"))
     return {'blocks': blocks, 'cited': cited, 'findings': findings,
-            'ai_parts': sum(1 for part, _ in outcomes if part.get('mode') != 'fixed'), 'ai_failed': ai_failed}
+            'ai_parts': sum(1 for part, _ in outcomes if part.get('mode') != 'fixed'
+                            and not (config.get('rft_driven') and part['key'] == 'definitions')
+                            and not _uses_deterministic_author(part, facts, config)),
+            'ai_failed': ai_failed}
 
 
 # --- facts ----------------------------------------------------------------------------------
@@ -631,20 +680,69 @@ def _ordinal(day):
     return f"{day}{'th' if 11 <= day % 100 <= 13 else {1: 'st', 2: 'nd', 3: 'rd'}.get(day % 10, 'th')}"
 
 
+def revision_facts(version, day, *, rft_driven):
+    revision = version if rft_driven else max(0, version - 1)
+    return {'revision': revision, 'date': day.strftime('%d %B %Y'),
+            'revision_line': f'REV {revision}, {_ordinal(day.day)} {day.strftime("%B %Y").upper()}'}
+
+
+_TECHNICAL_VALIDITY = re.compile(r'\btechnical\s+bid\b[^.]{0,80}?\b(?:validity|valid)\b[^.]{0,40}?'
+                                 r'\[?\s*(\d{2,3})\s*\]?\s*(?:calendar\s+)?days\b', re.I)
+_BID_VALIDITY = re.compile(r'\b(?:(technical|commercial)\s+)?(?:bid|offer)\s+validity\b[^.]{0,65}?'
+                           r'\[?\s*(\d{2,3})\s*\]?\s*(?:calendar\s+)?days\b', re.I)
+
+
+def _technical_validity(bulletins, rft):
+    def read(items):
+        for item in items:
+            match = _TECHNICAL_VALIDITY.search(item['text'])
+            if match:
+                return match[1], item
+        for item in items:
+            for match in _BID_VALIDITY.finditer(item['text']):
+                if (match[1] or '').casefold() != 'commercial':
+                    return match[2], item
+        return None
+
+    return read(bulletins) or read(rft)
+
+
+_PACKAGE_FILE = re.compile(r'^P\d{5}[A-Z]?[-_ ]', re.I)
+
+
+def is_package_document(item):
+    """A single scope package's own document: a SOW folder file, a stand-alone TOR (also when a
+    bulletin issues it) or a project-coded package file such as 'P14460B-30-99-93-0601-…'."""
+    path = str(item.get('source_path') or item.get('source') or '').replace('\\', '/')
+    name = path.rsplit('/', 1)[-1]
+    return bool(_SOW_FOLDER.search(path) or _STANDALONE_TOR.search(path) or _PACKAGE_FILE.match(name))
+
+
 def proposal_facts(quote, pool, config, version):
     deal = quote.deal
     today = date.today()
-    revision = max(0, version - 1)
+    from .letter_context import build_letterhead
+
+    letterhead = build_letterhead(deal)
     facts = {
         'quote_ref': deal.deal_code, 'client': quote.client.company_name, 'tender_title': deal.deal_name,
-        'company': config['company']['name'], 'revision': revision,
-        # The bid's own planned duration (opportunity record); never read from the tender.
-        'project_duration_months': deal.project_duration_months,
-        'date': today.strftime('%d %B %Y'),
-        'revision_line': f'REV {revision}, {_ordinal(today.day)} {today.strftime("%B %Y").upper()}',
+        'company': config['company']['name'], **revision_facts(version, today, rft_driven=bool(config.get('rft_driven'))),
+        'contact_person': letterhead['recipient_name'],
+        'contact_details': ', '.join(filter(None, (
+            letterhead['recipient_title'], letterhead['recipient_company'], letterhead['recipient_address'],
+        ))),
+        'contact_email': letterhead['recipient_email'],
+        'adnoc_unified_code': letterhead['adnoc_unified_code'],
     }
+    if not config.get('rft_driven'):
+        facts['project_duration_months'] = deal.project_duration_months
     provenance = {key: {'value': value, 'source': 'Opportunity record'} for key, value in
                   (('quote_ref', facts['quote_ref']), ('client', facts['client']), ('tender_title', facts['tender_title']))}
+    if config.get('rft_driven'):
+        facts['contact_person'] = facts['contact_person'] or '[Insert addressee name and title]'
+        provenance['contact_person'] = {
+            'value': facts['contact_person'], 'source': 'Opportunity letter contact', 'location': 'Recipient name',
+        }
     from proposal_engine.precedence import fact_order
 
     # Facts a Tender Bulletin legitimately changes (`bulletin_overrides`: validity, closing dates)
@@ -653,8 +751,26 @@ def proposal_facts(quote, pool, config, version):
     bulletin_first = fact_order(pool)
     rft_first = sorted(pool, key=lambda item: (not RFT_SOURCE.search(item['source'] or ''), not item.get('primary'),
                                                not item.get('requirement')))
+    governing = [item for item in rft_first if config.get('governing_rft_source')
+                 and item.get('source_key') == config['governing_rft_source']]
     for name, rule in (config.get('facts') or {}).items():
         ordered = bulletin_first if rule.get('bulletin_overrides') else rft_first
+        if governing and name in {'rft_title', 'rft_number'}:
+            ordered = governing
+        if governing and name == 'validity_days':
+            bulletins = [item for item in bulletin_first if (item.get('rank') or {}).get('tier') == 4
+                         and not item.get('requirement')]
+            basis = _technical_validity(bulletins, governing)
+            if basis:
+                value, item = basis
+                facts[name] = value
+                provenance[name] = {'value': value, 'source': item['source'], 'location': item['location']}
+                if (rank := item.get('rank') or {}).get('tier') == 4:
+                    provenance[name]['authority'] = rank['label']
+                    original = _technical_validity([], governing)
+                    if original and original[0] != value:
+                        provenance[name]['supersedes'] = original[0]
+            continue
         if rule.get('mode') == 'most_frequent':
             counts, first = {}, {}
             for item in ordered:
@@ -668,25 +784,66 @@ def proposal_facts(quote, pool, config, version):
                 provenance[name] = {'value': value, 'source': first[value]['source'],
                                     'location': first[value]['location']}
             continue
+        others = rft_first
+        if rule.get('overall_only'):
+            from .tender_duration import completion_period
+
+            period = completion_period(ordered, rule['pattern'], is_package_document)
+            if period:
+                provenance[name] = period
+                if period.get('value'):
+                    facts[name] = period['value']
+            continue
         for item in ordered:
             match = re.search(rule['pattern'], item['text'], re.I)
             if match:
-                facts[name] = match.group(1).strip().rstrip('.')
+                facts[name] = ' '.join(match.group(1).split()).rstrip('.')
                 provenance[name] = {'value': facts[name], 'source': item['source'], 'location': item['location']}
                 if (item.get('rank') or {}).get('tier') == 4:
                     # Record what the bulletin replaced so the reviewer can see the change.
                     original = next((m.group(1).strip().rstrip('.') for m in (
-                        re.search(rule['pattern'], other['text'], re.I) for other in rft_first
+                        re.search(rule['pattern'], other['text'], re.I) for other in others
                         if (other.get('rank') or {}).get('tier') != 4) if m), None)
                     provenance[name]['authority'] = item['rank']['label']
                     if original and original != facts[name]:
                         provenance[name]['supersedes'] = original
                 break
+    if config.get('rft_driven'):
+        if facts.get('rft_title'):
+            facts['tender_title'] = facts['rft_title']
+            provenance['tender_title'] = dict(provenance['rft_title'])
+        # A parent brand mentioned in the RFT may not name the operating company. Only
+        # refine it when the selected package documents explicitly name a single operator.
+        brand = facts.get('company_name', '')
+        if brand and ' ' not in brand:
+            issuer = re.compile(r'\b(?:intended for use by|company\s*:|(?:end[- ]user|client)\s*:)\s*('
+                                + re.escape(brand) + r'[- ]+[A-Za-z]+(?:\s+(?:processing|services))?)\b', re.I)
+            company_rule = (config.get('facts') or {})['company_name']['pattern']
+            package_paths = {entry['items'][0].get('source_path') for entry in package_register(pool)}
+            operators = {}
+            for item in rft_first:
+                if item.get('requirement') or (item not in governing and item.get('source_path') not in package_paths):
+                    continue
+                for match in issuer.finditer(' '.join(item['text'].split())):
+                    name = re.fullmatch(company_rule, match[1], re.I)
+                    if name:
+                        operators.setdefault(_name_case(name[1]), item)
+            if len(operators) == 1:
+                name, item = next(iter(operators.items()))
+                facts['company_name'] = name
+                provenance['company_name'] = {'value': name, 'source': item['source'], 'location': item['location']}
     if facts.get('company_name'):
         # The proposal addresses the client as the tender names it; the CRM record is kept for review.
         facts['client_record'] = facts['client']
         facts['client'] = facts['company_name']
         provenance['client'] = dict(provenance['company_name'])
+    if config.get('rft_driven'):
+        due = getattr(deal, 'submission_due_date', None)
+        if due:
+            facts['submission_due_date'] = due.strftime('%d %B %Y')
+            provenance['submission_due_date'] = {'value': facts['submission_due_date'], 'source': 'Opportunity record'}
+        for key, value in revision_facts(version, today, rft_driven=True).items():
+            provenance[key] = {'value': value, 'source': 'Proposal workspace revision'}
     return facts, provenance
 
 
@@ -892,7 +1049,7 @@ def validate_section_blocks(original, edited, generated=False):
             if formatted_cells:
                 record['cell_runs'] = formatted_cells
             if source is not None:   # a company form's table layout is kept through edits
-                for key in ('caption_rows', 'header_fill', 'header_align', 'column_shares'):
+                for key in ('caption_rows', 'header_fill', 'header_align', 'column_shares', 'table_layout'):
                     if key in source:
                         record[key] = source[key]
         if runs:
@@ -950,7 +1107,7 @@ def paragraph_records(section_key, blocks, requirement_ids):
             text = block.get('text') or ''
         citations = block.get('citations') or []
         digest = hashlib.sha256(f'{section_key}:{index}:{text}'.encode()).hexdigest()[:12]
-        kind = 'reviewer' if block.get('source') == 'reviewer' else block['type']
+        kind = block['source'] if block.get('source') in {'reviewer', 'generated'} else block['type']
         records.append({'id': f'PAR-{digest}', 'kind': kind, 'text': text[:100_000],
                         'requirement_ids': [c for c in citations if c in requirement_ids],
                         'evidence_ids': list(citations)})

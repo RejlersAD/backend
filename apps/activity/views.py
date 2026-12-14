@@ -4,7 +4,7 @@ API Views for Activity Tracking System
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import SAFE_METHODS, BasePermission, IsAuthenticated
 from django.utils import timezone
 from django.db.models import Count, Avg, Q
 from datetime import timedelta
@@ -21,6 +21,25 @@ from .serializers import (
 from .tracker import ActivityTracker
 
 logger = logging.getLogger(__name__)
+
+# Cross-user activity is the "Audit Logs" service: "View system audit logs and activity".
+ACTIVITY_AUDIT_MODULE = 'audit_logs'
+
+
+def can_view_all_activity(user):
+    """An explicit RBAC grant, never staff status or a department name (V-01)."""
+    from apps.rbac.action_policy import module_action_allowed
+    return module_action_allowed(user, ACTIVITY_AUDIT_MODULE, 'read')
+
+
+class ActivityAuditPermission(BasePermission):
+    """System-wide activity records: audit read for reads, audit update for changes."""
+
+    def has_permission(self, request, view):
+        from apps.rbac.action_policy import module_action_allowed
+        action = 'read' if request.method in SAFE_METHODS else 'update'
+        return bool(request.user and request.user.is_authenticated
+                    and module_action_allowed(request.user, ACTIVITY_AUDIT_MODULE, action))
 
 
 class SystemActivityViewSet(viewsets.ReadOnlyModelViewSet):
@@ -40,8 +59,8 @@ class SystemActivityViewSet(viewsets.ReadOnlyModelViewSet):
         """Filter activities based on query parameters"""
         queryset = super().get_queryset()
 
-        # Security: non-staff users may only see their own activity
-        if not self.request.user.is_staff and not self.request.user.is_superuser:
+        # Ordinary users see their own activity; others' only with the audit grant.
+        if not can_view_all_activity(self.request.user):
             queryset = queryset.filter(user=self.request.user)
 
         # Filter by date range
@@ -83,18 +102,19 @@ class SystemActivityViewSet(viewsets.ReadOnlyModelViewSet):
     
     @action(detail=False, methods=['get'])
     def statistics(self, request):
-        """Get activity statistics"""
+        """Get activity statistics (system-wide with the audit grant, else the caller's own)"""
         now = timezone.now()
-        
+        scope = self.get_queryset()
+
         # Last hour
         last_hour = now - timedelta(hours=1)
-        total_last_hour = SystemActivity.objects.filter(
+        total_last_hour = scope.filter(
             timestamp__gte=last_hour
         ).count()
-        
+
         # Last 24 hours
         last_24h = now - timedelta(hours=24)
-        activities_24h = SystemActivity.objects.filter(
+        activities_24h = scope.filter(
             timestamp__gte=last_24h
         )
         total_last_24h = activities_24h.count()
@@ -114,26 +134,23 @@ class SystemActivityViewSet(viewsets.ReadOnlyModelViewSet):
         )
         
         # By status
-        by_status = dict(
-            activities_24h.values('status')
-            .annotate(count=Count('id'))
-            .values_list('status', 'count')
-        )
-        
+        # SystemActivity records outcome as the boolean `success` field.
+        success_count = activities_24h.filter(success=True).count()
+        failure_count = activities_24h.filter(success=False).count()
+        by_status = {'success': success_count, 'failure': failure_count}
+
         # Success rate
-        total_with_status = activities_24h.filter(
-            status__in=['success', 'failure']
-        ).count()
-        success_count = activities_24h.filter(status='success').count()
+        total_with_status = success_count + failure_count
         success_rate = (success_count / total_with_status * 100) if total_with_status > 0 else 100.0
         
-        # Average duration
-        avg_duration = activities_24h.filter(
-            details__has_key='duration'
-        ).aggregate(Avg('details__duration'))['details__duration__avg'] or 0
+        # Average duration (model field; Avg over a JSON key is not valid SQL)
+        avg_duration = activities_24h.aggregate(avg=Avg('duration_ms'))['avg'] or 0
         
         # Active users
-        active_users = UserSession.objects.filter(is_active=True).count()
+        sessions = UserSession.objects.filter(is_active=True)
+        if not can_view_all_activity(request.user):
+            sessions = sessions.filter(user=request.user)
+        active_users = sessions.count()
         
         # Top activities
         top_activities = list(
@@ -165,7 +182,7 @@ class SystemActivityViewSet(viewsets.ReadOnlyModelViewSet):
         cutoff = timezone.now() - timedelta(hours=hours)
         
         activities = (
-            SystemActivity.objects.filter(timestamp__gte=cutoff)
+            self.get_queryset().filter(timestamp__gte=cutoff)
             .values('user__username', 'user__email')
             .annotate(
                 total=Count('id'),
@@ -184,7 +201,7 @@ class ActivityStreamViewSet(viewsets.ModelViewSet):
     """
     queryset = ActivityStream.objects.all()
     serializer_class = ActivityStreamSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, ActivityAuditPermission]
     filterset_fields = ['stream_type', 'is_active']
     ordering = ['-created_at']
 
@@ -195,7 +212,7 @@ class ActivityStatisticsViewSet(viewsets.ReadOnlyModelViewSet):
     """
     queryset = ActivityStatistics.objects.all()
     serializer_class = ActivityStatisticsSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, ActivityAuditPermission]
     ordering = ['-period_start']
     
     @action(detail=False, methods=['get'])
@@ -226,28 +243,32 @@ class UserSessionViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         """Filter sessions based on query parameters"""
         queryset = super().get_queryset()
-        
+        # Ordinary users see their own sessions; others' only with the audit grant (V-01).
+        if not can_view_all_activity(self.request.user):
+            queryset = queryset.filter(user=self.request.user)
+
         # Show only active sessions if requested
         if self.request.query_params.get('active_only') == 'true':
             queryset = queryset.filter(is_active=True)
-        
+
         return queryset.select_related('user')
-    
+
     @action(detail=False, methods=['get'])
     def active(self, request):
-        """Get all active user sessions"""
-        sessions = UserSession.objects.filter(is_active=True).select_related('user')
+        """Get active user sessions within the caller's scope"""
+        sessions = self.get_queryset().filter(is_active=True)
         serializer = self.get_serializer(sessions, many=True)
-        
+
         return Response(serializer.data)
-    
+
     @action(detail=False, methods=['get'])
     def current(self, request):
         """Get current user's session"""
+        from .tracker import session_fingerprint
         try:
             session = UserSession.objects.get(
                 user=request.user,
-                session_key=request.session.session_key,
+                session_key=session_fingerprint(request.session.session_key),
                 is_active=True
             )
             serializer = self.get_serializer(session)

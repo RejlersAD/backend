@@ -13,12 +13,62 @@ import re
 
 from django.db.models import Max
 
-from proposal_engine.quality import duration_days
+from proposal_engine.quality import duration_days, duration_months
 from proposal_engine.registers import deliverable_packages
 
 SCHEMA = 'tender_scope_v1'
 MAX_EVIDENCE = 5
-FACT_KEYS = ('value', 'source', 'location', 'authority', 'supersedes')
+FACT_KEYS = ('value', 'source', 'location', 'authority', 'supersedes', 'precedence', 'excerpt', 'candidates',
+             'package_values', 'conflict')
+
+
+class TenderScopeIncomplete(ValueError):
+    pass
+
+
+def tender_package_basis(facts, provenance, register, config):
+    """Load the validated package and duration contract before proposal authoring starts."""
+    from .deterministic_authoring import _package_title
+    from .tender_duration import governing_period
+
+    period = provenance.get('completion_period') or {}
+    expected = (config.get('required_package_counts') or {}).get(facts.get('rft_number'))
+    if not expected:
+        declaration = re.search(r'\bfor all (?:the\s*)?(\d+)\s+(?:projects|packages)\b',
+                                period.get('excerpt', ''), re.I)
+        expected = int(declaration[1]) if declaration else None
+    if expected is None:
+        return None
+    packages = []
+    errors = []
+    for number, entry in enumerate(register, 1):
+        code = entry.get('code')
+        if not code or not entry['items']:
+            errors.append(f'Scope {number} requires a project number and governing TOR/SOW')
+            continue
+        title, citation, resolved = _package_title(entry, number)
+        if not resolved:
+            errors.append(f'Scope {number} ({code}) requires a title from its governing TOR/SOW')
+            continue
+        title_item = next(item for item in entry['items'] if item['id'] == citation)
+        paths = {item.get('source_path') or item['source'] for item in entry['items']}
+        candidates = [row for row in period.get('package_values', [])
+                      if row['source'] in paths or row.get('package_code') == code]
+        entry['resolved_title'] = (title, citation, True)
+        packages.append({'number': number, 'code': code, 'title': title,
+                         'tor': [{'source': path, 'location': title_item['location'] if path in {
+                             title_item.get('source_path') or title_item['source']} else 'Governing TOR/SOW'}
+                                 for path in sorted(paths)],
+                         'duration': governing_period(candidates), 'duration_candidates': candidates})
+    if len(register) != expected or len({item['code'] for item in packages}) != expected:
+        errors.append(f'Expected {expected} unique resolved packages, found {len(packages)}')
+    if errors:
+        raise TenderScopeIncomplete('. '.join(errors))
+    if not duration_months(period.get('value')):
+        facts['completion_period'] = '[Insert governing overall completion period]'
+        provenance['completion_period'] = {**period, 'value': facts['completion_period']}
+    return {'package_count': expected, 'packages': packages,
+            'overall_duration': provenance['completion_period'], 'letter_addressee': provenance['contact_person']}
 
 
 def _hash(value):
@@ -68,11 +118,15 @@ def build_scope(*, facts, provenance, pool, config, sections, requirements, trun
                   for name, entry in provenance.items() if isinstance(entry, dict)},
         'completion_period': {'text': period['value'], 'days': duration_days(period['value']),
                               'source': period.get('source') or '', 'location': period.get('location') or '',
-                              'authority': period.get('authority') or ''} if period.get('value') else None,
+                              'authority': period.get('authority') or '',
+                              'months': str(months) if (months := duration_months(period['value'])) else None}
+        if period.get('value') else None,
+        'bid_basis': facts.get('_tender_basis'),
         'scope_packages': packages or [],
         'scope_packages_derived': packages is not None,
         'disciplines': _disciplines(pool, config),
         'deliverables': _deliverables(sections),
+        'deliverable_register': facts.get('_deliverable_audit') or {},
         'requirements': {'primary': len(requirements), 'truncated': bool(truncated),
                          'superseded': len(precedence.get('superseded') or []),
                          'bulletins': precedence.get('bulletins') or []},

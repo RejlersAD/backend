@@ -37,6 +37,25 @@ class PlaceFiguresTests(unittest.TestCase):
         self.assertEqual(len(placed), 3)
         self.assertEqual(blocks[3]['citations'], ['F2'])
 
+    def test_headings_are_matched_by_title_and_standalone_tor_figures_follow_their_file(self):
+        blocks = [{'type': 'part', 'text': 'SCOPE OF SERVICES'},
+                  {'type': 'heading', 'level': 2, 'text': 'SCOPE 1: P11732'},
+                  {'type': 'heading', 'level': 2, 'text': 'SCOPE 2: CLOSED DRAIN CROSSOVER'},
+                  {'type': 'paragraph', 'text': 'Scope 2 text.'},
+                  {'type': 'heading', 'level': 2, 'text': 'SCOPE 3: CORE LAB MODIFICATIONS'},
+                  {'type': 'paragraph', 'text': 'Scope 3 text.'},
+                  {'type': 'part', 'text': 'ENGINEERING EXECUTION'}]
+        # Scope 1 is missing from the package list; its absence must not shift scope 2's figure.
+        packages = [{'key': 'P11733', 'title': 'Closed drain crossover'},
+                    {'key': 'TOR-1', 'title': 'Core Lab modifications',
+                     'items': [{'source_path': '03_TBs/TB-01/TOR FOR MODIFICATION WORKS AT ADNOC CORE LAB-1.pdf'}]}]
+        figures = [figure('F1', '02_RFT/2. SOW - P11733/TOR.pdf', 'Schematic'),
+                   figure('F2', '03_TBs/TB-01/TOR FOR MODIFICATION WORKS AT ADNOC CORE LAB-1.pdf', 'Key plan')]
+        out, _ = place_figures(blocks, figures, packages)
+        order = [b.get('text') for b in out]
+        self.assertEqual(order.index('Figure 1: Schematic'), order.index('Scope 2 text.') + 1)
+        self.assertEqual(order.index('Figure 2: Key plan'), order.index('Scope 3 text.') + 1)
+
 
 class SelectionTests(unittest.TestCase):
     def test_bulletin_copy_wins_and_each_package_is_capped(self):

@@ -23,6 +23,7 @@ import mimetypes
 import re
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 
 from django.core.files.base import ContentFile
 from django.core.serializers.json import DjangoJSONEncoder
@@ -49,6 +50,49 @@ CATEGORIES = (('mdr', re.compile(r'\bmdr\b|master deliverable', re.I)),
               ('eddr', re.compile(r'\beddr\b|deliverable|document register', re.I)),
               ('schedule_requirements', re.compile(r'schedule|milestone|timeline', re.I)),
               ('sow', re.compile(r'scope of work|\bsow\b|terms of reference|\btor\b', re.I)))
+
+
+def tender_duration_months(scope):
+    from proposal_engine.quality import duration_months
+
+    period = scope.content.get('completion_period') or {}
+    months = duration_months(period.get('text'))
+    if months is None and not period.get('text') and period.get('days'):
+        months = duration_months(f"{period['days']} days")  # legacy tender snapshots
+    if months is None or not Decimal(0) < months < Decimal(10000):
+        raise ValidationError({'duration_months': 'Resolve the governing tender completion period first.'})
+    return months
+
+
+@transaction.atomic
+def reconcile_unused_planning_basis(row, scope):
+    """Correct an automatically created workspace before any dependent planning records exist."""
+    from apps.planning_intelligence.models import PlanningProject, ScheduleVersion
+    from apps.planning_intelligence.intelligence_models import ScheduleBasis
+
+    from .bid_preparation import AUTOMATIC_ORIGINS
+    from .models import BidPreparation, QuoteBidPlanSnapshot
+
+    row = BidPreparation.objects.select_for_update().get(pk=row.pk)
+    project = PlanningProject.objects.select_for_update().get(pk=row.planning_project_id)
+    months = tender_duration_months(scope)
+    if project.duration_months == months:
+        return
+    if ((row.source_basis or {}).get('origin') not in AUTOMATIC_ORIGINS
+            or project.planned_end_date or project.master_schedule_version_id
+            or project.generations.filter(is_deleted=False).exists()
+            or ScheduleVersion.objects.filter(schedule__project=project, is_deleted=False).exists()
+            or ScheduleBasis.objects.filter(project=project, is_deleted=False).exists()
+            or QuoteBidPlanSnapshot.objects.filter(planning_project_id=project.pk).exists()):
+        raise ValidationError({'duration_months': 'The connected plan requires a new schedule revision on the governing tender duration.'})
+    previous = str(project.duration_months)
+    project.duration_months = months
+    project.save(update_fields=['duration_months', 'updated_at'])
+    row.source_basis = {**row.source_basis, 'previous_duration_months': previous,
+                        'duration_months': str(months), 'duration_basis': 'tender_completion_period',
+                        'tender_scope_id': str(scope.pk), 'tender_scope_version': scope.version,
+                        'scope_hash': scope.scope_hash}
+    row.save(update_fields=['source_basis'])
 
 
 # --- queueing -------------------------------------------------------------------------------
@@ -144,6 +188,7 @@ def run_setup(job_id):
             return _finish(job, 'skipped', 'manually_connected',
                            message='A Planning project was connected by hand; it is not changed automatically.')
         project = _adapter().require_project(actor, deal, row.planning_project_id, write=True)
+        reconcile_unused_planning_basis(row, scope)
         summary = {'planning_project_id': str(project.pk), 'planning_project_name': project.name,
                    'created': created, 'next_step': 'Run Analyze and Generate in the Planning project.'}
         copied, skipped = _copy_files(job, actor, deal, project, scope)
@@ -272,34 +317,13 @@ def _current_version(project):
             .order_by('-created_at').first())
 
 
-def record_bid_plan_snapshot(quote, actor):
-    """Store the connected plan as submitted (BL0-BID). Returns (snapshot or None, reason).
-
-    Read with the submitter's Planning access; nothing in Planning is changed. Called inside the
-    submission transaction under a savepoint, so a failure never blocks the submission.
-    """
+def _bid_plan_payload(project, version):
     from apps.planning_intelligence.schedule_serializers import (
         ActivityRelationshipSerializer, ScheduleActivitySerializer, ScheduleVersionSerializer,
         ScheduleWBSNodeSerializer,
     )
 
-    from .bid_preparation import _connection
-    from .models import QuoteBidPlanSnapshot
-    from .tender_scope import latest_scope
-
-    existing = QuoteBidPlanSnapshot.objects.filter(quote=quote, submitted_version_hash=quote.submitted_version_hash).first()
-    if existing:
-        return existing, 'exists'
-    try:
-        row, project = _connection(quote.deal, actor)
-    except Exception:
-        return None, 'planning_not_accessible'
-    if not row or project is None:
-        return None, 'not_connected'
-    version = _current_version(project)
-    if version is None:
-        return None, 'no_schedule'
-    snapshot = json.loads(json.dumps({
+    return json.loads(json.dumps({
         'project': {'id': project.pk, 'name': project.name, 'duration_months': project.duration_months,
                     'effective_date': project.effective_date, 'planned_end_date': project.planned_end_date},
         'version': ScheduleVersionSerializer(version).data,
@@ -307,10 +331,61 @@ def record_bid_plan_snapshot(quote, actor):
         'activities': ScheduleActivitySerializer(version.activities.filter(is_deleted=False), many=True).data,
         'relationships': ActivityRelationshipSerializer(version.relationships.filter(is_deleted=False), many=True).data,
     }, cls=DjangoJSONEncoder))
+
+
+def bid_plan_blockers(quote, actor, content):
+    from .bid_plan_quality import bid_plan_evidence
+    from .proposal_quality import connected_planning
+
+    project, issue = connected_planning(quote, actor)
+    if issue:
+        return ['bid_plan_' + issue]
+    version = _current_version(project)
+    payload = _bid_plan_payload(project, version) if version else None
+    return bid_plan_evidence(content, project, version, payload)[0]
+
+
+def record_bid_plan_snapshot(quote, actor, *, proposal=None):
+    """Freeze the verified plan as submitted. A strict tender must have a matching BL0."""
+    from .bid_preparation import _connection
+    from .models import QuoteBidPlanSnapshot
+    from .tender_scope import latest_scope
+
+    content = proposal.content if proposal is not None else {}
+    strict = bool((content.get('build_meta') or {}).get('tender_basis'))
+
+    existing = QuoteBidPlanSnapshot.objects.filter(quote=quote, submitted_version_hash=quote.submitted_version_hash).first()
+    if existing:
+        return existing, 'exists'
+    try:
+        row, project = _connection(quote.deal, actor, lock=strict)
+    except Exception:
+        return None, 'planning_not_accessible'
+    if not row or project is None:
+        return None, 'not_connected'
+    version = _current_version(project)
+    if version is None:
+        return None, 'no_schedule'
+    if strict:
+        from apps.planning_intelligence.models import ScheduleVersion
+
+        version = ScheduleVersion.objects.select_for_update().get(pk=version.pk)
+    snapshot = _bid_plan_payload(project, version)
+    scope = latest_scope(quote)
+    if strict:
+        from .bid_plan_quality import bid_plan_evidence
+
+        basis = content['build_meta']['tender_basis']
+        if not scope or scope.content.get('bid_basis') != basis or scope.source_snapshot != content.get('source_snapshot'):
+            raise ValidationError({'technical_proposal': ['tender_basis_changed']})
+        blockers, verified = bid_plan_evidence(content, project, version, snapshot)
+        if blockers:
+            raise ValidationError({'technical_proposal': blockers})
+        snapshot['bid_basis'] = json.loads(json.dumps(verified, cls=DjangoJSONEncoder))
     digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     record = QuoteBidPlanSnapshot.objects.create(
         quote=quote, submitted_version_hash=quote.submitted_version_hash, planning_project_id=project.pk,
-        schedule_version_id=version.pk, schedule_version_number=version.version, tender_scope=latest_scope(quote),
+        schedule_version_id=version.pk, schedule_version_number=version.version, tender_scope=scope,
         snapshot=snapshot, snapshot_sha256=digest, created_by=actor)
     return record, 'recorded'
 
