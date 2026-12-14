@@ -228,6 +228,22 @@ def _payload(facts, part, excerpts, reviewer_note, package=None):
 
 TRANSIENT_PROVIDER_ERRORS = {'provider_unavailable', 'provider_rate_limit', 'provider_timeout'}
 RETRY_DELAY_SECONDS = 3
+BILLING_ERROR = 'provider_billing'
+
+
+class ProviderStop:
+    """Shared by every drafting call of one build. Once the AI provider reports that the account
+    has no credit, later calls of the build are not sent; calls already in flight finish normally."""
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    @property
+    def tripped(self):
+        return self._event.is_set()
+
+    def trip(self):
+        self._event.set()
 
 
 def _provider_failure(result):
@@ -235,18 +251,27 @@ def _provider_failure(result):
     return str(result.get('error_code') or '').startswith('provider_') or result.get('status') in ('unavailable', 'disabled')
 
 
-def _call(payload, schema, instructions):
+def _call(payload, schema, instructions, stop=None):
     from .email_ai_provider import analyze_technical_proposal_sources
 
+    def stopped():
+        return stop is not None and stop.tripped
+
+    if stopped():
+        return {'status': 'failed', 'error_code': BILLING_ERROR, 'not_sent': True}
     try:
         result = analyze_technical_proposal_sources(payload, schema, instructions=instructions, output_token_limit=3500)
-        if result.get('error_code') in TRANSIENT_PROVIDER_ERRORS:   # one retry after a short pause
+        if result.get('error_code') in TRANSIENT_PROVIDER_ERRORS and not stopped():   # one retry after a short pause
             time.sleep(RETRY_DELAY_SECONDS)
-            result = analyze_technical_proposal_sources(payload, schema, instructions=instructions, output_token_limit=3500)
-        if result.get('error_code') == 'provider_incomplete':  # output hit the cap: one shorter retry
+            if not stopped():
+                result = analyze_technical_proposal_sources(payload, schema, instructions=instructions,
+                                                            output_token_limit=3500)
+        if result.get('error_code') == 'provider_incomplete' and not stopped():  # output hit the cap: one shorter retry
             result = analyze_technical_proposal_sources(
                 payload, schema, output_token_limit=3500,
                 instructions=f'{instructions}\nBe concise: at most 250 words and at most 3 open points.')
+        if result.get('error_code') == BILLING_ERROR and stop is not None:
+            stop.trip()
         return result
     finally:
         close_old_connections()
@@ -382,7 +407,8 @@ def scope_packages(pool, standard, facts, config, style):
                            f'{style}\nThe tender defines exactly these {len(register)} scope packages, in this '
                            f'order:\n{listing}\nReturn one package per line above, in the same order, with the '
                            f"package's full title as the tender states it (project number first when it has one) "
-                           f'and the ids of that package\'s excerpts as citations. Do not add, merge or split packages.')
+                           f'and the ids of that package\'s excerpts as citations. Do not add, merge or split packages.',
+                           stop=facts.get('_provider_stop'))
             titles = {}
             if result.get('status') == 'completed':
                 for item in (result.get('proposal') or {}).get('packages') or []:
@@ -403,7 +429,8 @@ def scope_packages(pool, standard, facts, config, style):
         result = _call(_payload(facts, SCOPE_PART, excerpts, ''), PACKAGE_SCHEMA,
                        f'{style}\nList every separate scope package or work item the tender defines, in tender '
                        f'order, each with the ids of the excerpts that define it. Titles only, no descriptions. '
-                       f'If the tender has one scope, return one package.') if excerpts else {
+                       f'If the tender has one scope, return one package.',
+                       stop=facts.get('_provider_stop')) if excerpts else {
             'status': 'completed', 'proposal': {'packages': []}}
         allowed = {item['id'] for item in excerpts}
         listed = [item for item in (result.get('proposal') or {}).get('packages') or []
@@ -498,7 +525,7 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
             futures = [(number, title, excerpts_, executor.submit(
                 _call, _payload(facts, part, excerpts_, reviewer_note, package=title), BLOCK_SCHEMA,
                 f"{style}\n{part['guidance']}\nWrite only about this scope package: {title}. "
-                f"Keep it under 450 words.")) for number, title, excerpts_ in jobs]
+                f"Keep it under 450 words.", stop=facts.get('_provider_stop'))) for number, title, excerpts_ in jobs]
             for number, title, excerpts_, future in futures:
                 outcome = future.result()
                 blocks.append({'type': 'heading', 'level': 2, 'text': f'SCOPE {number}: {title.upper()}'})
@@ -527,7 +554,7 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
     shape = ('Present the result as one table block (columns as described) with a short introductory paragraph.'
              if part.get('mode') == 'table' else 'Keep it under 450 words. Do not repeat the part heading.')
     result = _call(_payload(facts, part, excerpts, reviewer_note), BLOCK_SCHEMA,
-                   f"{style}\n{part['guidance']}\n{shape}")
+                   f"{style}\n{part['guidance']}\n{shape}", stop=facts.get('_provider_stop'))
     if result.get('status') != 'completed':
         return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
                 'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',
@@ -555,7 +582,7 @@ def _draft_qualifications(part, pool, standard, facts, config, reviewer_note, st
     if not excerpts:
         return {'blocks': qualification_blocks(facts, config), 'cited': set(), 'findings': []}
     result = _call(_payload(facts, part, excerpts, reviewer_note), QUALIFICATION_SCHEMA,
-                   f"{style}\n{part['guidance']}")
+                   f"{style}\n{part['guidance']}", stop=facts.get('_provider_stop'))
     if result.get('status') != 'completed':
         return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
                 'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',

@@ -13,6 +13,9 @@ SERVICE_MODULES = [
     ('sales_forecasts', 'Sales Forecasts', 'sales', 'Revenue forecasting and planning'),
     ('sales_handovers', 'Sales Project Handovers', 'sales', 'Awarded-project handover into delivery'),
     ('sales_email_intake', 'Sales Email Intake', 'sales', 'Review incoming leads and manage mailbox connections'),
+    # DEC-TP-003: manage the approved company documents every Technical Proposal reuses.
+    ('sales_company_evidence', 'Company Evidence Library', 'sales',
+     'Upload, approve and retire company documents reused by every technical proposal'),
 ]
 
 SERVICE_PARENTS = {code: parent for code, _, parent, _ in SERVICE_MODULES}
@@ -45,6 +48,7 @@ VIEW_SERVICE_MODULES = {
     'ProjectHandoverViewSet': 'sales_handovers',
     'SalesMailboxConnectionViewSet': 'sales_email_intake',
     'SalesEmailIntakeViewSet': 'sales_email_intake',
+    'CompanyEvidenceViewSet': 'sales_company_evidence',
 }
 
 

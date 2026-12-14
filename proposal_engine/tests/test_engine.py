@@ -229,6 +229,19 @@ class ReferenceAssemblyTests(unittest.TestCase):
         self.row = {'rel': 'Bid archive/03_Proposal/0_Cover/toc.pdf',
                     'sha256': self.profile['assets']['toc'][1], 'ext': 'pdf'}
 
+    def test_bundled_reference_matches_standard_section_tree_and_page_sequence(self):
+        config = load_config()
+        manifest = Path(config['_path']).with_name(config['standard']['reference_manifest'])
+        profile = yaml.safe_load(manifest.read_text(encoding='utf-8'))
+        plan, selections = build_plan(config, {'files': []})
+        inventory = {'files': [{'rel': path, 'sha256': digest} for path, digest in profile['assets'].values()]}
+
+        apply_reference(profile, plan, inventory, selections)
+
+        pages = [page for section in plan for component in section['components']
+                 for page in range(component['reference_pages'][0], component['reference_pages'][1] + 1)]
+        self.assertEqual(pages, list(range(1, profile['reference_pages'] + 1)))
+
     def test_reference_uses_pinned_page_slice_and_existing_binder(self):
         import pymupdf
         from proposal_engine.binder import build_binder

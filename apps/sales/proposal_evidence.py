@@ -297,10 +297,11 @@ def without_office_duplicates(uploads):
     return printed, skipped
 
 
-def evidence_uploads(deal, cfg, skipped=None):
+def evidence_uploads(deal, cfg, skipped=None, issues=None):
     """Current evidence documents per section, for a build: uploaded in the section, then those
     uploaded straight into its topic folders. An Office file whose PDF version is also there is
-    left out (the PDF is printed); pass `skipped` (a dict) to receive those per section."""
+    left out (the PDF is printed); pass `skipped` (a dict) to receive those per section, and
+    `issues` (a list) to receive Company Evidence Library findings (DEC-TP-003)."""
     use_managed = bool(cfg.get('rft_driven'))
 
     @lru_cache(maxsize=None)
@@ -310,7 +311,7 @@ def evidence_uploads(deal, cfg, skipped=None):
 
     from .proposal_supporting_documents import selected_supporting_documents
 
-    managed, governed_hashes = selected_supporting_documents(deal, cfg) if use_managed else ({}, set())
+    managed, governed_hashes = selected_supporting_documents(deal, cfg, issues) if use_managed else ({}, set())
     sections = [item for item in cfg['sections'] if accepts_evidence(item) or item['key'] in managed]
     roles = {item.get('evidence_role', item['key']) for item in sections}
     result = {}

@@ -125,9 +125,12 @@ def ensure_defaults(deal, actor):
     from .models import OpportunityFolder
     from proposal_engine.config import load_config
 
+    from .company_evidence import catalog_entries
+
     require_access(actor, deal)
     storage, fingerprint = _storage()
-    entries = catalog(storage)
+    # The ZIP-imported default collection plus the approved Company Evidence Library (DEC-TP-003).
+    entries = {**catalog(storage), **catalog_entries()}
     if not entries:
         return
     layout = load_config(None)['thomas_layout']
@@ -186,16 +189,48 @@ def ensure_defaults(deal, actor):
                 materialize_document(row)
 
 
-def selected_supporting_documents(deal, config):
+def _library_entry(upload):
+    """The Company Evidence Library entry of a provisioned, unchanged library file (DEC-TP-003)."""
+    entry = (upload.result or {}).get('proposal_default') or {}
+    return entry if entry.get('kind') == 'library' and is_shared_default(upload) else None
+
+
+def _library_findings(entry, state, document, key, sections):
+    """(include, finding or None) for one provisioned library document."""
+    title = entry['library']['title']
+    section = sections.get(key, {}).get('title') or key
+    if state == 'retired':
+        return False, {'severity': 'WARN', 'code': 'STATIC_ASSET_RETIRED', 'section': key,
+                       'message': f'{title}: withdrawn from the Company Evidence Library, so it is not enclosed '
+                                  f'in {section}.'}
+    if state == 'expired':
+        return False, {'severity': 'ERROR', 'code': 'STATIC_ASSET_EXPIRED', 'section': key,
+                       'message': f'{title}: expired on {document.valid_until.isoformat()} and is not enclosed in '
+                                  f'{section}. Approve the renewed document in the Company Evidence Library, or '
+                                  f'exclude it from this bid.'}
+    if state == 'expiring':
+        return True, {'severity': 'WARN', 'code': 'STATIC_ASSET_EXPIRING', 'section': key,
+                      'message': f'{title}: expires on {document.valid_until.isoformat()}. Check it is still valid '
+                                 f'at submission.'}
+    return True, None
+
+
+def selected_supporting_documents(deal, config, issues=None):
+    """({section key: [uploads]}, governed hashes). `issues`, when a list, receives library findings
+    (dicts with severity, code, section, message) for expired, expiring, retired or unplaced documents."""
+    from .company_evidence import library_status
     from .document_versions import current_uploads
 
     roles = {section.get('evidence_role', section['key']): section['key'] for section in config['sections']
              if section['kind'] in {'authored', 'evidence'}}
-    mapped, governed_hashes = {}, set()
-    for upload in current_uploads(OpportunityWorkspaceUpload.objects.filter(
+    sections = {section['key']: section for section in config['sections']}
+    uploads = list(current_uploads(OpportunityWorkspaceUpload.objects.filter(
         workspace__opportunity=deal, status='ready', provider='radai', folder_key='proposal',
         subfolder__parent__name='2. Technical Proposal', subfolder__parent__parent__isnull=True,
-    )).select_related('subfolder__parent', 'document__root_upload').order_by('created_at', 'pk'):
+    )).select_related('subfolder__parent', 'document__root_upload').order_by('created_at', 'pk'))
+    library = library_status([entry for upload in uploads if (entry := _library_entry(upload))])
+    mapped, governed_hashes = {}, set()
+    for upload in uploads:
         entry = _information(upload)
         if (_root(upload).result or {}).get('proposal_default'):
             governed_hashes.update((_root(upload).sha256, upload.sha256))
@@ -203,6 +238,22 @@ def selected_supporting_documents(deal, config):
             continue
         role = entry['role']
         key = roles.get(role) or (roles.get('execution') if role == 'experience' else None)
+        if entry.get('roles'):   # a library category: the first of its roles this structure has
+            key = next((roles[name] for name in entry['roles'] if name in roles), None)
+        current = _library_entry(upload)
+        if current:
+            state, document = library[current['library']['id']]
+            if key is None:
+                if issues is not None and state != 'retired':
+                    issues.append({'severity': 'INFO', 'code': 'STATIC_ASSET_NOT_PLACED', 'section': None,
+                                   'message': f"{current['library']['title']}: the tender's bid structure has no "
+                                              f"matching section, so it is not enclosed."})
+                continue
+            include, issue = _library_findings(current, state, document, key, sections)
+            if issue and issues is not None:
+                issues.append(issue)
+            if not include:
+                continue
         if entry['kind'] == 'declaration':
             key = next((row['key'] for row in config['sections'] if row.get('rft')
                         and (row['rft'].get('instructions') or '').strip().casefold().strip('.') not in {'n/a', 'not applicable'}
@@ -214,6 +265,16 @@ def selected_supporting_documents(deal, config):
 
 def default_draft_evidence(upload):
     entry = (upload.result or {}).get('proposal_default') or (_root(upload).result or {}).get('proposal_default')
+    if entry and entry['kind'] == 'library':
+        # Approved once in the Company Evidence Library (DEC-TP-003): no per-bid approval. A file
+        # the bid team replaced in its own folder is its own current-bid document.
+        if not is_shared_default(upload):
+            return {}
+        library = entry['library']
+        return {'origin': f"Company Evidence Library / {library['title']} (version {library['version']})",
+                'source_pages': f"1-{entry['pages']}", 'source_hashes': [entry['sha256']],
+                'reuse_status': 'company_reference',
+                'library': {'id': library['id'], 'title': library['title'], 'version': library['version']}}
     if entry and entry['kind'] == 'company_reference' and is_shared_default(upload):
         return {'origin': f"Default supporting documents / {entry['source_name']}",
                 'source_pages': entry['source_pages'], 'source_hashes': [entry['source_sha256']],

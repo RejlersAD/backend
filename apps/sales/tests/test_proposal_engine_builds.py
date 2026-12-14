@@ -234,6 +234,108 @@ class AuthoredProposalTests(TestCase):
         self.assertIn('PART_KEPT_FROM_PREVIOUS', [f['code'] for f in kept['findings']])
         self.assertNotIn('SECTION_NOT_DRAFTED', [f['code'] for f in kept['findings']])
 
+    def out_of_credit_from(self, heading):
+        """A provider that writes normally until `heading`, then reports an exhausted account.
+        Records every request sent after the first billing refusal."""
+        state = {'tripped': False, 'after': [], 'calls': 0}
+
+        def provider(payload, schema, *, instructions='', output_token_limit=3500):
+            state['calls'] += 1
+            if state['tripped']:
+                state['after'].append((payload.get('part') or {}).get('heading'))
+            if state['tripped'] or (payload.get('part') or {}).get('heading') == heading:
+                state['tripped'] = True
+                return {'status': 'failed', 'error_code': 'provider_billing', 'proposal': None}
+            return fake_provider(payload, schema, instructions=instructions)
+        return provider, state
+
+    def run_with(self, provider, body=None):
+        response = self.api.post(self.url + 'generate/', body or {}, format='json')
+        self.assertEqual(response.status_code, 202, response.content)
+        with patch('apps.sales.email_ai_provider.analyze_technical_proposal_sources', side_effect=provider), \
+                patch('apps.sales.technical_proposal_authoring.RETRY_DELAY_SECONDS', 0):
+            result = run_build_job(response.json()['job']['id'])
+        return result, ProposalBuildJob.objects.get(pk=response.json()['job']['id'])
+
+    def test_out_of_credit_stops_requests_keeps_drafted_content_and_blocks_publication(self):
+        provider, state = self.out_of_credit_from('WORK SCHEDULE')
+        result, job = self.run_with(provider)
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertEqual(state['after'], [])                       # nothing sent after the refusal
+        self.assertEqual((job.status, job.error_code), ('succeeded', 'ai_provider_billing'))
+        self.assertEqual(job.summary['incomplete']['reason'], 'provider_billing')
+        content = QuoteTechnicalProposalVersion.objects.get(quote=self.quote, version=result['version']).content
+        incomplete = content['build_meta']['ai_incomplete']
+        self.assertEqual(incomplete['reason'], 'provider_billing')
+        self.assertIn('schedule', incomplete['sections'])
+        self.assertNotIn('execution', incomplete['sections'])
+        sections = {s['key']: s for s in content['sections']}
+        # Drafted before the refusal: kept. Deterministic parts are unaffected.
+        self.assertTrue(any(b['type'] == 'paragraph' for b in sections['execution']['blocks']))
+        self.assertIn('SECTION_NOT_DRAFTED', [f['code'] for f in sections['schedule']['findings']])
+        self.assertTrue(any('(provider_billing)' in f['message'] for f in sections['schedule']['findings']))
+        billing = [f for f in content['build_findings'] if f['code'] == 'AI_PROVIDER_BILLING']
+        self.assertEqual([f['severity'] for f in billing], ['ERROR'])
+        self.assertIn('insufficient credit', billing[0]['message'])
+        self.assertNotIn('credit balance', str(content))           # no provider wording stored
+        self.assertFalse(content['publication_validation']['ready'])
+        shown = self.api.get(self.url + f'jobs/{job.pk}/').json()
+        self.assertEqual((shown.get('job') or shown)['error_code'], 'ai_provider_billing')
+
+    def test_out_of_credit_on_every_request_saves_no_version_and_sends_fewer_requests(self):
+        calls = []
+
+        def counting(payload, schema, *, instructions='', output_token_limit=3500):
+            calls.append(1)
+            return fake_provider(payload, schema, instructions=instructions)
+        version = self.run_with(counting)[0]['version']
+        provider, state = self.out_of_credit_from(None)
+        state['tripped'] = True
+        result, job = self.run_with(provider)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual((job.status, job.error_code), ('failed', 'ai_provider_billing'))
+        self.assertEqual(list(QuoteTechnicalProposalVersion.objects.filter(quote=self.quote)
+                              .values_list('version', flat=True)), [version])   # current version unchanged
+        self.assertLess(state['calls'], len(calls))
+
+    def test_retry_after_credit_is_restored_drafts_only_incomplete_sections_and_keeps_approvals(self):
+        provider, _ = self.out_of_credit_from('WORK SCHEDULE')
+        first = QuoteTechnicalProposalVersion.objects.get(quote=self.quote, version=self.run_with(provider)[0]['version'])
+        response = self.api.post(self.url + 'review/', {
+            'expected_version': first.version, 'section_key': 'qs', 'approved': True,
+            'reason': 'checked', 'compliance_matrix': first.content['compliance_matrix']}, format='json')
+        self.assertEqual(response.status_code, 201, response.content)
+        approved = QuoteTechnicalProposalVersion.objects.filter(quote=self.quote).order_by('-version').first()
+        incomplete = set(approved.content['build_meta']['ai_incomplete']['sections'])
+        sent = []
+
+        def funded(payload, schema, *, instructions='', output_token_limit=3500):
+            sent.append((payload.get('part') or {}).get('heading'))
+            return fake_provider(payload, schema, instructions=instructions)
+        result, job = self.run_with(funded, {'retry_incomplete': True})
+        self.assertEqual((result['status'], job.error_code), ('succeeded', ''), result)
+        self.assertEqual(set(job.summary['retry_sections']), incomplete)
+        retried = QuoteTechnicalProposalVersion.objects.get(quote=self.quote, version=result['version']).content
+        sections = {s['key']: s for s in retried['sections']}
+        before = {s['key']: s for s in approved.content['sections']}
+        self.assertTrue(sections['qs']['approved'])                                      # approval kept
+        self.assertEqual(sections['execution']['blocks'], before['execution']['blocks'])  # drafted text kept
+        self.assertNotIn('ai_incomplete', retried['build_meta'])
+        self.assertNotIn('AI_PROVIDER_BILLING', [f['code'] for f in retried['build_findings']])
+        self.assertFalse(any('(provider_' in f['message'] for f in retried['build_findings']))
+        self.assertIn('WORK SCHEDULE', sent)
+        kept_parts = {b['text'] for b in before['execution']['blocks'] if b['type'] == 'part'}
+        self.assertTrue(kept_parts)
+        self.assertFalse(kept_parts & set(sent))                   # complete sections are not re-sent
+
+    def test_retry_incomplete_is_refused_when_nothing_is_incomplete_or_malformed(self):
+        self.build()
+        for body in ({'retry_incomplete': True}, {'retry_incomplete': 'yes'}):
+            with self.subTest(body=body):
+                response = self.api.post(self.url + 'generate/', body, format='json')
+                self.assertEqual(response.status_code, 400, response.content)
+        self.assertFalse(ProposalBuildJob.objects.filter(status__in=('queued', 'running')).exists())
+
     def test_latest_tender_bulletin_replaces_the_rft_requirement_everywhere(self):
         from apps.sales.tender_requirements import extract_tender_requirements
 

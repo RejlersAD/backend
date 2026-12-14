@@ -219,7 +219,7 @@ def draft_qualification(part, pool, standard, facts, config, reviewer_note=''):
         return _result(part, facts, config, rules['technical'], rules['commercial'], findings)
     style = '\n'.join(filter(None, (config['author']['style'], config['author'].get('rules'))))
     result = _call(_payload(facts, part, excerpts, reviewer_note), SCHEMA,
-                   f"{style}\n{part['guidance']}")
+                   f"{style}\n{part['guidance']}", stop=facts.get('_provider_stop'))
     if result.get('status') != 'completed':
         return {'blocks': [], 'cited': set(), 'provider_failed': _provider_failure(result),
                 'findings': [finding('ERROR', 'SECTION_NOT_DRAFTED',

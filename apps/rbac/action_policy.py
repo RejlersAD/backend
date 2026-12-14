@@ -66,6 +66,7 @@ ROUTE_MODULES = {
     'sales/quotes/': 'sales_proposals', 'sales/frameworks/': 'sales_frameworks',
     'sales/forecasts/': 'sales_forecasts', 'sales/project-handovers/': 'sales_handovers',
     'sales/mailbox-connections/': 'sales_email_intake', 'sales/email-intakes/': 'sales_email_intake',
+    'sales/company-evidence/': 'sales_company_evidence',
     'sales/': 'sales_overview',
     'hr/self-service-workspace/': 'hr_self_service',
     'hr/service-requests/': 'hr_self_service',

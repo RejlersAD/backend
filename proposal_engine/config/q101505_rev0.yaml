@@ -7,6 +7,27 @@ title: The Study & FEED for Miscellaneous Works
 issued: "2025-09-08"
 reference_pages: 473
 reference_sha256: d6b506657d14ea217803ad4dae3067ebcd0be5a13fbe4fcc92a0c0b29cdd87f0
+# Pin the section key, number, parent and title against changes to the standard.
+sections:
+  - [cover, null, null, Cover Page]
+  - [letter, null, null, Covering Letter]
+  - [toc, null, null, Table of Contents]
+  - [qs, "1.", null, Qualification Statement]
+  - [technical_bid, "2.", null, Technical Bid]
+  - [experience, "2.1", technical_bid, Previous Experience]
+  - [resources, "2.2", technical_bid, Resources]
+  - [corporate_org, null, resources, Corporate Organization Chart]
+  - [key_personnel, null, resources, Key Personnel List]
+  - [project_org, null, resources, Project Organization Chart]
+  - [cvs, null, resources, Key Personnel CV’s]
+  - [execution, "2.3", technical_bid, Method Statement / Execution]
+  - [schedule, "2.4", technical_bid, Work Schedule]
+  - [subcontractors, "2.5", technical_bid, Proposed Subcontractors]
+  - [hse, "2.6", technical_bid, Specific HSE Requirements]
+  - [business_venture, "3.", null, Business Venture]
+  - [investment_plan, "4.", null, Investment Plan]
+  - [taziz, "5.", null, Ta’ziz Industrial Park Investments]
+  - [new_entity, "6.", null, Investment Plan as New Manufacturing Entity]
 assets:
   cover:
     [
@@ -138,8 +159,7 @@ assets:
       "6_Investment plan as a new Manufacturing entity/IP for NPE.docx",
       daf4807eb449f198a08083495c29e01b5c0696744c7c2f983330194899badb85,
     ]
-# Titles, numbering and parents come from the controlled section tree in
-# rejlers_adnoc_standard.yaml. The sequence here pins its reference page boundaries.
+# The sequence pins reference page boundaries for the controlled section tree.
 # Each row lists the section, component, asset, source pages and binder pages.
 sequence:
   - {

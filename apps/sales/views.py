@@ -1609,11 +1609,14 @@ class QuoteViewSet(viewsets.ModelViewSet):
         if engine_enabled():
             data = request.data if isinstance(request.data, dict) else {}
             if (request.data is not None and not isinstance(request.data, dict)
-                    or set(data) - {'author', 'rft_correction'}
-                    or ('author' in data and data['author'] not in ('ai', 'deterministic'))):
-                raise ValidationError({'detail': 'Use the saved source selection and an optional author or reviewed RFT correction.'})
+                    or set(data) - {'author', 'rft_correction', 'retry_incomplete'}
+                    or ('author' in data and data['author'] not in ('ai', 'deterministic'))
+                    or ('retry_incomplete' in data and not isinstance(data['retry_incomplete'], bool))):
+                raise ValidationError({'detail': 'Use the saved source selection and an optional author, reviewed '
+                                                 'RFT correction or retry of incomplete sections.'})
             job, _ = request_build(request.user, pk, author=data.get('author') or '',
-                                   correction=data.get('rft_correction'))
+                                   correction=data.get('rft_correction'),
+                                   retry_incomplete=data.get('retry_incomplete') is True)
             return Response({'job': job}, status=status.HTTP_202_ACCEPTED,
                             headers={'Cache-Control': 'no-store, private'})
         return Response(

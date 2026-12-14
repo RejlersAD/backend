@@ -185,6 +185,14 @@ def _tender(quote, actor, selection, included=None):
 
 # --- API operations -----------------------------------------------------------------------
 
+def _library_findings(issues):
+    """Company Evidence Library findings (DEC-TP-003) in the build-finding format."""
+    from .technical_proposal_authoring import finding
+
+    return [finding(item['severity'], item['code'], item['message'])
+            | ({'section': item['section']} if item.get('section') else {}) for item in issues]
+
+
 def _require_enabled():
     if not engine_enabled():
         raise ValidationError({'builder': 'The standard proposal builder is not enabled.'})
@@ -218,9 +226,11 @@ def preview_plan(actor, quote_id):
             'structure_error': error.message,
             'structure_sources': correction_sources(sources)}
     cfg = structure_config(config(), structure)
-    evidence = evidence_uploads(quote.deal, cfg)
+    library_issues = []
+    evidence = evidence_uploads(quote.deal, cfg, issues=library_issues)
     facts, provenance = proposal_facts(quote, pool, cfg, quote.technical_proposal_versions.count() + 1)
     plan, findings = [], [dict(item) for item in precedence['findings']]
+    findings += _library_findings(library_issues)
     for section in cfg['sections']:
         if section['kind'] == 'toc':
             continue
@@ -263,10 +273,27 @@ def _serialize_job(job):
     }
 
 
-def request_build(actor, quote_id, *, section_key='', reason='', author='', correction=None, package_notes=None):
+def _incomplete_sections(latest, report, selection):
+    """Sections the AI provider left undrafted in the latest version because the account had no
+    credit. Retrying them keeps every other section, its text and its approval."""
+    meta = (latest.content.get('build_meta') or {}) if latest else {}
+    incomplete = meta.get('ai_incomplete') or {}
+    if not incomplete.get('sections') or latest.content.get('template_version') != TEMPLATE_VERSION:
+        raise ValidationError({'retry_incomplete': 'The latest version has no sections left incomplete by the AI provider.'})
+    if (latest.content.get('source_snapshot') != report.snapshot
+            or set(latest.content.get('selected_source_keys') or []) != set(selection.source_keys)):
+        raise ValidationError({'retry_incomplete': 'The tender selection changed. Generate a full new version.'})
+    keys = {s.get('key') for s in latest.content.get('sections') or []}
+    return [key for key in incomplete['sections'] if key in keys]
+
+
+def request_build(actor, quote_id, *, section_key='', reason='', author='', correction=None, package_notes=None,
+                  retry_incomplete=False):
     """Commit a generation request (idempotent while one is active) and hand it to the worker.
 
     `author='deterministic'` drafts without AI (approved standard text and quoted tender clauses).
+    `retry_incomplete` re-drafts only the sections the AI provider left incomplete for lack of
+    credit; every other section keeps its text and approval.
     """
     from .proposal_workspace_service import _quote
     from .workflow import _audit
@@ -292,6 +319,14 @@ def request_build(actor, quote_id, *, section_key='', reason='', author='', corr
             latest = quote.technical_proposal_versions.order_by('-version').first()
             if latest is None or section_key not in {s.get('key') for s in latest.content.get('sections') or []}:
                 raise ValidationError({'section_key': 'Choose an existing proposal section.'})
+        if retry_incomplete:
+            if section_key or correction is not None or package_notes is not None:
+                raise ValidationError({'retry_incomplete': 'Retry incomplete sections on its own.'})
+            summary['retry_sections'] = _incomplete_sections(
+                quote.technical_proposal_versions.order_by('-version').first(), report, selection)
+            if not summary['retry_sections']:
+                raise ValidationError({'retry_incomplete': 'The incomplete sections are no longer in the proposal.'})
+            reason = reason or 'Retry of sections left incomplete by the AI provider'
         try:
             with transaction.atomic():
                 job = ProposalBuildJob.objects.create(
@@ -302,7 +337,8 @@ def request_build(actor, quote_id, *, section_key='', reason='', author='', corr
         except IntegrityError:  # a concurrent request won the single active slot
             return _serialize_job(ProposalBuildJob.objects.get(quote=quote, status__in=('queued', 'running'))), False
         _audit(quote.deal, actor, 'technical_proposal_build_requested', reason=reason or '',
-               data={'quote_id': str(quote.pk), 'job_id': str(job.pk), 'section_key': section_key or None})
+               data={'quote_id': str(quote.pk), 'job_id': str(job.pk), 'section_key': section_key or None,
+                     **({'retry_sections': summary['retry_sections']} if retry_incomplete else {})})
         transaction.on_commit(lambda: _dispatch(job.pk))
     return _serialize_job(job), True
 
@@ -447,6 +483,15 @@ def _claim(job_id):
 class AIProviderUnavailable(Exception):
     """Every AI drafting call of a build failed at the AI service (credential, credit, outage)."""
 
+    def __init__(self, error_code='ai_provider_unavailable'):
+        super().__init__(error_code)
+        self.error_code = error_code
+
+
+AI_BILLING_JOB_ERROR = 'ai_provider_billing'
+AI_BILLING_MESSAGE = ('Error: AI provider account has insufficient credit. '
+                      'Action: Contact your administrator to add credits, then retry generation.')
+
 
 def _finish(job, status, *, error_code='', summary=None, version=None):
     with transaction.atomic():
@@ -498,8 +543,8 @@ def run_build_job(job_id):
             content['build_findings'].append(review)
         scope = content.pop('_tender_scope', None)
         version = _record_version(quote, actor, job, content, scope=scope)
-    except AIProviderUnavailable:
-        _finish(job, 'failed', error_code='ai_provider_unavailable')
+    except AIProviderUnavailable as error:
+        _finish(job, 'failed', error_code=error.error_code)
         return {'processed': True, 'status': 'failed'}
     except PackageMappingError as error:
         _finish(job, 'failed', error_code='package_mapping_unresolved', summary={'message': str(error)})
@@ -526,6 +571,15 @@ def run_build_job(job_id):
         summary['author'] = job.summary['author']
     if (job.summary or {}).get('mode') == EDIT_MODE:
         summary['mode'] = EDIT_MODE
+    if (job.summary or {}).get('retry_sections'):
+        summary['retry_sections'] = job.summary['retry_sections']
+    incomplete = (content.get('build_meta') or {}).get('ai_incomplete')
+    if incomplete:
+        # A version was saved (drafted and deterministic content is kept), but the AI provider
+        # stopped the build: the job reports why so the page can show the administrator action.
+        summary['incomplete'] = {'reason': incomplete['reason'], 'sections': len(incomplete['sections'])}
+        _finish(job, 'succeeded', error_code=AI_BILLING_JOB_ERROR, summary=summary, version=version)
+        return {'processed': True, 'status': 'succeeded', 'incomplete': incomplete['reason'], 'version': version.version}
     _finish(job, 'succeeded', summary=summary, version=version)
     return {'processed': True, 'status': 'succeeded', 'version': version.version}
 
@@ -824,7 +878,10 @@ def _generate(quote, actor, job, report, selection):
     structure = _rft_structure(quote, actor, sources, job.source_snapshot, correction)
     from .rft_structure import same_outline
 
-    if job.section_key and not same_outline(structure, prior_meta.get('rft_structure')):
+    # Sections this build re-drafts; every other section is copied from the latest version
+    # (empty: a full build re-drafts everything).
+    targets = set((job.summary or {}).get('retry_sections') or ([job.section_key] if job.section_key else []))
+    if targets and not same_outline(structure, prior_meta.get('rft_structure')):
         raise RFTStructureError('The governing technical bid structure changed. Generate a full new version.')
     cfg = structure_config(config(), structure)
     if (job.summary or {}).get('author') == 'deterministic':
@@ -840,6 +897,9 @@ def _generate(quote, actor, job, report, selection):
     next_number = (QuoteTechnicalProposalVersion.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
     facts, provenance = proposal_facts(quote, pool, cfg, next_number)
     facts['_requirements'] = requirements
+    from .technical_proposal_authoring import ProviderStop
+
+    facts['_provider_stop'] = ProviderStop()   # AI provider out of credit: no further calls this build
     from proposal_engine.build_info import code_identity
 
     # Which code builds this version: written into the PDF metadata and the version record.
@@ -855,7 +915,7 @@ def _generate(quote, actor, job, report, selection):
     package_notes = (job.summary or {}).get('package_notes')
     same_tender = (latest and latest.content.get('source_snapshot') == job.source_snapshot
                    and set(latest.content.get('selected_source_keys') or []) == set(job.source_keys))
-    if prior_meta.get('package_notes') and not same_tender and job.section_key:
+    if prior_meta.get('package_notes') and not same_tender and targets:
         raise RFTStructureError('The tender sources for the package mapping changed. Generate a full new version.')
     if package_notes is None and same_tender:
         package_notes = prior_meta.get('package_notes')
@@ -866,7 +926,7 @@ def _generate(quote, actor, job, report, selection):
     if package_notes:
         facts['_package_mapping'] = resolve_package_notes(package_notes, facts['_governing_packages'])
     prior = {s['key']: s for s in (latest.content.get('sections') or [])} if (
-        job.section_key and latest and latest.content.get('template_version') == TEMPLATE_VERSION) else {}
+        targets and latest and latest.content.get('template_version') == TEMPLATE_VERSION) else {}
     # Reviewer titles, generated-page overrides and header/footer survive every regeneration.
     same_template = bool(latest and latest.content.get('template_version') == TEMPLATE_VERSION)
     inputs = _reviewer_inputs(latest.content) if same_template else {}
@@ -882,14 +942,15 @@ def _generate(quote, actor, job, report, selection):
     from .proposal_evidence import attachment_record, evidence_uploads, materialize
     from .proposal_supporting_documents import company_personnel_disciplines
 
-    duplicate_evidence = {}
-    evidence = evidence_uploads(quote.deal, cfg, duplicate_evidence)
+    duplicate_evidence, library_issues = {}, []
+    evidence = evidence_uploads(quote.deal, cfg, duplicate_evidence, library_issues)
     evidence_manifest = {key: [attachment_record(upload) for upload in uploads] for key, uploads in evidence.items()}
     facts['archive_draft'] = any(item.get('reuse_status') == 'pending_approval'
                                  for items in evidence_manifest.values() for item in items)
     drafted, excerpts_used = {}, set()
     findings = [finding(item['severity'], item['code'], item['message']) for item in precedence['findings']]
     findings += build_code_findings
+    findings += _library_findings(library_issues)
     if prior_meta.get('package_notes') and not same_tender and not package_notes:
         findings.append(finding('WARN', 'PACKAGE_MAPPING_SOURCE_CHANGED',
                                 'The tender selection changed. Recheck the package wording and deliverable mappings.'))
@@ -940,6 +1001,7 @@ def _generate(quote, actor, job, report, selection):
                                     f"{name}: {entry['authority']} gives {entry['value']} ({entry['source']}); "
                                     f"it replaces {entry['supersedes']} from the earlier tender documents."))
     ai_parts = ai_failed = 0
+    provider_gaps = []   # sections with at least one part the AI service did not draft
     planning, planning_issue = planning_excerpt(quote, actor)
     if planning:
         from proposal_engine.quality import duration_months
@@ -983,7 +1045,7 @@ def _generate(quote, actor, job, report, selection):
             drafted[section['key']] = {'blocks': blocks}
             continue
         previous = prior.get(section['key'])
-        if previous and section['key'] != job.section_key and section['kind'] != 'evidence':
+        if previous and section['key'] not in targets and section['kind'] != 'evidence':
             drafted[section['key']] = {'blocks': previous.get('blocks') or []}
             # Quality findings (DEC-TP-002) are recomputed below for every section.
             findings.extend(f for f in previous.get('findings') or []
@@ -1025,6 +1087,9 @@ def _generate(quote, actor, job, report, selection):
                  'internal_only': narrative != 'Not Applicable'}]
         ai_parts += outcome.get('ai_parts', 0)
         ai_failed += outcome.get('ai_failed', 0)
+        if outcome.get('ai_failed') or any(
+                item['code'] == 'SECTION_NOT_DRAFTED' and '(provider_' in item['message'] for item in outcome['findings']):
+            provider_gaps.append(section['key'])
         drafted[section['key']] = {'blocks': outcome['blocks']}
         section_findings = outcome['findings']
         for item in section_findings:
@@ -1032,9 +1097,15 @@ def _generate(quote, actor, job, report, selection):
         findings.extend(section_findings)
         excerpts_used |= outcome['cited']
 
+    billing = facts.pop('_provider_stop').tripped
     if ai_parts and ai_failed == ai_parts:
         # Every AI call failed: storing a version would replace the proposal with empty sections.
-        raise AIProviderUnavailable()
+        raise AIProviderUnavailable(AI_BILLING_JOB_ERROR if billing else 'ai_provider_unavailable')
+    # Out of credit part-way: drafted and deterministic content is kept, the version records the
+    # sections still to draft, and the ERROR finding blocks publication until they are drafted.
+    ai_incomplete = {'reason': 'provider_billing', 'sections': provider_gaps} if billing else None
+    if billing:
+        findings.append(finding('ERROR', 'AI_PROVIDER_BILLING', AI_BILLING_MESSAGE))
 
     if prior and '_deliverable_audit' not in facts:
         facts['_deliverable_audit'] = (latest.content.get('requirement_coverage') or {}).get('deliverable_register') or {}
@@ -1047,7 +1118,7 @@ def _generate(quote, actor, job, report, selection):
     method_key = next((s['key'] for s in cfg['sections'] if s['kind'] == 'authored' and any(
         part.get('key') == 'engineering_execution' for part in s.get('parts') or [])), None)
     figures = []
-    if (method_key in drafted and job.section_key in ('', None, method_key)
+    if (method_key in drafted and (not targets or method_key in targets)
             and not any(block.get('type') == 'figure' for block in drafted[method_key]['blocks'])):
         packages = (facts.get('_scope_packages') or (None, []))[1]
         figures, figure_findings = tender_figures(quote, actor, sources, packages)
@@ -1140,7 +1211,7 @@ def _generate(quote, actor, job, report, selection):
                            'requirement_ids': [], 'evidence_ids': []}]
         previous = prior.get(key)
         attachments = evidence_manifest.get(key, [])
-        approved = bool(previous and previous.get('approved') and key != job.section_key
+        approved = bool(previous and previous.get('approved') and key not in targets
                         and previous.get('attachments', []) == attachments)
         sections.append({
             'key': key, 'title': title, 'kind': kind, 'blocks': blocks, 'paragraphs': paragraphs, 'items': paragraphs,
@@ -1195,7 +1266,8 @@ def _generate(quote, actor, job, report, selection):
                        'packages': (facts['_tender_basis'] or {}).get('packages') or [
                                     {'number': number, 'code': package.get('key') or '', 'title': package.get('title') or ''}
                                     for number, package in enumerate((facts.get('_scope_packages') or (None, []))[1], 1)],
-                       'governing_partial_sources': [row['path'] for row in included_partial]},
+                       'governing_partial_sources': [row['path'] for row in included_partial],
+                       **({'ai_incomplete': ai_incomplete} if ai_incomplete else {})},
         'build_findings': [{k: v for k, v in f.items() if k != 'section'} | ({'section': f['section']} if f.get('section') else {})
                            for f in findings],
         'build_inventory': [],
