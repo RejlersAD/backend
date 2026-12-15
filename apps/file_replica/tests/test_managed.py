@@ -151,6 +151,7 @@ class ManagedProjectFileTests(ManagedFilesBase):
         self.assertEqual(managed.read_bytes(managed.get_entry(scope, info.relative_path)), b'edited by the team')
         self.assertEqual(ReplicaScope.objects.filter(source__purpose='projects', project=project).count(), 1)
 
+    @override_settings(FILE_REPLICA_USE_DEFAULT_STANDARD=False)
     def test_no_standard_means_no_folder_and_project_creation_still_succeeds(self):
         ReplicaSource.objects.filter(purpose='standard').delete()
         project = self.make_project(code='7301000', name='No standard yet')
@@ -331,12 +332,17 @@ class ProjectAutomationTests(ManagedFilesBase):
                                                      'REFER TO 30-99-00-0103-1'))
         self.upload_pid(scope, 'B-0021.pdf', pid_pdf('10"-SG-AC3N-8133 TO V-806', '16"-PG-5140-031440-X-N'))
         owner = self.client_for(self.owner)  # project owner = contributor by default
+        # No AI key answers here: the drawing text is kept and the run says it was not AI-checked.
+        from unittest.mock import patch as mock_patch
+        no_key = mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=RuntimeError('no key'))
+        no_key.start()
+        self.addCleanup(no_key.stop)
         started = owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
         self.assertEqual(started.status_code, 201, started.data)
         job = ReplicaJob.objects.get(pk=started.data['id'])
         self.assertEqual(job.status, 'completed', job.error)
         self.assertEqual((job.result['revision'], job.result['lines']), ('A', 3))
-        self.assertEqual({p['method'] for p in job.result['pids']}, {'embedded text'})
+        self.assertEqual({p['method'] for p in job.result['pids']}, {'embedded text (no AI check: no AI model answered)'})
         out = f'{root}/5. Engineering/5.1 Process/PRO-010 Line List'
         book = load_workbook(io.BytesIO(managed.read_bytes(managed.get_entry(scope, f'{out}/5900738-PRO-010-A_Line List (DRAFT).xlsx'))))
         rows = list(book['Line List'].iter_rows(min_row=2, values_only=True))
@@ -359,6 +365,83 @@ class ProjectAutomationTests(ManagedFilesBase):
         self.assertEqual(self.client_for(self.outsider).get(BASE + f'jobs/{job.pk}/').status_code, 404)
         self.assertEqual(owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'delete_everything'}, format='json').status_code, 400)
 
+    def test_chosen_model_reads_every_drawing_and_is_checked_against_the_menu(self):
+        from unittest.mock import patch as mock_patch
+        from apps.file_replica.models import ReplicaJob
+        project = self.make_project(code='5900741', name='Model choice')
+        scope = managed.project_scope(project)
+        managed.ensure_folder(scope, f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-006 P&IDs')
+        self.upload_pid(scope, 'C-0001.pdf', pid_pdf('10"-SG-AC3N-8133 TO V-806'))
+        menu = ([{'provider': 'anthropic', 'model_id': 'claude-opus-test', 'label': 'Claude Opus'}], [], False)
+        seen = {}
+
+        def fake_vision(data, provider, key, model=None):
+            seen.update(provider=provider, model=model)
+            return {'model': model, 'tags': [{'tag': '10"-SG-AC3N-8133'}, {'tag': '2"-FL-AC6N-8726'}], 'token_usage': {}}
+        owner = self.client_for(self.owner)
+        with mock_patch('apps.core.ai_workspace_views.conversation_models', return_value=menu), \
+                mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=fake_vision):
+            refused = owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list',
+                                                  'params': {'model': {'provider': 'openai', 'model_id': 'gpt-x'}}}, format='json')
+            self.assertEqual(refused.status_code, 400)       # not in this person's model menu
+            started = owner.post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list',
+                                                  'params': {'model': {'provider': 'anthropic', 'model_id': 'claude-opus-test'}}}, format='json')
+        self.assertEqual(started.status_code, 201, started.data)
+        job = ReplicaJob.objects.get(pk=started.data['id'])
+        self.assertEqual(job.status, 'completed', job.error)
+        self.assertEqual(seen, {'provider': 'claude', 'model': 'claude-opus-test'})  # the chosen model, not a default
+        self.assertEqual(job.result['pids'][0]['method'], 'drawing text + AI vision (claude-opus-test)')
+        out = f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-010 Line List'
+        book = load_workbook(io.BytesIO(managed.read_bytes(managed.get_entry(scope, f'{out}/5900741-PRO-010-A_Line List (DRAFT).xlsx'))))
+        rows = {row[3]: row for row in book['Line List'].iter_rows(min_row=2, values_only=True)}
+        self.assertEqual((rows['10"-SG-AC3N-8133'][15], rows['10"-SG-AC3N-8133'][17]), ('Confirmed twice', 'drawing text + claude-opus-test'))
+        self.assertEqual(rows['2"-FL-AC6N-8726'][15], 'Verify')
+
+    def test_auto_cross_checks_drawing_text_with_an_ai_model(self):
+        from unittest.mock import patch as mock_patch
+        from apps.file_replica.models import ReplicaJob
+        project = self.make_project(code='5900742', name='Auto check')
+        scope = managed.project_scope(project)
+        managed.ensure_folder(scope, f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-006 P&IDs')
+        self.upload_pid(scope, 'D-0001.pdf', pid_pdf('10"-SG-AC3N-8133 TO V-806'))
+        calls = []
+
+        def fake_vision(data, provider, key, model=None):
+            calls.append(provider)
+            if provider == 'claude':
+                raise RuntimeError('no key')
+            return {'model': 'gpt-vision', 'tags': [{'tag': '10"-SG-AC3N-8133'}], 'token_usage': {}}
+        with mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=fake_vision):
+            started = self.client_for(self.owner).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
+        job = ReplicaJob.objects.get(pk=started.data['id'])
+        self.assertEqual(job.status, 'completed', job.error)
+        self.assertEqual(calls, ['claude', 'openai'])  # the next provider's key is used when one is missing
+        self.assertEqual(job.result['pids'][0]['method'], 'drawing text + AI vision (gpt-vision)')
+
+    def test_project_key_reads_drawings_and_stopped_ocr_is_reported(self):
+        from unittest.mock import patch as mock_patch
+        from apps.core.ai_consumer_clients import provider_api_key
+        from apps.file_replica.models import ReplicaJob
+        project = self.make_project(code='5900743', name='Own key')
+        scope = managed.project_scope(project)
+        managed.ensure_folder(scope, f'{scope.relative_path}/5. Engineering/5.1 Process/PRO-006 P&IDs')
+        self.upload_pid(scope, 'E-0001.pdf', pid_pdf('TITLE BLOCK ONLY'))
+        used = []
+
+        def rejected(data, provider, key, model=None):
+            if provider == 'claude':
+                used.append(provider_api_key('claude'))
+            raise RuntimeError('rejected')
+
+        def stopped(data, found, deadline=None):
+            self.assertIsNotNone(deadline)
+            return False
+        with mock_patch('apps.ai_budget.hooks.dedicated_keys', return_value={'anthropic': 'synthetic-project-key'}),                 mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=rejected),                 mock_patch('apps.pid_checker_v2.services.line_tag_extractor._extract_via_ocr', side_effect=stopped):
+            started = self.client_for(self.owner).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
+        job = ReplicaJob.objects.get(pk=started.data['id'])
+        self.assertEqual(used, ['synthetic-project-key'])
+        self.assertIn('INCOMPLETE: stopped after 15 minutes', job.result['pids'][0]['method'])
+
     def test_line_list_without_pids_is_refused_clearly(self):
         scope = managed.project_scope(self.make_project(code='5900739', name='Empty'))
         response = self.client_for(self.admin).post(BASE + 'jobs/', {'scope': str(scope.pk), 'kind': 'line_list'}, format='json')
@@ -380,3 +463,277 @@ class ProjectAutomationTests(ManagedFilesBase):
         # Someone without access to the folder gets nothing from it.
         stranger = AIWorkspace.objects.create(name='Other', owner=self.outsider, enterprise_project=project)
         self.assertIsNone(project_file_context(self.outsider, stranger, 'what files are there'))
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class DefaultStandardTests(ManagedFilesBase):
+    """A new installation (e.g. production) has no imported standard: the bundled one is used automatically."""
+
+    def setUp(self):
+        super().setUp()
+        ReplicaSource.objects.filter(purpose='standard').delete()  # as on a fresh installation
+
+    def test_new_project_gets_the_real_standard_without_any_import(self):
+        project = self.make_project(code='5901234', name='The sample project')
+        scope = managed.project_scope(project)
+        self.assertEqual(scope.setup_status, 'completed')
+        folders = ReplicaEntry.objects.filter(scope=scope, is_directory=True).count() - 1
+        self.assertEqual(folders, 377)  # the bundled Project Setup Tool folder list
+        self.assertIsNotNone(managed.get_entry(scope, f'{scope.relative_path}/2. Project Management/5901234 Deliverables Register.xlsx'))
+        self.assertEqual(ReplicaEntry.objects.filter(scope=scope, is_directory=False).count(), 9)
+
+    def test_admin_imports_standard_from_zip_or_built_in_and_sets_up_all(self):
+        import zipfile
+        admin = self.client_for(self.admin)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            for rel, data in standard_files().items():
+                archive.writestr(f'Project Setup Tool/{rel}', data)
+        buffer.seek(0)
+        upload = SimpleUploadedFile('Project Setup Tool.zip', buffer.read(), content_type='application/zip')
+        response = admin.post(BASE + 'managed/standard/import/', {'file': upload}, format='multipart')
+        self.assertEqual((response.status_code, response.data['folders']), (200, len(FOLDERS)), response.data)
+        self.assertEqual(self.client_for(self.owner).post(BASE + 'managed/standard/import/', {'source': 'default'}, format='json').status_code, 403)
+        built_in = admin.post(BASE + 'managed/standard/import/', {'source': 'default'}, format='json')
+        self.assertEqual((built_in.status_code, built_in.data['folders']), (200, 377))
+        bad = admin.post(BASE + 'managed/standard/import/', {'file': SimpleUploadedFile('x.zip', b'not a zip')}, format='multipart')
+        self.assertEqual(bad.status_code, 400)
+        # Existing projects without a folder are set up in one go.
+        with patch('apps.file_replica.signals._enabled', return_value=False), self.captureOnCommitCallbacks(execute=True):
+            later = Project.objects.create(code='5901300', name='Older project', owner=self.owner)
+        self.assertIsNone(managed.project_scope(later))
+        queued = admin.post(BASE + 'managed/setup-all/')
+        self.assertGreaterEqual(queued.data['queued'], 1)
+        self.assertEqual(managed.project_scope(later).setup_status, 'completed')
+
+
+class PlacementAndAdvisorTests(DefaultStandardTests):
+    """Where files belong, and the project's next best actions, on a project set up from the real standard."""
+
+    def test_upload_placement_advice(self):
+        project = self.make_project(code='5901235', name='Placement')
+        scope = managed.project_scope(project)
+        names = ['5901235-PRO-006-B_P&IDs.pdf', 'Draft PRO-010 line list.xlsx', 'Cable Schedule v2.xlsx', 'MoM KOM.pdf',
+                 'Client BOD rev2.pdf', 'holiday photo.jpg']
+        response = self.client_for(self.owner).post(BASE + f'scopes/{scope.pk}/placement/', {'names': names}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        folder = {name: (row or {}).get('folder') for name, row in response.data['suggestions'].items()}
+        self.assertEqual(folder['5901235-PRO-006-B_P&IDs.pdf'], '8. Deliverables & Transmittals/5.1 Process')
+        self.assertEqual(folder['Draft PRO-010 line list.xlsx'], '5. Engineering/5.1 Process/PRO-010 Line List')
+        self.assertEqual(response.data['suggestions']['Draft PRO-010 line list.xlsx']['rename'], '5901235-PRO-010-<Rev>_Line List.xlsx')
+        self.assertEqual(folder['Cable Schedule v2.xlsx'], '5. Engineering/5.4 Electrical/ELE-019 Cable Schedule')
+        self.assertEqual(folder['MoM KOM.pdf'], '2. Project Management/Meetings (MoM)')
+        self.assertEqual(folder['Client BOD rev2.pdf'], '4. Client Input Data')
+        self.assertIsNone(folder['holiday photo.jpg'])
+        self.assertEqual(self.client_for(self.outsider).post(BASE + f'scopes/{scope.pk}/placement/', {'names': names}, format='json').status_code, 404)
+
+    def test_next_best_actions(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.project_control.recommendations import build
+        from apps.project_control.register_service import seed_from_standard, update_row
+        project = self.make_project(code='5901236', name='Advisor')
+        scope = managed.project_scope(project)
+        seed_from_standard(project, self.owner)
+        past = (timezone.localdate() - timedelta(days=4)).isoformat()
+        update_row(project, 'PRO-001', {'planned_finish': past, 'status': 'in_progress', 'responsible': 'A. Engineer'}, self.owner)
+        managed.put_file(scope, f'{scope.relative_path}/Draft PRO-010 line list.xlsx', b'x')       # loose in the root
+        managed.put_file(scope, f'{scope.relative_path}/4. Client Input Data/Client BOD.pdf', b'x')  # Process BOD received
+        result = build(project)
+        kinds = {item['kind'] for item in result['items']}
+        self.assertIn('late', kinds)
+        late = next(item for item in result['items'] if item['kind'] == 'late')
+        self.assertTrue(late['title'].startswith('PRO-001 Process Design Basis is 4 days late'))
+        self.assertTrue(late['path'].endswith('5. Engineering/5.1 Process/PRO-001 Process Design Basis'))
+        move = next(item for item in result['items'] if item['kind'] == 'misplaced')
+        self.assertTrue(move['path'].endswith('PRO-010 Line List') and move['entry_id'])
+        inputs = next(item for item in result['items'] if item['kind'] == 'input')
+        missing = {row['label'] for row in inputs['checklist']}
+        self.assertNotIn('Basis of Design / design basis data', missing)   # the BOD file was recognised
+        self.assertIn('Topographic and geotechnical survey', missing)
+        self.assertLess(result['score'], 85)
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class ChatKnowledgeTests(ManagedFilesBase):
+    """Knowledge lives in the project folder: files pinned "Use in chat", one copy, one version history."""
+
+    def test_pin_use_in_chat_and_chat_reads_pinned_files(self):
+        from apps.core.ai_project_files import knowledge_folder, project_file_context
+        from apps.core.ai_workspace_models import AIWorkspace
+        project = self.make_project(code='5900750', name='Knowledge')
+        scope = managed.project_scope(project)
+        entry, _ = managed.put_file(scope, f'{scope.relative_path}/4. Client Input Data/Design Basis.txt',
+                                    b'Design pressure 49 barg. Ambient 50 degC. Client standard DEP 31.38.')
+        owner = self.client_for(self.owner)
+        url = BASE + f'entries/{entry.pk}/chat/'
+        self.assertEqual(self.client_for(self.outsider).post(url, {'use_in_chat': True}, format='json').status_code, 404)
+        self.assertEqual(owner.post(url, {'use_in_chat': 'yes'}, format='json').status_code, 400)
+        response = owner.post(url, {'use_in_chat': True}, format='json')
+        self.assertEqual((response.status_code, response.data['use_in_chat']), (200, True))
+        listed = owner.get(BASE + 'entries/', {'scope': str(scope.pk), 'use_in_chat': '1'}).data
+        self.assertEqual([row['name'] for row in listed['results']], ['Design Basis.txt'])
+        workspace = AIWorkspace.objects.create(name='AI', owner=self.owner, enterprise_project=project)
+        context = project_file_context(self.owner, workspace, 'what is the weather')  # unrelated question
+        self.assertIn('PROJECT KNOWLEDGE', context['cache_prefix'])                  # pinned text is always there
+        self.assertIn('Design pressure 49 barg', context['cache_prefix'])
+        self.assertTrue(any(source.get('pinned') for source in context['sources']))
+        self.assertEqual(knowledge_folder(self.owner, workspace)['folder'], '4. Client Input Data')
+        with override_settings(AI_KNOWLEDGE_USE_PROJECT_FILES=False):
+            self.assertIsNone(knowledge_folder(self.owner, workspace))
+        owner.post(url, {'use_in_chat': False}, format='json')
+        self.assertNotIn('PROJECT KNOWLEDGE', project_file_context(self.owner, workspace, 'x')['cache_prefix'])
+
+    def test_move_knowledge_command(self):
+        from django.core.files.base import ContentFile
+        from apps.core.ai_workspace_models import AIWorkspace, AIWorkspaceDocument
+        project = self.make_project(code='5900751', name='Move')
+        scope = managed.project_scope(project)
+        linked = AIWorkspace.objects.create(name='Linked', owner=self.owner, enterprise_project=project)
+        alone = AIWorkspace.objects.create(name='Alone', owner=self.owner)
+        docs = []
+        for workspace, version, body in ((linked, 1, b'old basis'), (linked, 2, b'new basis'), (alone, 1, b'general')):
+            doc = AIWorkspaceDocument(workspace=workspace, name='Basis.txt', version=version, uploaded_by=self.owner, status='ready')
+            doc.file.save('basis.txt', ContentFile(body), save=True)
+            docs.append(doc)
+        self.addCleanup(lambda: [d.file.delete(save=False) for d in docs])
+        out = io.StringIO()
+        call_command('move_knowledge_to_project_files', stdout=out)            # dry run
+        self.assertIn('1 file(s) would move', out.getvalue())
+        self.assertIsNone(managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Basis.txt'))
+        call_command('move_knowledge_to_project_files', '--apply', stdout=io.StringIO())
+        entry = managed.get_entry(scope, f'{scope.relative_path}/4. Client Input Data/Basis.txt')
+        self.assertTrue(entry.use_in_chat)
+        self.assertEqual(managed.read_bytes(entry), b'new basis')               # the latest Knowledge version
+        self.assertFalse(AIWorkspaceDocument.objects.filter(workspace=linked, archived_at__isnull=True).exists())
+        self.assertTrue(AIWorkspaceDocument.objects.filter(workspace=alone, archived_at__isnull=True).exists())  # no folder: stays
+        self.assertEqual(AIWorkspaceDocument.objects.filter(workspace=linked).count(), 2)  # archived, not deleted
+        self.assertTrue(scope.changes.filter(action='knowledge_move').exists())
+        call_command('move_knowledge_to_project_files', '--apply', stdout=io.StringIO())  # nothing left to move
+        self.assertEqual(scope.changes.filter(action='knowledge_move').count(), 1)
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class GovernanceAlignmentTests(ManagedFilesBase):
+    """Project file work shows in the organization audit log; Auto drawing readers follow the approved models."""
+
+    def test_file_changes_reach_the_organization_audit_log(self):
+        from apps.rbac.models import AuditLog
+        project = self.make_project(code='5900760', name='Audit')
+        scope = managed.project_scope(project)
+        entry, _ = managed.put_file(scope, f'{scope.relative_path}/3. Correspondence/Incoming/Letter.pdf', b'%PDF-1.4 x',
+                                    actor=self.owner)
+        row = AuditLog.objects.filter(resource_type='ProjectFile', resource_id=entry.pk).first()
+        self.assertIsNotNone(row)
+        self.assertEqual((row.action, row.user_id, row.metadata['project_files_action']), ('file_upload', self.owner.pk, 'upload'))
+        self.client_for(self.owner).post(BASE + f'entries/{entry.pk}/chat/', {'use_in_chat': True}, format='json')
+        self.assertTrue(AuditLog.objects.filter(resource_id=entry.pk, metadata__project_files_action='chat_pin',
+                                                action='update').exists())
+        with override_settings(FILE_REPLICA_AUDIT_TO_ORG_LOG=False):
+            managed.put_file(scope, f'{scope.relative_path}/3. Correspondence/Incoming/Other.pdf', b'%PDF-1.4 y', actor=self.owner)
+        self.assertFalse(AuditLog.objects.filter(resource_repr__endswith='Other.pdf').exists())
+
+    def test_auto_readers_follow_the_approved_model_list(self):
+        from types import SimpleNamespace
+        from apps.file_replica.automation import auto_attempts, config
+        cfg = config('line_list')
+        job = SimpleNamespace(requested_by=self.owner)
+        with patch('apps.enterprise.enforcement.active_policy', return_value=None):
+            self.assertEqual(auto_attempts(cfg, job), [('claude', None), ('openai', None), ('gemini', None)])
+        approved = [{'provider': 'gemini', 'model_id': 'gemini-approved', 'label': 'Gemini'}]
+        with patch('apps.enterprise.enforcement.active_policy', return_value={'allowed_chat_models': ['gemini-approved']}), \
+                patch('apps.core.ai_workspace_views.chat_models', return_value=approved):
+            self.assertEqual(auto_attempts(cfg, job), [('gemini', 'gemini-approved')])  # Claude/OpenAI not approved: skipped
+
+
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class ProjectListingTests(ManagedFilesBase):
+    """Project Files lists projects created in RADAI only; synced records and placeholders stay out unless shown."""
+
+    def test_synced_and_placeholder_projects_are_not_listed(self):
+        real = self.make_project(code='5900770', name='Real project')
+        synced = self.make_project(code='5900771', name='Synced')
+        synced.tags = ['qhse-sync']
+        synced.save()
+        placeholder = self.make_project(code='AGR-1', name='Agreement project')
+        placeholder.custom_fields = {'agreement_setup': 'True'}
+        placeholder.save()
+        admin = self.client_for(self.admin)
+        overview = admin.get(BASE + 'managed/overview/').data
+        codes = {row['code'] for row in overview['projects']}
+        self.assertIn('5900770', codes)
+        self.assertFalse({'5900771', 'AGR-1'} & codes)
+        self.assertEqual(overview['hidden_count'], 2)
+        everything = admin.get(BASE + 'managed/overview/', {'include_hidden': '1'}).data['projects']
+        reasons = {row['code']: row['hidden_reason'] for row in everything}
+        self.assertEqual((reasons['5900771'], reasons['AGR-1'], reasons['5900770']),
+                         ('synced from QHSE', 'automatic placeholder', ''))
+        # The project list members see follows the same rule; a linked AI project still finds its folder by id.
+        managed.setup_project(synced, self.admin)
+        listed = admin.get(BASE + 'scopes/', {'purpose': 'projects'}).data['results']
+        self.assertNotIn(synced.pk, {row['project'] for row in listed})
+        by_id = admin.get(BASE + 'scopes/', {'purpose': 'projects', 'project': synced.pk}).data['results']
+        self.assertEqual([row['project'] for row in by_id], [synced.pk])
+        self.assertTrue(real.pk)
+
+    def test_admin_hides_and_shows_projects(self):
+        test_project = self.make_project(code='001', name='Test Project_1')
+        synced = self.make_project(code='5900772', name='Real but synced')
+        synced.tags = ['qhse-sync']
+        synced.save()
+        admin = self.client_for(self.admin)
+        self.assertEqual(self.client_for(self.owner).post(BASE + f'managed/projects/{test_project.pk}/visibility/',
+                                                          {'hidden': True}, format='json').status_code, 403)
+        hidden = admin.post(BASE + f'managed/projects/{test_project.pk}/visibility/', {'hidden': True}, format='json')
+        self.assertEqual((hidden.status_code, hidden.data['hidden_reason']), (200, 'hidden by an administrator'))
+        shown = admin.post(BASE + f'managed/projects/{synced.pk}/visibility/', {'hidden': False}, format='json')
+        self.assertFalse(shown.data['hidden'])  # an administrator's choice wins over the sync rule
+        codes = {row['code'] for row in admin.get(BASE + 'managed/overview/').data['projects']}
+        self.assertNotIn('001', codes)
+        self.assertIn('5900772', codes)
+
+    def test_synced_projects_get_no_automatic_folder(self):
+        from apps.core.project_models import Project
+        synced = Project.objects.create(name='From QHSE', code='5900773', status='active', owner=self.owner, tags=['qhse-sync'])
+        self.assertIsNone(managed.project_scope(synced))
+
+
+class TeamFolderWithoutModuleGrantsTests(ManagedFilesBase):
+    """A project's team uses its own managed folder without module-wide grants (File Storage, Project Control)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.plain_role = Role.objects.create(name='No modules', code='managed-plain', level=5)
+        cls.member = cls.make_user('managed-plain-member', cls.plain_role)
+        cls.stranger = cls.make_user('managed-plain-stranger', cls.plain_role)
+
+    def test_member_browses_downloads_and_uploads_only_in_their_own_project(self):
+        project = self.make_project()
+        other = self.make_project(code='7300998', name='Other project')
+        ProjectMember.objects.create(project=project, user=self.member, role='engineer', is_active=True)
+        scope, other_scope = managed.project_scope(project), managed.project_scope(other)
+        client = self.client_for(self.member)
+        found = client.get(BASE + 'scopes/', {'purpose': 'projects', 'project': project.pk})
+        rows = found.data['results'] if isinstance(found.data, dict) else found.data
+        self.assertEqual((found.status_code, len(rows)), (200, 1))
+        mine = client.get(BASE + f'scopes/{scope.pk}/').data
+        self.assertEqual((mine['can_upload'], mine['can_edit']), (True, False))
+        listed = client.get(BASE + 'entries/', {'scope': str(scope.pk), 'parent_path': scope.relative_path})
+        self.assertEqual(listed.status_code, 200)
+        upload = client.post(BASE + 'entries/upload/', {'scope': str(scope.pk), 'parent_path': f'{scope.relative_path}/4. Client Input Data',
+                                                        'file': SimpleUploadedFile('Spec.pdf', b'%PDF-1.4')}, format='multipart')
+        self.assertEqual(upload.status_code, 201, upload.data)
+        self.assertEqual(client.get(BASE + f"entries/{upload.data[0]['id']}/download/").status_code, 200)
+        # Still closed: other projects, the full project list, folder administration.
+        self.assertIn(client.get(BASE + f'scopes/{other_scope.pk}/').status_code, (403, 404))
+        self.assertEqual(client.get(BASE + 'scopes/', {'purpose': 'projects'}).status_code, 403)
+        self.assertEqual(client.get(BASE + f'scopes/{scope.pk}/audit/').status_code, 403)
+        self.assertEqual(self.client_for(self.stranger).get(BASE + f'scopes/{scope.pk}/').status_code, 403)
+
+    @override_settings(FILE_REPLICA_TEAM_ACCESS_WITHOUT_MODULE=False)
+    def test_switching_team_access_off_restores_the_module_grant(self):
+        project = self.make_project()
+        ProjectMember.objects.create(project=project, user=self.member, role='engineer', is_active=True)
+        scope = managed.project_scope(project)
+        self.assertEqual(self.client_for(self.member).get(BASE + f'scopes/{scope.pk}/').status_code, 403)

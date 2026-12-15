@@ -17,7 +17,7 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import APIException
 
-from .models import AIBudgetAlert, AISpend, ProjectAIBudget, ProjectProviderKey
+from .models import AIBudgetAlert, AIBudgetChange, AISpend, ProjectAIBudget, ProjectProviderKey
 
 logger = logging.getLogger(__name__)
 ZERO = Decimal('0')
@@ -36,6 +36,16 @@ def _setting(name, default):
 def month_start(now=None):
     now = timezone.localtime(now or timezone.now())
     return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def month_key():
+    return month_start().strftime('%Y-%m')
+
+
+def extra_this_month(project):
+    """Extra budget added for this month only (see extra.py)."""
+    rows = AIBudgetChange.objects.filter(project=project, after__event='extra', after__month=month_key())
+    return sum((Decimal(after['amount']) for after in rows.values_list('after', flat=True)), ZERO)
 
 
 def _money(value):
@@ -59,6 +69,7 @@ def status(project):
         'total_usd': None, 'monthly_usd': None, 'spent_total_usd': str(_money(total_spent)),
         'spent_month_usd': str(_money(month_spent)), 'remaining_total_usd': None, 'remaining_month_usd': None,
         'remaining_usd': None, 'percent_used': None, 'state': 'no_budget', 'revision': budget.revision if budget else 0,
+        'extra_month_usd': '0.00', 'month_limit_usd': None,  # the monthly cap plus this month's extra
         'notes': budget.notes if budget else '', 'updated_at': budget.updated_at if budget else None,
     }
     if not budget:
@@ -70,8 +81,11 @@ def status(project):
         used.append(total_spent / budget.total_usd * 100 if budget.total_usd > 0 else Decimal('100'))
     if budget.monthly_usd is not None:
         data['monthly_usd'] = str(_money(budget.monthly_usd))
-        data['remaining_month_usd'] = str(_money(max(budget.monthly_usd - month_spent, ZERO)))
-        used.append(month_spent / budget.monthly_usd * 100 if budget.monthly_usd > 0 else Decimal('100'))
+        extra = extra_this_month(project)
+        limit = budget.monthly_usd + extra
+        data['extra_month_usd'], data['month_limit_usd'] = str(_money(extra)), str(_money(limit))
+        data['remaining_month_usd'] = str(_money(max(limit - month_spent, ZERO)))
+        used.append(month_spent / limit * 100 if limit > 0 else Decimal('100'))
     remaining = [Decimal(value) for value in (data['remaining_total_usd'], data['remaining_month_usd']) if value is not None]
     data['remaining_usd'] = str(min(remaining)) if remaining else None
     data['percent_used'] = float(round(max(used), 1)) if used else None
@@ -102,9 +116,9 @@ def gate(user, project):
         if info['remaining_total_usd'] is not None and Decimal(info['remaining_total_usd']) <= 0:
             which.append(f'total budget of ${info["total_usd"]}')
         if info['remaining_month_usd'] is not None and Decimal(info['remaining_month_usd']) <= 0:
-            which.append(f'monthly budget of ${info["monthly_usd"]}')
+            which.append(f'monthly budget of ${info["month_limit_usd"]}')
         raise BudgetExceeded(f'The AI {" and ".join(which) or "budget"} for project {project.code} is used up. '
-                             'An AI budget manager can raise it.')
+                             'Ask for extra on the project page in RADAI Intelligence, under AI usage & budget.')
 
 
 def record(*, project, user, provider, model, usage, source, workspace_id=None, request_id='', dedicated=False):
@@ -125,6 +139,18 @@ def record(*, project, user, provider, model, usage, source, workspace_id=None, 
     return row
 
 
+def _periods(info):
+    """(period, percent used, cap) for each cap above zero."""
+    caps = [('total', info['spent_total_usd'], info['total_usd']), (month_key(), info['spent_month_usd'], info['month_limit_usd'])]
+    return [(period, Decimal(used) / Decimal(cap) * 100, cap) for period, used, cap in caps if cap is not None and Decimal(cap) > 0]
+
+
+def rearm_alerts(project):
+    """After a budget change: announce again the thresholds that spend is now below."""
+    for period, percent, _cap in _periods(status(project)):
+        AIBudgetAlert.objects.filter(project=project, period=period, threshold__gt=percent).delete()
+
+
 def _alerts(project):
     """Notify owner and budget managers once per threshold and period."""
     try:
@@ -132,13 +158,7 @@ def _alerts(project):
         if not info['has_budget'] or not info['enabled']:
             return
         thresholds = sorted(_setting('AI_BUDGET_ALERT_THRESHOLDS', [50, 80, 100]))
-        periods = []
-        if info['total_usd'] is not None and Decimal(info['total_usd']) > 0:
-            periods.append(('total', Decimal(info['spent_total_usd']) / Decimal(info['total_usd']) * 100, info['total_usd']))
-        if info['monthly_usd'] is not None and Decimal(info['monthly_usd']) > 0:
-            periods.append((month_start().strftime('%Y-%m'), Decimal(info['spent_month_usd']) / Decimal(info['monthly_usd']) * 100,
-                            info['monthly_usd']))
-        for period, percent, cap in periods:
+        for period, percent, cap in _periods(info):
             crossed = [value for value in thresholds if percent >= value]
             if not crossed:
                 continue
@@ -152,29 +172,43 @@ def _alerts(project):
         logger.exception('AI budget alert failed for project %s', getattr(project, 'pk', None))
 
 
-def _recipients(project):
+def _with_role(*codes):
     from django.contrib.auth import get_user_model
+    return set(get_user_model().objects.filter(is_active=True, rbac_profile__roles__code__in=codes,
+                                               rbac_profile__roles__is_active=True).distinct())
+
+
+def managers():
+    """Who answers requests for extra budget: AI budget managers, or the administrators when nobody has that role."""
+    from django.contrib.auth import get_user_model
+    from .permissions import ADMIN_ROLES, BUDGET_MANAGER_ROLE
+    return (_with_role(BUDGET_MANAGER_ROLE)
+            or _with_role(*ADMIN_ROLES) | set(get_user_model().objects.filter(is_active=True, is_superuser=True)))
+
+
+def _recipients(project):
     from .permissions import BUDGET_MANAGER_ROLE
     users = {project.owner} if project.owner_id else set()
-    managers = get_user_model().objects.filter(is_active=True, rbac_profile__roles__code=BUDGET_MANAGER_ROLE,
-                                               rbac_profile__roles__is_active=True).distinct()
-    users.update(managers)
+    users.update(_with_role(BUDGET_MANAGER_ROLE))
     return [user for user in users if user and user.is_active]
 
 
-def _notify(project, threshold, period, cap):
+def notify(users, title, message, priority='HIGH', action_url='/admin/ai-api-keys?tab=budgets'):
     from apps.notifications.services import NotificationService
+    for user in users:
+        try:
+            NotificationService.create_notification(user, title=title[:255], message=message, category='AI',
+                                                    priority=priority, action_url=action_url)
+        except Exception:  # noqa: BLE001 - a notification must never undo what it announces
+            logger.warning('Could not notify %s: %s', user.pk, title)
+
+
+def _notify(project, threshold, period, cap):
     label = 'monthly' if period != 'total' else 'total'
     title = (f'AI budget used up: {project.code}' if threshold >= 100 else f'AI budget {threshold}% used: {project.code}')
     message = (f'Project {project.code} {project.name} has used {threshold}% of its {label} AI budget of ${cap}.'
                + (' AI calls for this project are paused until the budget is raised.' if threshold >= 100 else ''))
-    for user in _recipients(project):
-        try:
-            NotificationService.create_notification(user, title=title, message=message, category='AI',
-                                                    priority='HIGH' if threshold >= 100 else 'NORMAL',
-                                                    action_url='/admin/ai-api-keys?tab=budgets')
-        except Exception:  # noqa: BLE001
-            logger.warning('Could not notify %s about the AI budget of project %s', user.pk, project.pk)
+    notify(_recipients(project), title, message, priority='HIGH' if threshold >= 100 else 'NORMAL')
 
 
 # --------------------------------------------------------------------------- project-dedicated keys

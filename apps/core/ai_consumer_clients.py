@@ -25,6 +25,7 @@ _ENVIRONMENT_KEYS = {
     'gemini': ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVEAI_API_KEY'),
 }
 _PRIVATE_CALL = ContextVar('ai_consumer_private_call', default=False)
+_PROJECT_KEYS = ContextVar('ai_consumer_project_keys', default=None)
 _FILTER_LOCK = threading.Lock()
 
 
@@ -95,6 +96,20 @@ def _provider(value):
     return _ALIASES.get(value, value)
 
 
+@contextmanager
+def project_keys(keys):
+    """AI calls inside use these project-dedicated keys ({provider: key}); other providers keep the shared key."""
+    token = _PROJECT_KEYS.set({_provider(name): key for name, key in (keys or {}).items() if key})
+    try:
+        yield
+    finally:
+        _PROJECT_KEYS.reset(token)
+
+
+def project_key(provider):
+    return (_PROJECT_KEYS.get() or {}).get(_provider(provider), '')
+
+
 @sensitive_variables()
 def _legacy_key(provider, fallback):
     value = fallback() if callable(fallback) else fallback
@@ -111,6 +126,8 @@ def _legacy_key(provider, fallback):
 def provider_api_key(provider, fallback=None):
     """Resolve a consumer key; legacy inputs never override managed state."""
     provider = _provider(provider)
+    if project_key(provider):
+        return project_key(provider)
     return ai_credentials.get_provider_api_key(provider, fallback=lambda: _legacy_key(provider, fallback))
 
 
@@ -290,6 +307,8 @@ class _ProviderClient(_Resource):
             raise RuntimeError('The AI client has been closed.')
         if self._personal_key is not None:
             key, metadata = self._personal_key, {'managed': True}
+        elif project_key(self._provider):
+            key, metadata = project_key(self._provider), {'managed': True}
         else:
             key, metadata = ai_credentials.resolve_provider_credential(
                 self._provider, fallback=lambda: _legacy_key(self._provider, self._fallback),

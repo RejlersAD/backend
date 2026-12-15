@@ -1,12 +1,6 @@
 """Format router — recognise each sub-sheet's archetype from its content.
 
-Two layers, both soft-coded:
-  1. Rule scorer: weighted signals from config.FORMAT_SIGNALS (always on).
-  2. Learned router (optional): a sklearn classifier trained on the signal
-     vectors of previously routed sheets, registered in MLflow as
-     `legend_format_router`. Only used when a champion exists in the
-     registry and its confidence beats the rule margin; the rule scorer
-     remains the fallback so routing never depends on MLflow being up.
+Weighted signals from config.FORMAT_SIGNALS score each format; a hint in config.SHEET_REGISTRY wins.
 """
 from __future__ import annotations
 
@@ -26,7 +20,7 @@ class FormatDecision:
     format_type: str
     scores: dict[str, float]
     signals: dict[str, float]
-    source: str  # 'hint' | 'rules' | 'learned'
+    source: str  # 'hint' | 'rules'
 
 
 def compute_signals(grid: SheetGrid) -> dict[str, float]:
@@ -108,67 +102,11 @@ def _argmax_with_priority(scores: dict[str, float]) -> str:
 
 
 def detect_format(grid: SheetGrid) -> FormatDecision:
-    """Route one sheet to its format type: hint > learned router > rules."""
+    """Route one sheet to its format type: hint, else rules."""
     hint = config.sheet_format_hint(grid.title)
     signals = compute_signals(grid)
     scores = score_formats(signals)
     if hint:
         return FormatDecision(grid.key, hint, scores, signals, source='hint')
 
-    learned = _learned_router_predict(signals)
-    if learned is not None:
-        fmt, conf = learned
-        rule_fmt = _argmax_with_priority(scores)
-        rule_margin = scores.get(rule_fmt, 0.0) - sorted(scores.values())[-2] if len(scores) > 1 else 0.0
-        if conf >= 0.6 or rule_margin < 1.0:
-            return FormatDecision(grid.key, fmt, scores, signals, source='learned')
-
     return FormatDecision(grid.key, _argmax_with_priority(scores), scores, signals, source='rules')
-
-
-# ── Learned router (optional layer) ─────────────────────────────────────────
-
-SIGNAL_ORDER = sorted(config.FORMAT_SIGNALS.keys())
-
-
-def signal_vector(signals: dict[str, float]) -> list[float]:
-    return [signals.get(name, 0.0) for name in SIGNAL_ORDER]
-
-
-def train_router(decisions: list[FormatDecision], params: dict | None = None):
-    """Train the learned router from a batch of rule-scored decisions.
-
-    Returns (model, metrics). Skipped by train.py when fewer than
-    `min_samples` sheets exist (soft-coded).
-    """
-    from sklearn.linear_model import LogisticRegression
-
-    params = {'min_samples': 6, 'max_iter': 500, **(params or {})}
-    X = [signal_vector(d.signals) for d in decisions]
-    y = [d.format_type for d in decisions]
-    if len(X) < params['min_samples'] or len(set(y)) < 2:
-        return None, {'trained': 0, 'reason': 'insufficient samples'}
-    clf = LogisticRegression(max_iter=params['max_iter'])
-    clf.fit(X, y)
-    acc = float(clf.score(X, y))
-    return clf, {'trained': 1, 'train_accuracy': acc, 'n_samples': len(X), 'n_classes': len(set(y))}
-
-
-def _learned_router_predict(signals: dict[str, float]) -> tuple[str, float] | None:
-    """Load the champion router from MLflow (if any) and predict."""
-    try:
-        import mlflow  # noqa: PLC0415
-        from mlflow.tracking import MlflowClient  # noqa: PLC0415
-        mlflow.set_tracking_uri(__import__('os').environ.get('MLFLOW_TRACKING_URI', 'http://localhost:5000'))
-        client = MlflowClient()
-        version = client.get_model_version_by_alias(config.ROUTER_MODEL_NAME, config.CHAMPION_ALIAS)
-        local = mlflow.artifacts.download_artifacts(
-            f'models:/{config.ROUTER_MODEL_NAME}@{config.CHAMPION_ALIAS}/export')
-        import joblib  # noqa: PLC0415
-        from pathlib import Path  # noqa: PLC0415
-        clf = joblib.load(Path(local) / 'router.joblib')
-        proba = clf.predict_proba([signal_vector(signals)])[0]
-        idx = int(proba.argmax())
-        return str(clf.classes_[idx]), float(proba[idx])
-    except Exception:  # noqa: BLE001 — learned router is strictly optional
-        return None

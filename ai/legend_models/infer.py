@@ -47,7 +47,7 @@ class LegendOrchestrator:
             import mlflow  # noqa: PLC0415
             mlflow.set_tracking_uri(self.tracking_uri)
             return Path(mlflow.artifacts.download_artifacts(
-                f'models:/{config.model_name(sheet_key)}@{config.CHAMPION_ALIAS}/{config.EXPORT_DIRNAME}'))
+                f'models:/{config.model_name(sheet_key)}@{config.CHAMPION_ALIAS}'))
         except Exception as e:  # noqa: BLE001
             local = config.WORK_DIR / sheet_key / config.EXPORT_DIRNAME
             if local.exists():

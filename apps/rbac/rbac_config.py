@@ -446,6 +446,12 @@ ROLE_MODULE_POLICY = {
     # Super-admins bypass module checks in the app, but listed for completeness
     'super_admin': [],
 
+    # RADAI Intelligence for Project Management and Engineering deliverables (core migration 0029).
+    # The ONLY role with the RADAI Intelligence module: general chat, new AI projects, adding and removing
+    # people per project. Project Control read lets it link an AI project to its enterprise project.
+    # Everyone else opens a project only through that project's team or an invitation.
+    'radai_intelligence_pm': ['radai_intelligence', 'project_control'],
+
     # ── Organisation-level custom roles (production DB) ───────────────────
     # These are non-system roles created manually in the production database
     # to grant "1. Engineering + 2. COMMON" access bundles.

@@ -338,8 +338,10 @@ def standard_folders(scope=None):
     if not scope:
         return None
     raw = read_bytes(get_entry(scope, _join(scope.relative_path, FOLDER_CSV)))
-    if raw is None:
-        return None
+    return None if raw is None else parse_folders(raw)
+
+
+def parse_folders(raw):
     text = raw.decode('utf-8-sig', errors='replace')
     paths = []
     for row in csv.DictReader(io.StringIO(text)):
@@ -391,15 +393,27 @@ def _stamp_register(data, project):
 
 # --------------------------------------------------------------------------- project setup
 
+def _use_default_standard():
+    """Soft-coded (FILE_REPLICA_USE_DEFAULT_STANDARD, default on): import the bundled standard when none exists."""
+    from django.conf import settings
+    return getattr(settings, 'FILE_REPLICA_USE_DEFAULT_STANDARD', True)
+
+
 def setup_project(project, actor=None):
     """Create or complete a project's folder from the standard. Safe to run again: adds only what is missing.
+    Only the departments chosen for the project are built (all of them when none were chosen; see departments.py).
 
     Returns a summary dict; raises nothing for a missing standard (status 'no_standard').
     """
     std = standard_scope()
     folders = standard_folders(std) if std else None
+    if not folders and _use_default_standard():
+        std = ensure_standard(actor)  # first use on a new installation: the bundled standard
+        folders = standard_folders(std) if std else None
     if not folders:
         return {'status': 'no_standard', 'detail': 'Import the Project Setup Standard first.'}
+    from .departments import project_folders
+    folders = project_folders(project, folders)
     source = projects_source()
     with transaction.atomic():
         scope = project_scope(project)
@@ -423,16 +437,7 @@ def setup_project(project, actor=None):
             summary['folders'] += int(created)
         # 1b. Standard templates: 'Standard Templates/<discipline>' -> '5. Engineering/<discipline>/00 Templates',
         #     'Standard Templates/Common' -> '2. Project Management/Templates'. README.md files are skipped.
-        disciplines = _live(scope).filter(is_directory=True, parent_path__iexact=_join(root, ENGINEERING_FOLDER))
-        targets = {d.name.casefold(): _join(d.relative_path, '00 Templates') for d in disciplines}
-        targets['common'] = _join(root, f'{PM_FOLDER}/Templates')
-        tpl_root = _join(std.relative_path, STANDARD_TEMPLATES)
-        for item in _standard_files(std, STANDARD_TEMPLATES):
-            rel = item.relative_path[len(tpl_root) + 1:]
-            group, _, inner = rel.partition('/')
-            if not inner or item.name.casefold() == 'readme.md' or group.casefold() not in targets:
-                continue
-            summary['files'] += _copy_missing(scope, _join(targets[group.casefold()], inner), item, actor)
+        summary['files'] += copy_templates(scope, std, actor)
         # 2. Deliverables register (stamped with the project's details)
         number = BAD_NAME_CHARS.sub('-', project.code or str(project.pk))
         register = get_entry(std, _join(std.relative_path, REGISTER_TEMPLATE))
@@ -476,6 +481,26 @@ def setup_project(project, actor=None):
     return {'status': 'completed', 'scope': str(scope.pk), 'folder': root, **summary}
 
 
+def copy_templates(scope, std, actor=None, only=None):
+    """Copy missing standard templates for the disciplines the project has (or just those in `only`)."""
+    root = scope.relative_path
+    disciplines = _live(scope).filter(is_directory=True, parent_path__iexact=_join(root, ENGINEERING_FOLDER))
+    targets = {d.name.casefold(): _join(d.relative_path, '00 Templates') for d in disciplines}
+    targets['common'] = _join(root, f'{PM_FOLDER}/Templates')
+    if only is not None:
+        wanted = {name.casefold() for name in only}
+        targets = {name: path for name, path in targets.items() if name in wanted}
+    tpl_root = _join(std.relative_path, STANDARD_TEMPLATES)
+    copied = 0
+    for item in _standard_files(std, STANDARD_TEMPLATES):
+        rel = item.relative_path[len(tpl_root) + 1:]
+        group, _, inner = rel.partition('/')
+        if not inner or item.name.casefold() == 'readme.md' or group.casefold() not in targets:
+            continue
+        copied += _copy_missing(scope, _join(targets[group.casefold()], inner), item, actor)
+    return copied
+
+
 def _copy_missing(scope, path, standard_entry, actor):
     if get_entry(scope, path):
         return 0
@@ -484,3 +509,54 @@ def _copy_missing(scope, path, standard_entry, actor):
         return 0
     put_file(scope, path, data, actor, audit=False)
     return 1
+
+
+# --------------------------------------------------------------------------- default standard (production)
+
+def default_standard_dir():
+    """Bundled copy of the Project Setup Tool's setup files; override with FILE_REPLICA_DEFAULT_STANDARD_DIR."""
+    from pathlib import Path
+    from django.conf import settings
+    configured = getattr(settings, 'FILE_REPLICA_DEFAULT_STANDARD_DIR', '')
+    return Path(configured) if configured else Path(__file__).resolve().parent / 'standard_default' / STANDARD_ROOT
+
+
+def files_from_dir(path):
+    from pathlib import Path
+    path = Path(path)
+    return {item.relative_to(path).as_posix(): item.read_bytes() for item in path.rglob('*') if item.is_file()} if path.is_dir() else {}
+
+
+MAX_STANDARD_ZIP_BYTES = 50 * 1024 * 1024
+MAX_STANDARD_ZIP_FILES = 2000
+
+
+def files_from_zip(fileobj):
+    """{relative path: bytes} from a zip of the Project Setup Tool (with or without the top folder)."""
+    import zipfile
+    try:
+        archive = zipfile.ZipFile(fileobj)
+    except zipfile.BadZipFile:
+        raise ManagedError('Upload a .zip of the Project Setup Tool folder.')
+    entries = [info for info in archive.infolist() if not info.is_dir()]
+    if len(entries) > MAX_STANDARD_ZIP_FILES or sum(info.file_size for info in entries) > MAX_STANDARD_ZIP_BYTES:
+        raise ManagedError('The zip is too large (at most 2000 files and 50 MB unpacked).')
+    prefix = STANDARD_ROOT + '/'
+    files = {}
+    for info in entries:
+        name = info.filename.replace(chr(92), '/')  # Windows zips may use backslashes
+        files[name[len(prefix):] if name.startswith(prefix) else name] = archive.read(info)
+    return files
+
+
+def ensure_standard(actor=None):
+    """The standard's scope, importing the bundled default the first time if none was imported yet."""
+    scope = standard_scope()
+    if scope and standard_folders(scope):
+        return scope
+    files = files_from_dir(default_standard_dir())
+    if not files:
+        return scope
+    scope, _count = import_standard(files, actor)
+    logger.info('Imported the bundled Project Setup Standard (%s files).', len(files))
+    return scope

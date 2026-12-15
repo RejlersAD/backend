@@ -260,7 +260,9 @@ class AttachedPidLineListTests(ManagedFilesBase):
         client = self.client_for(self.owner)
         body = {'scope': str(scope.pk), 'kind': 'line_list', 'params': {'attachments': ['P16093_P&ID.pdf']},
                 'origin': {'ai_workspace': workspace.pk, 'conversation': conversation.pk}}
-        response = client.post('/api/v1/file-replica/jobs/', body, format='json')
+        from unittest.mock import patch as mock_patch
+        with mock_patch('apps.pid_checker_v2.services.vision_extractor.extract_line_tags_via_vision', side_effect=RuntimeError('no key')):
+            response = client.post('/api/v1/file-replica/jobs/', body, format='json')  # no paid AI call in tests
         self.assertEqual(response.status_code, 201, response.data)
         job = ReplicaJob.objects.get(pk=response.data['id'])
         self.assertEqual((job.status, job.result['lines']), ('completed', 2), job.error)

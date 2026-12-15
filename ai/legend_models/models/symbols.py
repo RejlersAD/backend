@@ -19,7 +19,7 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 
 from .. import config
 from ..workbook import SheetGrid, SheetImage
@@ -35,6 +35,32 @@ def _load_glyph(img: SheetImage, size: int) -> np.ndarray:
     canvas = Image.new('L', (side, side), color=255)
     canvas.paste(im, ((side - im.size[0]) // 2, (side - im.size[1]) // 2))
     return np.asarray(canvas.resize((size, size)), dtype=np.float32)
+
+
+def open_glyph(data: bytes) -> Image.Image:
+    """Grayscale on white; transparent backgrounds would otherwise turn black."""
+    im = Image.open(io.BytesIO(data))
+    if im.mode in ('RGBA', 'LA', 'P', 'PA'):
+        im = im.convert('RGBA')
+        white = Image.new('RGBA', im.size, 'white')
+        white.alpha_composite(im)
+        im = white
+    return im.convert('L')
+
+
+def _ink_features(im: Image.Image, size: int) -> np.ndarray:
+    """The drawn lines only: cropped to the ink, so position and empty margin do not matter."""
+    ink = 255.0 - np.asarray(im, dtype=np.float32)
+    drawn = ink > max(float(ink.max()) * 0.2, 12.0)
+    if drawn.any():
+        rows, cols = np.where(drawn.any(axis=1))[0], np.where(drawn.any(axis=0))[0]
+        im = im.crop((cols[0], rows[0], cols[-1] + 1, rows[-1] + 1))
+    side = int(max(im.size) * 1.16) + 2
+    canvas = Image.new('L', (side, side), 255)
+    canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+    canvas = canvas.resize((size, size), Image.LANCZOS).filter(ImageFilter.GaussianBlur(1))
+    flat = (255.0 - np.asarray(canvas, dtype=np.float32)).ravel()
+    return flat / (np.linalg.norm(flat) + 1e-6)
 
 
 def _features(arr: np.ndarray) -> np.ndarray:
@@ -100,10 +126,15 @@ class SymbolClassifier(BaseLegendModel):
 
         X, y = [], []
         for img, desc in pairs:
-            arr = _load_glyph(img, size)
-            for aug in _augment(arr, augs):
-                X.append(_features(aug))
-                y.append(desc)
+            if params.get('features') == 'ink':
+                glyph = open_glyph(img.data)
+                variants = [_ink_features(view.rotate(angle, fillcolor=255, expand=True), size)
+                            for scale in params['scales'] for view in (glyph, ImageOps.mirror(glyph))
+                            for view in (ImageOps.scale(view, scale),) for angle in params['angles']]
+            else:
+                variants = [_features(aug) for aug in _augment(_load_glyph(img, size), augs)]
+            X.extend(variants)
+            y.extend([desc] * len(variants))
         X, y = np.asarray(X), np.asarray(y)
 
         if params.get('classifier', 'knn') == 'centroid':
@@ -115,33 +146,21 @@ class SymbolClassifier(BaseLegendModel):
                                             weights=params.get('knn_weights', 'distance'),
                                             metric=params.get('distance', 'cosine'))
 
-        # Leave-one-variant-out eval: hold out the LAST augmentation of every
-        # glyph (train keeps the rest, so classes stay represented). Measures
-        # robustness to an unseen variant without leaking the glyph itself.
-        n_classes = len(set(y.tolist()))
-        acc = 0.0
-        per_group = max(len(X) // max(len(pairs), 1), 1)
-        if per_group >= 2 and n_classes > 1:
-            eval_mask = (np.arange(len(X)) % per_group) == (per_group - 1)
-            eval_clf = build()
-            eval_clf.fit(X[~eval_mask], y[~eval_mask])
-            acc = float(eval_clf.score(X[eval_mask], y[eval_mask]))
-
-        # Shipped model: refit on ALL glyphs — retrieval models need every
-        # exemplar in the index for exact-glyph recall.
         self.classifier = build()
         self.classifier.fit(X, y)
         self._train_labels = [str(v) for v in y]  # kneighbors indices → labels (version-proof)
         self.labels = sorted(set(y.tolist()))
 
-        return {'symbol_accuracy': round(acc, 4), 'n_symbols': len(pairs),
+        return {'n_symbols': len(pairs),
                 'n_samples': len(X), 'n_classes': len(self.labels)}
 
-    def predict_symbol(self, image_path: str | Path, top_k: int = 3) -> dict:
+    def predict_symbol(self, image: str | Path | bytes, top_k: int = 3) -> dict:
         size = int(self.params.get('image_size', 32))
-        data = Path(image_path).read_bytes()
-        arr = _load_glyph(SheetImage(0, 0, data, 'png'), size)
-        feats = _features(arr).reshape(1, -1)
+        data = image if isinstance(image, bytes) else Path(image).read_bytes()
+        if self.params.get('features') == 'ink':
+            feats = _ink_features(open_glyph(data), size).reshape(1, -1)
+        else:  # models trained before December 2026
+            feats = _features(_load_glyph(SheetImage(0, 0, data, 'png'), size)).reshape(1, -1)
         pred = self.classifier.predict(feats)[0]
         # confidence: 1 - normalised mean distance to the k neighbours
         confidence = None

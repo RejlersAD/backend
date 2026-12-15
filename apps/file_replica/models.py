@@ -99,6 +99,9 @@ class ReplicaEntry(models.Model):
     deleted_at = models.DateTimeField(null=True, blank=True)
     deleted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     trashed_path = models.CharField(max_length=2048, blank=True, default='')
+    # Pinned for RAD Intelligence chat: always given to the assistant as project knowledge (replaces the old
+    # separate Knowledge uploads, so a document lives once, in the project folder, with one version history).
+    use_in_chat = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['-is_directory', 'name', 'id']

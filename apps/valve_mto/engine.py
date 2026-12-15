@@ -41,7 +41,7 @@ from django.conf import settings
 from django.core.files.base import ContentFile
 from django.utils import timezone
 
-from . import pdf_parse
+from . import pdf_parse, scope_clouds
 from .models import ValveMTOJob, ValveMTORow
 logger = logging.getLogger(__name__)
 
@@ -181,6 +181,79 @@ def _type_from_rules(tag: str, text_near: str, tag_rules, note_rules):
     return 'UNIDENTIFIED', 'unidentified'
 
 
+RE_LOCATION = re.compile(r'Page (\d+) \[([\d.]+), ([\d.]+), ([\d.]+), ([\d.]+)\] pt')
+
+
+def apply_scope_clouds(doc, rows) -> tuple[str, list[str]]:
+    """'Project scope only': keep every valve in the register, but only new manual valves inside the coloured scope
+    clouds get an order quantity. In a set that uses scope clouds, a sheet without one shows only new facilities
+    (confirmed by the piping team on the Mubarraz P&IDs), so all its valves count; legend sheets never do.
+    Returns (step detail, warnings). A drawing without scope clouds is left as it was."""
+    current, traced, legends = {}, {}, {}
+
+    def sheet(number):
+        if number not in current:
+            current.clear()  # one sheet at a time: an A1 sheet takes about 80 MB
+            current[number] = scope_clouds.read_sheet(doc[number - 1]) if 1 <= number <= doc.page_count else None
+            traced[number] = current[number].traced if current[number] else 1
+        return current[number]
+
+    def page_of(row):
+        place = RE_LOCATION.search(row.location_hint or '')
+        return int(place[1]) if place else row.page or 0
+
+    if not any(scope_clouds.count_clouds(page) for page in doc):
+        return 'no scope clouds found: confirm scope', [
+            'No coloured scope cloud could be read on this drawing, so scope was not applied. Confirm which valves are in scope.']
+    count = {'new': 0, 'existing': 0, 'outside': 0, 'legend': 0, 'confirm': 0}
+    no_cloud = set()
+
+    def remark(row, text):
+        row.remarks = f'{row.remarks}; {text}' if row.remarks else text
+
+    for row in sorted(rows, key=page_of):
+        place = RE_LOCATION.search(row.location_hint or '')
+        if place:
+            number, box = int(place[1]), [float(value) for value in place.groups()[1:]]
+        elif row.page and row.pos_x is not None and row.pos_y is not None:
+            # the symbol detector works on the unrotated page
+            point = pymupdf.Point(row.pos_x, row.pos_y) * doc[row.page - 1].rotation_matrix
+            number, box = row.page, [point.x, point.y, point.x, point.y]
+        else:
+            count['confirm'] += 1
+            row.qty_island = row.qty_field = row.qty_combined = 0
+            remark(row, 'LOCATION NOT VERIFIED - CONFIRM SCOPE AND QUANTITY')
+            continue
+        if number not in legends:
+            legends[number] = 1 <= number <= doc.page_count and scope_clouds.is_legend(doc[number - 1])
+        clouds = None if legends[number] else sheet(number)
+        status = 'legend' if legends[number] else clouds.status(box) if clouds else 'new'
+        if status == 'new' and clouds is None:
+            no_cloud.add(number)
+            remark(row, 'NO SCOPE CLOUD ON SHEET - WHOLE SHEET TAKEN AS NEW SCOPE')
+        count[status] += 1
+        if status == 'new':
+            row.scope_status = 'new-in-scope'
+            if row.category == 'manual' and not row.qty_combined:
+                row.qty_combined = row.qty_observed or 1  # island / field split is still to be allocated
+            continue
+        row.qty_island = row.qty_field = row.qty_combined = 0
+        row.scope_status = 'existing-reused' if status == 'existing' else 'existing-outside'
+        remark(row, {'existing': 'ISOLATION POINT IN SCOPE CLOUD, EXISTING VALVE - NOT ORDERED',
+                     'outside': 'OUTSIDE SCOPE CLOUD - NOT ORDERED',
+                     'legend': 'SYMBOL ON LEGEND SHEET - NOT ORDERED'}[status])
+    warnings = []
+    if no_cloud:
+        warnings.append('No scope cloud on sheet(s) ' + ', '.join(map(str, sorted(no_cloud)))
+                        + ': all their valves are counted as new scope. Correct this if a sheet shows existing plant.')
+    unclear = sorted(number for number, share in traced.items() if share < 0.9)
+    if unclear:
+        warnings.append('Scope cloud outline is partly open on sheet(s) ' + ', '.join(map(str, unclear))
+                        + ': check valves near the edge of the clouds.')
+    return (f"{count['new']} in scope · {count['existing']} isolation points · {count['outside']} outside"
+            + (f" · {count['legend']} on legend sheets" if count['legend'] else '') + f" · {count['confirm']} to confirm"), warnings
+
+
 def run_extraction(job: ValveMTOJob, vision_provider: str = None, vision_api_key: str = None,
                    vision_model: str = None) -> dict:
     """Execute the extraction pipeline for job.project. Synchronous —
@@ -241,7 +314,12 @@ def run_extraction(job: ValveMTOJob, vision_provider: str = None, vision_api_key
             vision_model=vision_model,
         )
         mark(3, 'done', f'{len(rows_out)} valves associated')
-        mark(4, 'done', 'scope applied')
+        mark(4, 'running')
+        scope_detail = 'all visible valves'
+        if settings_obj.engine_scope == 'project-scope':
+            scope_detail, scope_warnings = apply_scope_clouds(doc, rows_out)
+            extra['warnings'] = extra['warnings'] + scope_warnings
+        mark(4, 'done', scope_detail)
 
         # ── 6. Building register ──────────────────────────────────────
         mark(5, 'running')
@@ -382,7 +460,11 @@ def run_extraction(job: ValveMTOJob, vision_provider: str = None, vision_api_key
             logger.debug('evidence crop failed for symbol %s', idx)
 
     mark(3, 'done', f'{len(rows_out)} symbols associated')
-    mark(4, 'done', 'scope applied')
+    mark(4, 'running')
+    scope_detail, scope_warnings = 'all visible valves', []
+    if settings_obj and settings_obj.engine_scope == 'project-scope':
+        scope_detail, scope_warnings = apply_scope_clouds(doc, rows_out)
+    mark(4, 'done', scope_detail)
 
     # ── 6. Building register ──────────────────────────────────────────
     mark(5, 'running')
@@ -402,6 +484,7 @@ def run_extraction(job: ValveMTOJob, vision_provider: str = None, vision_api_key
         'order_count': order_count,
         'pid_number': pid_number,
         'pid_rev': pid_rev,
+        'warnings': scope_warnings,
     }
     mark(5, 'done', f'{len(rows_out)} rows')
     job.status = ValveMTOJob.STATUS_COMPLETED

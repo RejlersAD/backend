@@ -6,6 +6,7 @@ The Line List model is a COMBINED segmenter covering every known line-list
 format (config.COMBINED_MODELS in ai/legend_models/config.py):
     Phase 1 (Line Numbering):  SIZE - FLUID - CLASS - NUMBER - INSULATION
     Phase 2 (Line Number):     SIZE - UNIT - FLUID - SERIAL(A####) - CLASS(7) - COATING (- STREAM)?
+    Residue Yield:             (SIZE -)? UNIT(4) - FLUID - NUMBER - CLASS (- INSULATION)?
 
 Functions exposed to the line-list page pipeline:
   - segment tagging/validation of every extracted line (predict_tag)
@@ -71,7 +72,8 @@ def _load_model():
 def _model_info(model) -> tuple[set, dict, dict]:
     """Normalise single-scheme and combined numbering models.
 
-    Returns (fluid_field_keys, merged_fluid_codes, required_fields_by_scheme).
+    Returns (fluid_field_keys, fluid_codes_by_scheme, required_fields_by_scheme).
+    Fluid codes stay apart: projects give the same code different meanings.
     Combined models (CombinedNumberingModel) use canonical field labels
     ('fluid_code', 'serial', …) and route each tag to a scheme; single-scheme
     models use their sheet-native field keys.
@@ -89,13 +91,13 @@ def _model_info(model) -> tuple[set, dict, dict]:
                     req.append(canon)
                 if seg.get('codes') and canon == 'fluid_code':
                     fluid_keys.add('fluid_code')
-                    codes.update(seg['codes'])
+                    codes.setdefault(entry['key'], {}).update(seg['codes'])
             required[entry['key']] = req
     else:                                                  # single-scheme model
         for seg in getattr(model, 'scheme', {}).get('segments', []):
             if seg.get('codes'):
                 fluid_keys.add(seg['field_key'])
-                codes.update(seg['codes'])
+                codes.setdefault('', {}).update(seg['codes'])
         required[''] = [s['field_key']
                         for s in getattr(model, 'scheme', {}).get('segments', [])
                         if not s.get('optional')]
@@ -138,8 +140,10 @@ def linelist_enricher_for(format_type: str):
                      'model_valid': all(k in parsed for k in required),
                      'model_scheme': scheme_key}
         fluid = next((parsed[k] for k in fluid_keys if k in parsed), '').upper()
-        if fluid and fluid in fluid_codes:
-            out['fluid_description'] = fluid_codes[fluid]
+        description = fluid_codes.get(scheme_key, {}).get(fluid)
+        # drawings often leave out the insulation; any other missing part means the format is a guess
+        if description and all(k in parsed for k in required if k not in ('insulation', 'coating')):
+            out['fluid_description'] = description
         serial = parsed.get('serial') or parsed.get(
             'serial_number_first_character_for_area', '')
         if serial:

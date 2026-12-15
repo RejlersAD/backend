@@ -5,6 +5,7 @@
 - general_chat_model(): general chat always runs on Gemini Flash, the low-cost model.
 - usage_totals(): tokens and estimated cost of saved answers, in US dollars and UAE dirhams.
 """
+import hashlib
 import logging
 import re
 from decimal import Decimal
@@ -13,6 +14,8 @@ from django.core.cache import cache
 from django.db.models import DecimalField, IntegerField, Sum
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce
+
+from .ai_consumer_clients import project_keys
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +59,9 @@ def _openai_models():
 
 def _anthropic_models():
     import anthropic
+    from .ai_consumer_clients import project_key
     from .ai_credentials import resolve_provider_credential
-    key, _metadata = resolve_provider_credential('anthropic')
+    key = project_key('anthropic') or resolve_provider_credential('anthropic')[0]
     client = anthropic.Anthropic(api_key=key, timeout=20)
     try:
         rows = list(client.models.list(limit=100).data)
@@ -91,32 +95,83 @@ def _gemini_models():
 _LISTERS = {'openai': _openai_models, 'anthropic': _anthropic_models, 'gemini': _gemini_models}
 
 
-def latest_chat_models(ready_rows):
+def _catalog_slot(provider, keys):
+    """Cache slot of a provider's list: its own per project-dedicated key (hashed), else the shared key's."""
+    key = (keys or {}).get(provider)
+    return f'{provider}:{hashlib.sha256(key.encode()).hexdigest()[:16]}' if key else provider
+
+
+def latest_chat_models(ready_rows, keys=None):
     """Newest chat models per ready provider, each provider's configured model kept first.
 
     `ready_rows` are the organization's configured chat models (one per provider). A provider whose
-    model list can't be read still offers its configured model.
+    model list can't be read still offers its configured model. `keys` are a project's own keys
+    ({provider: key}): its chats run on them, so its list is read with them too.
     """
     catalog = []
     for configured in ready_rows:
         provider = configured['provider']
         if provider not in CLOUD_PROVIDERS:
             continue
-        key = f'radai:chat-model-catalog:{provider}'
+        slot = _catalog_slot(provider, keys)
+        key = f'radai:chat-model-catalog:{slot}'
         ids = cache.get(key)
         if ids is None:
             try:
-                ids = _LISTERS[provider]()[:PER_PROVIDER * 2]
+                with project_keys(keys):
+                    ids = _LISTERS[provider]()[:PER_PROVIDER * 2]
                 cache.set(key, ids, CATALOG_CACHE_SECONDS)
             except Exception as exc:  # noqa: BLE001 - a provider outage must not hide the others
                 logger.warning('RADAI model catalog: %s list unavailable (%s)', provider, type(exc).__name__)
                 ids = []
                 cache.set(key, ids, 300)  # don't re-ask a failing provider on every chat request
+                # Key-free reason, so the Models tab can say why only the configured model is offered.
+                from .ai_workspace_views import failure_reason
+                cache.set(f'radai:chat-model-catalog-error:{slot}', failure_reason(exc), 300)
         ordered = [configured['model_id']] + [model_id for model_id in ids if model_id != configured['model_id']]
         for index, model_id in enumerate(ordered[:PER_PROVIDER]):
             catalog.append({'provider': provider, 'model_id': model_id, 'label': model_label(provider, model_id),
                             'configured': index == 0})
     return catalog
+
+
+PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini'}
+
+
+def provider_status(catalog, keys=None):
+    """Why each cloud provider does or does not appear in the model list (never any key material).
+
+    state: ready | not_set_up | no_key | disabled | key_disabled | storage | policy
+    list_error: when only the configured model is offered because the provider's model list could not be read.
+    """
+    from .ai_credentials import AICredentialUnavailable, get_provider_configuration
+    rows = []
+    for provider in CLOUD_PROVIDERS:
+        try:
+            config = get_provider_configuration(provider)
+        except AICredentialUnavailable:
+            config = {}
+        models = [row for row in catalog if row['provider'] == provider]
+        if models:
+            state = 'ready'
+        elif not config.get('managed'):
+            state = 'not_set_up'
+        elif not config.get('key_configured'):
+            state = 'no_key'
+        elif not config.get('enabled'):
+            state = 'disabled'
+        elif not config.get('encryption_ready'):
+            state = 'storage'
+        elif not config.get('ready'):
+            state = 'key_disabled'
+        else:
+            state = 'policy'  # set up and ready, but the organization's approved-model list leaves it out
+        slot = _catalog_slot(provider, keys)
+        listed = cache.get(f'radai:chat-model-catalog:{slot}')
+        rows.append({'provider': provider, 'name': PROVIDER_NAMES[provider], 'state': state, 'models': len(models),
+                     'configured_model': config.get('model') or '',
+                     'list_error': cache.get(f'radai:chat-model-catalog-error:{slot}') if models and not listed else None})
+    return rows
 
 
 # --- Usage totals --------------------------------------------------------------------------

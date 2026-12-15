@@ -275,7 +275,7 @@ def _sample_value(seg: dict, rng: random.Random) -> str:
     # Sampling X as letters-only would teach the classifier that sizes/units
     # are alpha tokens and break on real numeric tags (12, 10, …).
     out = []
-    for ch in seg['placeholder']:
+    for ch in rng.choice(seg['patterns']) if seg.get('patterns') else seg['placeholder']:
         if ch == '9':
             out.append(rng.choice('0123456789'))
         elif ch == 'X':
@@ -463,6 +463,7 @@ class CombinedNumberingModel(NumberingSchemeModel):
     def __init__(self) -> None:
         super().__init__()
         self.schemes: list[dict] = []   # [{'key','title','scheme','field_map'}]
+        self.window = 1                 # neighbouring parts looked at on each side
 
     # ── helpers ─────────────────────────────────────────────────────────────
     @staticmethod
@@ -498,6 +499,7 @@ class CombinedNumberingModel(NumberingSchemeModel):
         self.schemes = schemes
         rng = random.Random(params.get('random_state', 42))
         window = int(params.get('context_window', 1))
+        self.window = window
         n_each = max(int(params.get('synthetic_samples', 2000)) // max(len(schemes), 1), 200)
         keep_opt = float(params.get('optional_keep_prob', 0.5))
         code_sets = self._code_sets()
@@ -510,10 +512,34 @@ class CombinedNumberingModel(NumberingSchemeModel):
             labels = [self._canon(fmap, seg['field_key']) for seg in chosen]
             return tokens, labels
 
+        def _vary(entry, tokens, labels):
+            """Write a tag as drawings do: real pipe sizes, codes missing from the legend, no insulation code."""
+            patterns = variation.get('patterns', {}).get(entry['title'], {})
+            as_drawn = rng.random() < 0.5
+            for i, label in enumerate(labels):
+                if as_drawn and label in patterns:
+                    tokens[i] = _sample_value({'codes': {}, 'patterns': patterns[label]}, rng)
+                elif label == 'size' and rng.random() < 0.5:
+                    tokens[i] = rng.choice(variation['sizes'])
+                elif label == 'fluid_code' and rng.random() < variation['unknown_code']:
+                    tokens[i] = ''.join(rng.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=len(tokens[i])))
+                elif label == 'piping_class' and rng.random() < variation['short_class']:
+                    tokens[i] = tokens[i][:-1]
+            if rng.random() < variation['without_last'].get(entry['title'], 0):
+                tokens, labels = tokens[:-1], labels[:-1]
+            if rng.random() < variation.get('without_last_two', {}).get(entry['title'], 0):
+                tokens, labels = tokens[:-2], labels[:-2]
+            if rng.random() < variation.get('without_first', {}).get(entry['title'], 0):
+                tokens, labels = tokens[1:], labels[1:]
+            return tokens, labels
+
+        variation = params.get('variation')
         X, y = [], []
         for entry in schemes:
             for _ in range(n_each):
                 tokens, labels = _sample(entry)
+                if variation:
+                    tokens, labels = _vary(entry, tokens, labels)
                 for i, (tok, lab) in enumerate(zip(tokens, labels)):
                     X.append(_token_features(tokens, i, window, code_sets))
                     y.append(lab)
@@ -557,8 +583,8 @@ class CombinedNumberingModel(NumberingSchemeModel):
 
     # ── inference ───────────────────────────────────────────────────────────
     def _route_scheme(self, tokens: list[str], canon_fields: list[str]) -> dict | None:
-        """Pick the scheme this tag best fits: required-field coverage first,
-        then segment-count fit, then fluid-code table hits."""
+        """Pick the scheme this tag best fits: parts in the scheme's own order,
+        required-field coverage, segment-count fit, then fluid-code table hits."""
         best, best_score = None, -1.0
         canon_set = set(canon_fields)
         for entry in self.schemes:
@@ -578,7 +604,9 @@ class CombinedNumberingModel(NumberingSchemeModel):
                     fluid_codes = seg['codes']
             fluid_tok = next((t for t, f in zip(tokens, canon_fields) if f == 'fluid_code'), '')
             code_hit = 1.0 if fluid_codes and fluid_tok.upper() in fluid_codes else 0.0
-            score = 2.0 * coverage + 0.5 * length_fit + code_hit
+            order = iter(self._scheme_canon_fields(entry))
+            in_order = all(f in order for f in canon_fields)
+            score = 2.0 * in_order + 2.0 * coverage + 0.5 * length_fit + code_hit
             if score > best_score:
                 best, best_score = entry, score
         return best
@@ -586,9 +614,8 @@ class CombinedNumberingModel(NumberingSchemeModel):
     def predict_tag(self, tag: str) -> dict:
         sep = '-'
         tokens = [t for t in re.split(r'[\s"”' + re.escape(sep) + r']+', tag.strip()) if t]
-        window = 1
         code_sets = self._code_sets()
-        feats = [_token_features(tokens, i, window, code_sets) for i in range(len(tokens))]
+        feats = [_token_features(tokens, i, self.window, code_sets) for i in range(len(tokens))]
         canon_fields = [str(f) for f in self.classifier.predict(feats)] if feats else []
         parsed = dict(zip(canon_fields, tokens))
 
@@ -625,13 +652,14 @@ class CombinedNumberingModel(NumberingSchemeModel):
         (out / 'scheme.json').write_text(json.dumps(self.scheme, indent=2), encoding='utf-8')
         (out / 'legend_definition.json').write_text(
             json.dumps(self.legend_definition(), indent=2), encoding='utf-8')
-        self._write_meta(out, {'n_schemes': len(self.schemes)})
+        self._write_meta(out, {'n_schemes': len(self.schemes), 'window': self.window})
 
     @classmethod
     def load(cls, in_dir: str | Path) -> 'CombinedNumberingModel':
         in_dir = Path(in_dir)
         model = cls()
         model.classifier = joblib.load(in_dir / 'classifier.joblib')
+        model.window = json.loads((in_dir / 'meta.json').read_text(encoding='utf-8')).get('window', 1)
         model.schemes = json.loads((in_dir / 'schemes.json').read_text(encoding='utf-8'))
         model.scheme = json.loads((in_dir / 'scheme.json').read_text(encoding='utf-8')) \
             if (in_dir / 'scheme.json').exists() else (model.schemes[0]['scheme'] if model.schemes else {})
