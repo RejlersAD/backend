@@ -150,6 +150,27 @@ class ActionEnforcementTests(TestCase):
         for url in ['/api/v1/finance/invoices/', '/api/v1/rbac/roles/', '/api/v1/pfd-quality/projects/']:
             self.assertTrue(issubclass(resolve(url).func.cls, ModuleActionGuardMixin))
 
+    def test_profile_completeness_is_authenticated_self_service_only(self):
+        url = '/api/v1/rbac/users/me/profile-completeness/'
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('percentage', response.data)
+        self.assertEqual(self.client.get(f'/api/v1/rbac/users/{self.profiles[1].pk}/').status_code, 403)
+        self.client.credentials()
+        self.assertEqual(self.client.get(url).status_code, 401)
+
+    def test_activity_tracking_is_authenticated_and_bound_to_request_user(self):
+        from apps.rbac.ai_champion_models import ActivityEvent
+
+        url = '/api/v1/rbac/ai-champion/track/activity/'
+        payload = {'application': 'synthetic', 'user_id': self.users[1].pk}
+        response = self.client.post(url, payload, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(ActivityEvent.objects.get(pk=response.data['id']).user_id, self.users[0].pk)
+        self.assertEqual(self.client.get('/api/v1/rbac/ai-champion/leaderboard/').status_code, 403)
+        self.client.credentials()
+        self.assertEqual(self.client.post(url, payload, format='json').status_code, 401)
+
     def test_custom_operations_map_to_real_action(self):
         for name, method, expected in [('export_excel', 'POST', 'export'), ('download', 'GET', 'export'),
                                        ('approve', 'POST', 'approve'), ('assign_role', 'POST', 'update'),

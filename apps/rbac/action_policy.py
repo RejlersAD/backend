@@ -130,9 +130,10 @@ SELF_SERVICE_ACTIONS = {
     },
     'EmployeeProfileViewSet': {'my_employee_profile', 'upload_my_profile_photo', 'my_signature', 'my_digital_stamp'},
     'UserProfileViewSet': {
-        'me', 'my_profile', 'my_permissions', 'my_modules', 'change_password',
+        'me', 'my_profile', 'profile_completeness', 'my_permissions', 'my_modules', 'change_password',
         'reporting_managers', 'organization_catalog',
     },
+    'AIChampionViewSet': {'track_activity'},
     'PermissionViewSet': {'check_permission', 'my_permissions'},
     'ModuleViewSet': {'my_modules'},
     'AccessRequestViewSet': {'mine', 'create'},

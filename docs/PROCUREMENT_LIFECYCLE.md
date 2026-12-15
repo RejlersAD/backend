@@ -37,6 +37,7 @@ The form builds these routes from the selected approvers:
 
 All PR stages use the saved employee assignment for record-specific approval
 access and notifications. The stage label describes its place in the route.
+The optional Manager of Engineering stage is required once an approver is selected.
 An active account, current assignment, completed predecessors and absence of
 an explicit approval deny are required. Saving an in-review PR checks for a
 missing notice on its active assignments.

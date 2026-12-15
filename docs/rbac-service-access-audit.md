@@ -34,6 +34,13 @@ correction changes no role assignments, account flags or database schema.
 - Ordinary requesters retain their own enquiry history and response workflow. Being assigned an enquiry, having `is_staff`, or matching an email address does not grant access to the administration register.
 - Existing custom roles and unrelated grants are preserved. The refresh does not activate deliberately disabled modules or implement retired/future features.
 
+## Authenticated self-service
+
+Users may check their own profile completeness and record their own activity
+without user-management or AI Champion grants. Authentication remains required;
+other profiles and AI Champion analytics retain their existing permissions.
+AI-usage tracking remains module-gated.
+
 ## Verification
 
 - Backend tests cover service-level read/write denial, broad-grant conversion and retirement, disabled roles/modules, revocation, enquiry list/detail/actions, requester isolation, invoice previews, and idempotent migration behavior.
