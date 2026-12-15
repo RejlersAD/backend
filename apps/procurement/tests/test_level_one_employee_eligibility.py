@@ -7,8 +7,10 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
+from django.urls import path
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.test import APIClient
 
 from apps.hr_core.models import EmployeeMaster
 from apps.notifications.delivery import approval_assignment_issue
@@ -16,11 +18,22 @@ from apps.notifications.models import Notification
 from apps.procurement.models import PurchaseRequisition
 from apps.procurement.serializers import PurchaseRequisitionSerializer
 from apps.procurement.services.approval_eligibility import (
-    MODULE_PO, MODULE_PR, eligible_stage_assignee, is_employee_selected_pr_stage,
+    MODULE_PO, MODULE_PR, eligible_stage_assignee,
 )
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService as workflow
+from apps.procurement.views import PurchaseRequisitionViewSet
 from apps.rbac.models import Module, Organization, Permission, UserPermissionOverride, UserProfile
+from apps.rbac.route_guard import secure_module_endpoints
 from .approval_fixtures import grant_approval, set_position
+
+
+urlpatterns = [
+    path('api/v1/procurement/requisitions/<uuid:pk>/eng_manager_approve/',
+         PurchaseRequisitionViewSet.as_view({'post': 'eng_manager_approve'}, detail=True)),
+    path('api/v1/procurement/requisitions/<uuid:pk>/process_dynamic_rejection/',
+         PurchaseRequisitionViewSet.as_view({'post': 'process_dynamic_rejection'}, detail=True)),
+]
+secure_module_endpoints(urlpatterns)
 
 
 @override_settings(TEAMS_APPROVAL_WEBHOOK_URL='', WEB_PUSH_VAPID_PRIVATE_KEY='')
@@ -160,27 +173,53 @@ class LevelOneEmployeeEligibilityTests(TestCase):
         Module.objects.filter(code=MODULE_PR).update(is_active=False)
         self.assertFalse(eligible_stage_assignee(self.developer, self.stage, MODULE_PR))
 
-    def test_fixed_role_labels_and_po_stages_do_not_get_employee_exception(self):
-        grant_approval(self.developer)
-        for overrides in ({'role': 'CEO', 'stage': 'CEO'}, {'stage': 'CEO'},
-                          {'level': 4}, {'level': 'invalid'}, {'role': 'Project Manager'}):
-            with self.subTest(overrides=overrides):
-                stage = {**self.stage, **overrides}
-                self.assertFalse(is_employee_selected_pr_stage(stage))
-                self.assertFalse(eligible_stage_assignee(self.developer, stage, MODULE_PR))
+    def test_pr_stage_labels_do_not_require_an_organizational_position(self):
+        for level, role in ((0, 'Procurement'), (2, 'Manager of Engineering'), (2, 'Vice President'),
+                            (3, 'Manager of Projects'), (4, 'VP Delivery'), (5, 'CEO')):
+            with self.subTest(role=role):
+                stage = {**self.stage, 'level': level, 'role': role, 'stage': role}
+                self.assertTrue(eligible_stage_assignee(self.developer, stage, MODULE_PR))
         self.assertFalse(eligible_stage_assignee(self.developer, self.stage, MODULE_PO))
 
-    def test_employee_receives_notification_and_delivery_rechecks_assignment(self):
+    @override_settings(ROOT_URLCONF=__name__)
+    def test_guarded_decisions_use_active_assignment_for_fixed_stages(self):
+        prior = {**self.employee_stage(self.procurement), 'level': 1}
+        engineering = {**self.stage, 'level': 2, 'role': 'Manager of Engineering', 'stage': 'Engineering Review'}
+        projects = {**self.employee_stage(self.designer), 'level': 3, 'role': 'Manager of Projects'}
+        self.pr.approval_workflow_config = [prior, engineering, projects]
+        self.pr.save(update_fields=['approval_workflow_config'])
+        client = APIClient()
+        url = f'/api/v1/procurement/requisitions/{self.pr.pk}/'
+        client.force_authenticate(self.developer)
+        self.assertEqual(client.post(url + 'eng_manager_approve/', {}, format='json').status_code, 403)
+        workflow.approve(self.pr.pk, self.procurement)
+        client.force_authenticate(self.designer)
+        self.assertEqual(client.post(url + 'eng_manager_approve/', {}, format='json').status_code, 403)
+        client.force_authenticate(self.developer)
+        approved = client.post(url + 'eng_manager_approve/', {}, format='json')
+        self.assertEqual(approved.status_code, 200, approved.data)
+        client.force_authenticate(self.designer)
+        rejected = client.post(url + 'process_dynamic_rejection/', {'reason': 'Review again'}, format='json')
+        self.assertEqual(rejected.status_code, 200, rejected.data)
+        self.pr.refresh_from_db()
+        self.assertEqual(self.pr.approval_workflow_config[1]['approved_by_id'], str(self.developer.pk))
+        self.assertEqual(self.pr.status, 'rejected')
+
+    def test_employee_receives_fixed_stage_notification_and_delivery_rechecks_assignment(self):
+        self.stage.update(level=3, role='Manager of Projects', stage='Manager of Projects')
+        self.pr.approval_workflow_config = [self.stage]
+        self.pr.save(update_fields=['approval_workflow_config'])
         with patch('apps.notifications.services.NotificationService.create_notification') as create:
             with self.captureOnCommitCallbacks(execute=True):
-                workflow._notify_level(self.pr, self.pr.approval_workflow_config, 1)
+                workflow._notify_level(self.pr, self.pr.approval_workflow_config, 3)
         create.assert_called_once()
         self.assertEqual(create.call_args.kwargs['recipient'].pk, self.developer.pk)
         self.assertTrue(create.call_args.kwargs['send_teams'])
-        self.assertEqual(create.call_args.kwargs['teams_context']['approval_level'], 1)
+        self.assertEqual(create.call_args.kwargs['teams_context']['approval_level'], 3)
         notice = self.notice()
+        notice.metadata['approval_level'] = 3
         self.assertEqual(approval_assignment_issue(notice), '')
-        self.pr.approval_workflow_config = [self.employee_stage(self.designer)]
+        self.pr.approval_workflow_config = [{**self.stage, 'user_id': str(self.designer.pk), 'user_email': self.designer.email}]
         self.pr.save(update_fields=['approval_workflow_config'])
         self.assertTrue(approval_assignment_issue(notice))
 

@@ -272,14 +272,15 @@ class RequisitionReassignmentTests(TestCase):
         self.assertNotIn('approved_by_id', self.pr.approval_workflow_config[1])
         self.assertFalse(self.pr.price_remarks_data['signed_document_verification']['signed_off'])
 
-    def test_position_mismatch_warns_on_reassignment_but_does_not_authorize_approval(self):
+    def test_reassignment_authorizes_selected_employee_without_position_warning(self):
         self.pr.approval_workflow_config[1].update(level=2, role='Manager of Engineering', stage='Engineering Review')
         self.pr.save(update_fields=['approval_workflow_config'])
         response = self.change()
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertTrue(any('configured business position' in warning for warning in response.data['registration_warnings']))
+        self.assertFalse(any('Level 2 (' in warning for warning in response.data['registration_warnings']))
         self.pr.refresh_from_db()
-        self.assertFalse(RequisitionWorkflowService.can_approve(self.pr, self.replacement))
+        self.assertTrue(RequisitionWorkflowService.can_approve(self.pr, self.replacement))
+        self.assertFalse(RequisitionWorkflowService.can_approve(self.pr, self.old))
 
     def test_browser_multipart_command_and_commercial_edit_save_atomically(self):
         response = self.client.patch(self.url, {

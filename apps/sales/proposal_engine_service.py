@@ -97,18 +97,23 @@ def _rft_structure(quote, actor, sources, snapshot, correction=None):
     from .rft_structure import RFTStructureError, extract_structure
 
     uploads = {key: upload for upload, key, _ in _tender_uploads(quote.deal, sources)}
+    # A Word RFT: its structure table is read from the document itself (Word list numbers are not in the text).
+    word_uploads = {key: upload for upload, key, _ in _tender_uploads(quote.deal, sources, suffix='.docx')}
 
-    def read_pdf(source):
-        upload = uploads.get(source['source_key'])
-        if upload is None:
-            return None
-        if upload.size > MAX_TENDER_FILE_BYTES:
-            raise RFTStructureError('The governing RFT PDF exceeds the supported read size.')
-        handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
-        with handle:
-            return handle.read()
+    def reader(found, kind):
+        def read(source):
+            upload = found.get(source['source_key'])
+            if upload is None:
+                return None
+            if upload.size > MAX_TENDER_FILE_BYTES:
+                raise RFTStructureError(f'The governing RFT {kind} exceeds the supported read size.')
+            handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
+            with handle:
+                return handle.read()
+        return read
 
-    return extract_structure(sources, read_pdf, snapshot=snapshot, correction=correction)
+    return extract_structure(sources, reader(uploads, 'PDF'), snapshot=snapshot, correction=correction,
+                             read_docx=reader(word_uploads, 'Word file'))
 
 
 # --- inputs -------------------------------------------------------------------------------
@@ -700,6 +705,8 @@ def _apply_reviewer_state(cfg, sections, inputs, rendered):
         section['override'] = bool(entry.get('override'))
         if key in rendered['generated'] and not section['override']:
             section['blocks'] = rendered['generated'][key]
+        elif section['override'] and key in (rendered.get('filled') or {}):
+            section['blocks'] = rendered['filled'][key]   # placeholders filled from the letter's source
         # The controlled title stays (approvals, traceability); the PDF uses the reviewer's title.
         section['custom_title'] = entry.get('title') or ''
 
@@ -749,6 +756,12 @@ def _render_edit(quote, job):
     facts = {name: item.get('value') for name, item in (content['build_meta'].get('facts') or {}).items()}
     current_revision = revision_facts(next_number, date.today(), rft_driven=bool(cfg.get('rft_driven')))
     facts.update(company=cfg['company']['name'], **current_revision)
+    addressee_provenance = {}
+    if cfg.get('rft_driven'):   # the letter's addressee follows the current EOI letter / CRM contact
+        from .technical_proposal_authoring import letter_addressee
+
+        addressee, addressee_provenance = letter_addressee(quote.deal)
+        facts.update(addressee)
     requirements = content.get('requirement_matrix') or []
     requirement_ids = {item['id'] for item in requirements}
     intelligence = (content.get('requirement_coverage') or {}).get('schema') == 'tender_intelligence_v1'
@@ -780,6 +793,8 @@ def _render_edit(quote, job):
         converter = Converter(Path(workdir) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
         drafted = with_images(drafted, figure_images(quote.deal, [v.get('blocks') for v in drafted.values()], workdir))
         attachments = {k: materialize(u, Path(workdir) / 'evidence' / k) for k, u in evidence.items() if u}
+        from .proposal_company_templates import with_templates
+        attachments = with_templates(cfg, evidence_manifest, attachments, workdir, facts)
         try:
             rendered = render(cfg, facts, drafted, requirements, traceability, converter, workdir,
                               attachments=attachments, layout=layout, evidence_manifest=evidence_manifest)
@@ -842,6 +857,7 @@ def _render_edit(quote, job):
     if cfg.get('rft_driven'):
         content['build_meta']['facts'].update({key: {'value': value, 'source': 'Proposal workspace revision'}
                                                for key, value in current_revision.items()})
+        content['build_meta']['facts'].update(addressee_provenance)
     content['build_meta'] = {**content['build_meta'], 'job_id': str(job.pk), 'edited_section': key or 'layout',
                              'evidence_pages': rendered['evidence_pages'],
                              'excluded_evidence': rendered['excluded_evidence']}
@@ -854,6 +870,58 @@ def _mapping_records(traceability, links):
     return [{'requirement_id': rid, 'sections': sorted(keys), 'result': 'mapped',
              'section_citations': {key: sorted(citations) for key, citations in links.get(rid, {}).items()}}
             for rid, keys in sorted(traceability.items())]
+
+
+def _company_template_findings(cfg, manifest, enclosed):
+    """Organization chart: Check (not blocking, user decision 2026-12-14) that the template's
+    nominated persons are still to be assigned; INFO: which other-bid copy a template stands in for."""
+    from .proposal_company_templates import HSE_QUESTIONNAIRE_TEMPLATE, ORG_CHART_TEMPLATE, section_key, unassigned_positions
+    from .technical_proposal_authoring import finding
+
+    found = []
+    key = section_key(cfg, HSE_QUESTIONNAIRE_TEMPLATE.role)
+    if HSE_QUESTIONNAIRE_TEMPLATE.id in enclosed and key is not None:
+        title = next(section['title'] for section in cfg['sections'] if section['key'] == key)
+        replaced = enclosed[HSE_QUESTIONNAIRE_TEMPLATE.id]
+        found.append(finding('INFO', 'HSE_QUESTIONNAIRE_TEMPLATE_USED',
+                             f"{title}: the company HSE Bid Technical Evaluation Questionnaire is enclosed with the "
+                             f"Contract Title set to this tender's title; its other entries are as signed"
+                             f"{' (in place of ' + ', '.join(replaced) + ' from another bid)' if replaced else ''}. "
+                             f"Upload this bid's own questionnaire in the Proposal folder to replace it.")
+                     | {'section': key})
+    key = section_key(cfg, ORG_CHART_TEMPLATE.role)
+    if ORG_CHART_TEMPLATE.id not in enclosed or key is None:
+        return found
+    replaced = enclosed[ORG_CHART_TEMPLATE.id]
+    title = next(section['title'] for section in cfg['sections'] if section['key'] == key)
+    positions = unassigned_positions(cfg)
+    if positions:
+        found.append(finding('WARN', 'ORG_CHART_NOMINATIONS_PENDING',
+                             f"{title}: the Project Organization Chart (company template) lists {len(positions)} "
+                             f"positions as \"To be assigned\" ({', '.join(positions[:4])}{', …' if len(positions) > 4 else ''}). "
+                             f"Nominate the persons, or upload this bid's own chart in the Proposal folder.")
+                     | {'section': key})
+    if replaced:
+        found.append(finding('INFO', 'ORG_CHART_TEMPLATE_USED',
+                             f"{title}: the company Project Organization Chart template is enclosed in place of "
+                             f"{', '.join(replaced)} (from another bid).") | {'section': key})
+    return found
+
+
+def _replace_instruction(items):
+    """What clears a document from another bid: there is no reuse approval, only replacement.
+    A default supporting document lives in its topic folder of the Proposal folder (a new version
+    of the file there is this bid's own); a historical copy was uploaded in the section (removable)."""
+    defaults = [item['name'] for item in items if str(item.get('origin') or '').startswith('Default supporting documents')]
+    archived = [item['name'] for item in items if item['name'] not in defaults]
+    parts = []
+    if defaults:
+        parts.append(f"{', '.join(defaults)} {'is' if len(defaults) == 1 else 'are'} from another bid. Upload this "
+                     f"bid's version as a new version of the file in the Proposal folder (2. Technical Proposal).")
+    if archived:
+        parts.append(f"{', '.join(archived)} {'is a historical copy' if len(archived) == 1 else 'are historical copies'}"
+                     f" from another bid. Remove {'it' if len(archived) == 1 else 'them'} here and upload this bid's document.")
+    return ' '.join(parts)
 
 
 def _generate(quote, actor, job, report, selection):
@@ -945,12 +1013,16 @@ def _generate(quote, actor, job, report, selection):
     duplicate_evidence, library_issues = {}, []
     evidence = evidence_uploads(quote.deal, cfg, duplicate_evidence, library_issues)
     evidence_manifest = {key: [attachment_record(upload) for upload in uploads] for key, uploads in evidence.items()}
+    # Company templates (organization chart, HSE questionnaire) stand in for another bid's copy (2026-12-14).
+    from .proposal_company_templates import apply_templates
+    enclosed_templates = apply_templates(cfg, evidence, evidence_manifest)
     facts['archive_draft'] = any(item.get('reuse_status') == 'pending_approval'
                                  for items in evidence_manifest.values() for item in items)
     drafted, excerpts_used = {}, set()
     findings = [finding(item['severity'], item['code'], item['message']) for item in precedence['findings']]
     findings += build_code_findings
     findings += _library_findings(library_issues)
+    findings += _company_template_findings(cfg, evidence_manifest, enclosed_templates)
     if prior_meta.get('package_notes') and not same_tender and not package_notes:
         findings.append(finding('WARN', 'PACKAGE_MAPPING_SOURCE_CHANGED',
                                 'The tender selection changed. Recheck the package wording and deliverable mappings.'))
@@ -959,7 +1031,8 @@ def _generate(quote, actor, job, report, selection):
     for section in cfg['sections']:
         key = section['key']
         section_evidence = evidence_manifest.get(key, [])
-        pending = [item['name'] for item in section_evidence if item.get('reuse_status') == 'pending_approval']
+        pending_items = [item for item in section_evidence if item.get('reuse_status') == 'pending_approval']
+        pending = [item['name'] for item in pending_items]
         if (section.get('evidence_role') in {'resources', 'hse'}
                 and any(item.get('reuse_status') == 'company_reference' for item in section_evidence)
                 and not any(not item.get('reuse_status') for item in section_evidence)):
@@ -968,7 +1041,7 @@ def _generate(quote, actor, job, report, selection):
                             | {'section': key})
         if pending and section['kind'] != 'letter':
             findings.append(finding('ERROR', 'HISTORICAL_EVIDENCE_APPROVAL_REQUIRED',
-                                    f"{section['title']}: confirm current-bid applicability and reuse of " + ', '.join(pending))
+                                    f"{section['title']}: {_replace_instruction(pending_items)}")
                             | {'section': key})
             if section.get('evidence_role') == 'schedule':
                 period = (provenance.get('completion_period') or {}).get('value') or 'unconfirmed'
@@ -1177,6 +1250,8 @@ def _generate(quote, actor, job, report, selection):
         converter = Converter(Path(workdir) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
         attachments = {key: materialize(uploads, Path(workdir) / 'evidence' / key)
                         for key, uploads in evidence.items() if uploads}
+        from .proposal_company_templates import with_templates
+        attachments = with_templates(cfg, evidence_manifest, attachments, workdir, facts)
         render_input = with_images(render_input, figure_images(
             quote.deal, [value.get('blocks') for value in render_input.values()], workdir))
         try:
@@ -1202,7 +1277,8 @@ def _generate(quote, actor, job, report, selection):
         spec = next(s for s in cfg['sections'] if s['key'] == key)
         kind = spec['kind']
         override = (inputs.get(key) or {}).get('override')
-        blocks = (inputs[key]['blocks'] if override else rendered['generated'].get(key)) if kind in (
+        blocks = (((rendered.get('filled') or {}).get(key) or inputs[key]['blocks']) if override
+                  else rendered['generated'].get(key)) if kind in (
             'cover', 'letter', 'compliance') else drafted.get(key, {}).get('blocks') or []
         paragraphs = paragraph_records(key, blocks, requirement_ids) if kind not in (
             'cover', 'letter', 'compliance') or override else []

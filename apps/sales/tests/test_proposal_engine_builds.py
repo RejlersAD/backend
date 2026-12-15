@@ -1331,9 +1331,14 @@ class AuthoredProposalTests(TestCase):
         version = self.build()
         hse = next(s for s in version.content['sections'] if s['key'] == 'hse')
         self.assertTrue(hse['blocks'])                                   # drafted text is kept
-        self.assertEqual([a['name'] for a in hse['attachments']], ['Project references.pdf'])
+        # The company HSE Bid Technical Evaluation Questionnaire comes first (user decision 2026-12-14):
+        # the upload is not named as this bid's own questionnaire, so the template is still enclosed.
+        self.assertEqual([a['name'] for a in hse['attachments']],
+                         ['HSE Bid Technical Evaluation Questionnaire.pdf', 'Project references.pdf'])
         text = self.pdf_text(version)
         self.assertIn('SYNTHETIC HSE QUESTIONNAIRE', text)
+        title = ' '.join(version.content['build_meta']['facts']['tender_title']['value'].upper().split())
+        self.assertIn(title, ' '.join(text.split()))   # its Contract Title reads this tender's title
         first, last = hse['pages']
         self.assertGreater(last, first)                                  # text page(s) + the document
         self.assertIn('hse', self.api.get(self.url).json()['current']['evidence_sections'])

@@ -8,7 +8,7 @@ from uuid import uuid4
 from django.test import SimpleTestCase, TestCase
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
-from apps.sales.letter_extraction import _eml_fields, extract_letter_fields
+from apps.sales.letter_extraction import _eml_fields, extract_letter_fields, recipient_present
 from apps.sales.models import SalesEmailIntake
 from apps.sales.tests.access_fixtures import grant_sales_actions
 from apps.sales.tests import tests_letter_regeneration as letter_regression
@@ -157,6 +157,22 @@ class ContactParsingTests(SimpleTestCase):
         self.assertNotIn('recipient_title', fields)
         self.assertNotIn('recipient_address', fields)
 
+    def test_ariba_placeholder_contact_uses_the_buyer_who_sent_the_notice(self):
+        # QAPCO's invitation (Q-102145): "contact [QAPCO] via ..." is Ariba's unfilled placeholder;
+        # the notice's sender is the buyer who owns the contact address.
+        fields = extract_letter_fields(
+            'Subject: Client has invited you to participate in an event: P05-01-216\n'
+            'From: Majed Buyer\nSender: s4system-prodeu+client.Doc1@eusmtp.ariba.com\n'
+            'Date: Tue, 8 Dec 2026 21:02:03 -0800\n\n'
+            'Client has invited you to participate in an event.\n'
+            'If you have questions about this event, contact [Client] via telephone at 40338413 '
+            'or via e-mail at m.buyer@client.test.\n\n'
+            'Client sourcing site, Event Doc1: RFT, Message ID: MSG123456\n')
+        self.assertEqual(fields['recipient_name'], 'Majed Buyer')
+        self.assertEqual(fields['recipient_email'], 'm.buyer@client.test')
+        self.assertIn('Message ID :MSG123456', fields['your_ref'])
+        self.assertFalse(recipient_present({'recipient_name': '[Client]'}))
+
     def test_ariba_contact_labels_and_original_email_reference(self):
         fields = _eml_fields(BytesIO(
             b'From: SAP Ariba <notification@ariba.com>\r\n'
@@ -239,6 +255,23 @@ class ContactParsingTests(SimpleTestCase):
         self.assertEqual(error, '')
         fields = extract_letter_fields(text)
         self.assertIn('14,10,2026', fields['your_ref'])
+
+
+class AddressCountryCheckTests(SimpleTestCase):
+    def test_an_address_naming_another_country_than_the_client_mailbox_is_flagged(self):
+        from apps.sales.letter_context import address_country_check
+
+        # QAPCO (Q-102145): the client record had City "Qatar" and the pre-filled country UAE.
+        self.assertEqual(address_country_check('Qatar, United Arab Emirates', 'm.buyer@qapco.com.qa'),
+                         {'address_country': 'United Arab Emirates', 'email_country': 'Qatar', 'suggested': 'Qatar'})
+        self.assertEqual(address_country_check('PO Box 50155, Mesaieed, UAE', 'a@client.com.qa')['suggested'],
+                         'PO Box 50155, Mesaieed, Qatar')
+        for address, email in (('Abu Dhabi, United Arab Emirates', 'f@adnoc.ae'),   # agrees
+                               ('Doha, Qatar', 'a@qapco.com.qa'),
+                               ('Abu Dhabi, UAE', 'buyer@client.com'),             # no country domain
+                               ('Mesaieed Industrial City', 'a@qapco.com.qa'),     # no country named
+                               ('', 'a@qapco.com.qa')):
+            self.assertIsNone(address_country_check(address, email), address)
 
 
 class LetterExtractionWorkflowTests(TestCase):

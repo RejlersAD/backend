@@ -25,6 +25,12 @@ templates:
   divider: ../templates/rejlers/divider_template.docx
   cover: ../templates/rejlers/cover_template.docx
   letter: ../templates/rejlers/letter_template_uploaded.docx
+  # Company Project Organization Chart (Resources section); nominated persons "To be assigned"
+  # until the Employee master is connected. Header fields {{quote_ref}} / {{revision}}.
+  org_chart: ../templates/rejlers/project_organization_chart.docx
+  # Company HSE Bid Technical Evaluation Questionnaire (signed response, Specific HSE Requirements);
+  # enclosed as signed except the page-1 Contract Title, which reads the current tender title.
+  hse_questionnaire: ../templates/rejlers/hse_bid_technical_evaluation_questionnaire.pdf
   standard_content: ../templates/rejlers/standard_content.json
   quote_token: "{{quote_ref}}"
   stamp:

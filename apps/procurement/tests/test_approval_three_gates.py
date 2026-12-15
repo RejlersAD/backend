@@ -58,21 +58,19 @@ class ProcurementThreeGateTests(TestCase):
         with self.assertRaises(PermissionDenied):
             pr.approve(self.requisition.pk, self.ceo)
 
-    def test_missing_effective_permission_blocks_capabilities_actions_and_senders(self):
+    def test_missing_module_grant_blocks_po_but_allows_assigned_pr_notification(self):
         UserRole.objects.filter(user_profile=self.procurement.rbac_profile).delete()
         self.assertFalse(po.can_approve(self.order, self.procurement))
-        self.assertFalse(pr.can_approve(self.requisition, self.procurement))
-        for action in (
-            lambda: po.record_decision(self.order, self.procurement, 'approve'),
-            lambda: pr.approve(self.requisition.pk, self.procurement),
-        ):
-            with self.assertRaises(PermissionDenied):
-                action()
+        self.assertTrue(pr.can_approve(self.requisition, self.procurement))
+        with self.assertRaises(PermissionDenied):
+            po.record_decision(self.order, self.procurement, 'approve')
         with patch('apps.notifications.services.NotificationService.create_notification') as create:
             po.notify_assigned_approvers(self.order)
+            create.assert_not_called()
             with self.captureOnCommitCallbacks(execute=True):
                 pr._notify_level(self.requisition, self.route, 0)
-            create.assert_not_called()
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['recipient'], self.procurement)
 
     def test_parallel_assignment_still_requires_the_fixed_stage_position(self):
         financial = self.stage(self.procurement, 0, 'Financial Approval')
@@ -92,19 +90,19 @@ class ProcurementThreeGateTests(TestCase):
         self.assertEqual(stage_positions({'role': 'VP Delivery'}), ('operations',))
         self.assertEqual(stage_positions({'role': 'Vice President Operations'}), ('operations',))
 
-    def test_changed_position_revalidates_and_revokes_the_assignment(self):
+    def test_changed_position_revokes_po_eligibility_only(self):
         self.procurement.is_superuser = True
         self.procurement.save(update_fields=['is_superuser'])
         UserProfile.objects.filter(user=self.procurement).update(job_title='Procurement Manager', department='procurement')
         EmployeeMaster.objects.filter(user=self.procurement).update(designation='CEO')
         self.assertFalse(po.can_approve(self.order, self.procurement))
-        self.assertFalse(pr.can_approve(self.requisition, self.procurement))
+        self.assertTrue(pr.can_approve(self.requisition, self.procurement))
 
-    def test_wrong_position_blocks_an_explicit_fixed_stage_assignment(self):
+    def test_wrong_position_blocks_po_but_allows_pr_assignment(self):
         UserProfile.objects.filter(user=self.procurement).update(job_title='Engineer', department='engineering')
         EmployeeMaster.objects.filter(user=self.procurement).update(designation='Engineer')
         self.assertFalse(po.can_approve(self.order, self.procurement))
-        self.assertFalse(pr.can_approve(self.requisition, self.procurement))
+        self.assertTrue(pr.can_approve(self.requisition, self.procurement))
 
     def test_financial_stage_accepts_explicitly_assigned_employee_with_po_permission(self):
         UserProfile.objects.filter(user=self.engineer).update(department='Finance', job_title='Finance Manager')

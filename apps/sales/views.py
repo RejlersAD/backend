@@ -514,6 +514,21 @@ class ClientViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         else:
             serializer.save()
     
+    @action(detail=True, methods=['get'], url_path='detected-contacts')
+    def detected_contacts(self, request, pk=None):
+        """Letter recipients found in the client's correspondence that are not yet its contacts.
+        Read-only: a user adds one through the contacts endpoint."""
+        from .client_relationship import detected_contacts
+        return Response({'results': detected_contacts(self.get_object(), request.user)},
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['get'])
+    def timeline(self, request, pk=None):
+        """Business events of the client's opportunities (read-only, from their audit trail)."""
+        from .client_relationship import client_timeline
+        return Response({'results': client_timeline(self.get_object(), request.user)},
+                        headers={'Cache-Control': 'no-store, private'})
+
     @action(detail=True, methods=['post'])
     def calculate_health_score(self, request, pk=None):
         """
@@ -1126,7 +1141,7 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], url_path='letter-preparation-context')
     def letter_preparation_context(self, request, pk=None):
         deal = self.get_object()
-        from .letter_context import build_letterhead
+        from .letter_context import address_country_check, build_letterhead
         from .letter_extraction import extract_opportunity_letter_fields, recipient_present
         extracted = extract_opportunity_letter_fields(deal, request.user)
         letterhead = build_letterhead(deal, {'letterhead': extracted})
@@ -1143,12 +1158,25 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         for key in ('recipient_email', 'your_ref'):
             if not fields[key]:
                 missing.append(key)
+        # An address naming another country than the client's mailbox (a client record saved with
+        # the wrong country) is put to the reviewer with a corrected suggestion, for this letter
+        # only; the client record is not changed.
+        notices = []
+        conflict = address_country_check(letterhead['recipient_address'], fields['recipient_email'])
+        if conflict:
+            fields['recipient_address'] = conflict['suggested']
+            missing.append('recipient_address')
+            source = 'the client record' if not extracted.get('recipient_address') else 'the correspondence'
+            notices.append(
+                f"The client address from {source} names {conflict['address_country']}, but the client's email "
+                f"({fields['recipient_email'].rpartition('@')[2]}) is in {conflict['email_country']}. "
+                f"Check the address below; correct the client record too.")
         # The response date is an outgoing-letter decision, not the tender's
         # submission deadline. Ask the reviewer to confirm the current default.
         missing.append('confidential_date')
         return Response({
             'opportunity_id': str(deal.pk), 'deal_code': deal.deal_code,
-            'letterhead': fields, 'missing_fields': missing,
+            'letterhead': fields, 'missing_fields': missing, 'notices': notices,
         }, headers={'Cache-Control': 'private, no-store'})
 
     def _attach_letter_files(self, letter, actor):

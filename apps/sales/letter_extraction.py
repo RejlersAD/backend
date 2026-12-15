@@ -34,10 +34,15 @@ EMAIL_HEADERS = (r'(?:' + _HEADER_NAMES + r':[^\n]*(?:\n|$)'
 EXCHANGE_DN = re.compile(r'^\s*/O=', re.I)
 
 
+def _placeholder(value):
+    """A portal's unfilled contact name, e.g. "[QAPCO]" in an SAP Ariba event notice."""
+    return bool(re.fullmatch(r'\s*(?:\[[^\]]*\]|<[^>]*>|\{[^}]*\})\s*', str(value or '')))
+
+
 def recipient_present(fields):
-    """A company, mailbox or automated notification is not a named recipient."""
+    """A company, mailbox, placeholder or automated notification is not a named recipient."""
     name = str(fields.get('recipient_name') or '').strip()
-    return bool(name and '@' not in name and re.search(r'[^\W\d_]', name)
+    return bool(name and '@' not in name and not _placeholder(name) and re.search(r'[^\W\d_]', name)
                 and not re.search(r'\b(?:notifications?|no[ -]?reply|do[ -]?not[ -]?reply|automated|system|sap ariba)\b', name, re.I))
 
 
@@ -154,12 +159,14 @@ def extract_letter_fields(text, *, sender_name='', sender_email='', date=None, m
         r'\bcontact\s+([^\n:]{2,120}?)\s+(?:via|by)\s+(?:telephone|phone|e-?mail)\b'
         r'[\s\S]{0,240}?\b(?:at|:)\s*(' + EMAIL + r')', body, re.I)
     if event_contact:
-        name = event_contact.group(1).strip()
+        # "contact [QAPCO] via ..." is the portal's unfilled placeholder: the buyer is then the
+        # notice's sender (From display name), who owns the contact address.
+        name = '' if _placeholder(event_contact.group(1)) else event_contact.group(1).strip()
         if not email_match:
             body_email = event_contact.group(2).rstrip('.')
     # Common procurement wording outside portal-specific templates.
     contact = re.search(r'\b(?:please\s+)?contact\s+([\w .\x27-]{2,100}?)\s*(?:at|on|:|\()\s*(' + EMAIL + r')', body, re.I)
-    if contact and not name:
+    if contact and not name and not _placeholder(contact.group(1)):
         name = contact.group(1).strip()
         if not email_match:
             body_email = contact.group(2)

@@ -24,14 +24,14 @@ MAX_TENDER_FILE_BYTES = 80 * 1024 * 1024
 MAX_SCANNED_FILES = 200
 
 
-def _tender_uploads(deal, sources):
+def _tender_uploads(deal, sources, suffix='.pdf'):
     from .models import OpportunityWorkspaceUpload
 
     wanted = {}
     for source in sources:
         key = str(source.get('source_key') or '')
         rel = source.get('source_path') or source.get('source_name') or ''
-        if key.startswith('upload:') and rel.casefold().endswith('.pdf'):
+        if key.startswith('upload:') and rel.casefold().endswith(suffix):
             wanted[key.removeprefix('upload:')] = (key, rel)
     uploads = OpportunityWorkspaceUpload.objects.filter(
         pk__in=list(wanted), workspace__opportunity=deal, provider='radai', status='ready')

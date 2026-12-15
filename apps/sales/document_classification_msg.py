@@ -16,6 +16,10 @@ MAX_SOURCE = 32 * 1024 * 1024
 MAX_STREAM = 1024 * 1024
 MAX_TEXT = 20_000
 MAGIC = bytes.fromhex('d0cf11e0a1b11ae1')
+# Windows code page identifiers with an exact Python codec (besides the cp125x/cp9xx pages).
+# Outlook often labels an HTML body 20127 (US-ASCII) or 28591 (ISO-8859-1).
+CODE_PAGES = {20127: 'ascii', 20866: 'koi8-r', 21866: 'koi8-u',
+              **{28590 + n: f'iso8859-{n}' for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 15)}}
 
 
 class _PassiveText(HTMLParser):
@@ -110,6 +114,8 @@ def extract_msg_text(source, size):
                     return 'utf-16-le'
                 if page in {874, 932, 936, 949, 950, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258}:
                     return f'cp{page}'
+                if page in CODE_PAGES:
+                    return CODE_PAGES[page]
                 raise LookupError('Unsupported MSG code page')
 
             def text_property(tag):

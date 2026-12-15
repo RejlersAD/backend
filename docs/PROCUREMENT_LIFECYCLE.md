@@ -35,10 +35,11 @@ The form builds these routes from the selected approvers:
 | Either type, PO Applicable = No | Append CEO approval to the PR route |
 | Either type, PO Applicable = Yes | The separate PO carries its own final CEO sign-off |
 
-Fixed business stages require the employee's current business position and
-approval access. The configurable PR Level 1 group permits assigned active
-employees under its existing record-specific eligibility rules. Administrator
-access does not replace a business assignment or let someone skip a stage.
+All PR stages use the saved employee assignment for record-specific approval
+access and notifications. The stage label describes its place in the route.
+An active account, current assignment, completed predecessors and absence of
+an explicit approval deny are required. Saving an in-review PR checks for a
+missing notice on its active assignments.
 
 An assigned approver can reject with a reason, making the PR Rejected and
 stopping the route. The issuer can refer a rejected PR to MoE or MoP for

@@ -527,17 +527,12 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
             except (TypeError, ValueError):
                 raise serializers.ValidationError(f'Approval stage {index + 1} has an invalid level.')
 
-            from .services.approval_eligibility import is_employee_selected_pr_stage
-            eligibility_stage = {**stage, 'level': level}
-            employee_selected = is_employee_selected_pr_stage(eligibility_stage)
             approver_id = str(approver.pk) if approver else ''
 
             normalized_stage = {
                 'step': index + 1,
                 'level': level,
                 'role': role,
-                **({'business_position': stage['business_position']}
-                   if stage.get('business_position') and not employee_selected else {}),
                 'user_id': approver_id,
                 'user_name': employee_display_name(approver) if approver else '',
                 'username': (
@@ -568,8 +563,8 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
                     previous_stages.remove(previous_stage)
                     normalized_stage['assignment_id'] = previous_stage.get('assignment_id', '')
                     # Keep saved route metadata stable when editing an existing
-                    # assignment. Level 1 no longer uses this legacy constraint.
-                    if employee_selected and previous_stage.get('business_position'):
+                    # assignment. Position is historical metadata for PRs.
+                    if previous_stage.get('business_position'):
                         normalized_stage['business_position'] = previous_stage['business_position']
                     for state_field in (
                         'status', 'approved_at', 'approved_by_id', 'approved_by_name', 'approved_by_email',
@@ -1071,7 +1066,6 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
             dict(stage) for stage in (instance.approval_workflow_config or [])
             if isinstance(stage, dict)
         ]
-        workflow_changed = 'approval_workflow_config' in validated_data
         commands = validated_data.pop('approval_reassignments', None)
         if commands:
             from .services.requisition_reassignments import HISTORY_KEY, reassigned_workflow
@@ -1081,7 +1075,6 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
                 metadata = copy.deepcopy(validated_data.get('price_remarks_data', instance.price_remarks_data) or {})
                 metadata[HISTORY_KEY] = list(metadata.get(HISTORY_KEY) or []) + audit
                 validated_data['price_remarks_data'] = metadata
-                workflow_changed = True
                 if canonicalize_pr_status(instance.status) in RequisitionWorkflowService.ACTIVE_REVIEW_STATUSES:
                     unresolved = [(index, row) for index, row in enumerate(workflow)
                                   if isinstance(row, dict) and str(row.get('status') or 'pending').lower() != 'approved']
@@ -1103,9 +1096,9 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
         if management_evidence:
             instance.management_approval_evidence = self._upload_attachments(instance, [management_evidence])
             instance.save(update_fields=['management_approval_evidence'])
-        # Saving a draft only stores its planned route. Initial approval
-        # notices belong exclusively to the explicit submit action.
-        if workflow_changed and canonicalize_pr_status(instance.status) in RequisitionWorkflowService.ACTIVE_REVIEW_STATUSES:
+        # An active review can be missing notices from before a saved
+        # assignment became eligible. The sender deduplicates current requests.
+        if canonicalize_pr_status(instance.status) in RequisitionWorkflowService.ACTIVE_REVIEW_STATUSES:
             transaction.on_commit(
                 lambda: notify_requisition_approver_changes(instance, previous_workflow),
                 robust=True,

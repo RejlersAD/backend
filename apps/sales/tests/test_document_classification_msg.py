@@ -39,6 +39,25 @@ class MessageExtractionTests(unittest.TestCase):
         self.assertNotIn('https://', text)
         self.assertNotIn('Synthetic attachment content', text)
 
+    def test_html_body_labelled_us_ascii_code_page_is_read(self):
+        # Outlook labels many HTML bodies with Windows code page 20127 (US-ASCII), e.g. SAP Ariba
+        # invitations; the message was rejected as invalid_document before (2026-12-15).
+        import olefile
+
+        stream = BytesIO(self.source('html'))
+        with olefile.OleFileIO(stream, write_mode=True) as archive:
+            props = bytearray(archive.openstream('__properties_version1.0').read())
+            offsets = [offset for offset in range(32, len(props), 16)
+                       if struct.unpack_from('<I', props, offset)[0] in (0x3FDE0003, 0x3FFD0003)]
+            self.assertTrue(offsets)
+            for offset in offsets:
+                struct.pack_into('<I', props, offset + 8, 20127)
+            archive.write_stream('__properties_version1.0', bytes(props))
+        value = stream.getvalue()
+        text, error = extract_msg_text(BytesIO(value), len(value))
+        self.assertEqual(error, '')
+        self.assertIn('Review the attached scope', text)
+
     def test_missing_body_retains_headers_with_explicit_partial_diagnostic(self):
         value = self.source('empty')
         text, error = extract_msg_text(BytesIO(value), len(value))
