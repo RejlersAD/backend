@@ -16,6 +16,9 @@ CONTENT_REVIEW_REASON = (
     'The purchase order commercial details differ from the recorded approval. Approval review is required.'
 )
 PO_NUMBER_CORRECTIONS = '_retained_po_number_corrections'
+# Rejected rounds kept when an order is reopened. The last round stays open,
+# and the order stays out of every approval queue, until it is sent again.
+APPROVAL_ROUNDS = '_retained_approval_rounds'
 MONEY_FIELDS = frozenset({
     'net_amount', 'total_amount', 'tax_amount', 'vat_percentage', 'discount_amount',
 })
@@ -39,6 +42,27 @@ COMMERCIAL_FIELDS = (
     'applicable_standards', 'material_grade', 'pressure_rating', 'temperature_rating',
     'contact_persons',
 )
+
+
+def approval_rounds(order):
+    contacts = getattr(order, 'contact_persons', None)
+    rounds = contacts.get(APPROVAL_ROUNDS) if isinstance(contacts, dict) else None
+    return rounds if isinstance(rounds, list) else []
+
+
+def revision_in_progress(order):
+    rounds = approval_rounds(order)
+    return bool(rounds) and not (isinstance(rounds[-1], dict) and rounds[-1].get('resubmitted_at'))
+
+
+def vendor_issue(vendor):
+    status = getattr(vendor, 'status', 'active')
+    if status == 'active':
+        return ''
+    return (
+        f'{getattr(vendor, "name", "") or "This vendor"} is {status}. '
+        'Select an active vendor or review the vendor record first.'
+    )
 
 
 def _canonical(value):

@@ -2288,6 +2288,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         updated, entry = record_decision(
             order, request.user, decision, stage=stage, comment=note,
             require_signature=decision == 'approve',
+            expected_updated_at=request.data.get('expected_updated_at', empty),
         )
         return Response({
             'message': f"{entry['stage']} {entry['status'].lower()} successfully.",
@@ -2302,6 +2303,22 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
         return self._record_approval_decision(request, 'reject')
+
+    @action(detail=True, methods=['post'])
+    def reopen(self, request, pk=None):
+        """Archive the rejected round and open the order for correction."""
+        from .services.purchase_order_revisions import reopen_purchase_order
+
+        order = reopen_purchase_order(self.get_object(), request, request.data.get('expected_updated_at', empty))
+        return Response(self.get_serializer(order).data)
+
+    @action(detail=True, methods=['post'])
+    def submit(self, request, pk=None):
+        """Send a reopened order back to its assigned approvers."""
+        from .services.purchase_order_revisions import resubmit_purchase_order
+
+        order = resubmit_purchase_order(self.get_object(), request, request.data.get('expected_updated_at', empty))
+        return Response(self.get_serializer(order).data)
 
     @action(detail=False, methods=['post'], url_path='preview-document')
     def preview_document(self, request):

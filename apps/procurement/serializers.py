@@ -58,7 +58,8 @@ from .services.procurement_vat import apply_confirmed_input, CONFIRMED_BASES
 from .services.requisition_budget import apply_budget_currency
 from .services.requisition_supplier_contacts import requisition_supplier_contacts
 from .services.purchase_order_content import (
-    COMMERCIAL_LOCK_REASON, PO_NUMBER_CORRECTIONS, commercial_edit_locked,
+    APPROVAL_ROUNDS, COMMERCIAL_LOCK_REASON, PO_NUMBER_CORRECTIONS, approval_rounds, commercial_edit_locked,
+    revision_in_progress, vendor_issue,
     protect_purchase_order_content, purchase_order_content_issue,
 )
 from .services.purchase_order_lifecycle import (
@@ -1206,6 +1207,9 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     can_complete = serializers.SerializerMethodField()
     lifecycle_block_reason = serializers.SerializerMethodField()
     commercial_edit_locked = serializers.SerializerMethodField()
+    can_reopen = serializers.SerializerMethodField()
+    revision_in_progress = serializers.SerializerMethodField()
+    approval_rounds = serializers.SerializerMethodField()
     commercial_edit_lock_reason = serializers.SerializerMethodField()
     vendor_transmission = serializers.SerializerMethodField()
     
@@ -1267,6 +1271,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             'approval_log', 'final_approver_notes', 'can_approve', 'current_approval',
             'can_send_to_vendor', 'can_complete', 'lifecycle_block_reason',
             'commercial_edit_locked', 'commercial_edit_lock_reason',
+            'can_reopen', 'revision_in_progress', 'approval_rounds',
             'vendor_transmission',
             
             # Order confirmation (vendor response)
@@ -1303,6 +1308,11 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
                 row['signature_review_reason'] = issue
             rows.append(row)
         data['approval_log'] = rows
+        # The archive is server-owned; clients read the compact approval_rounds.
+        if isinstance(data.get('contact_persons'), dict) and APPROVAL_ROUNDS in data['contact_persons']:
+            data['contact_persons'] = {
+                key: value for key, value in data['contact_persons'].items() if key != APPROVAL_ROUNDS
+            }
         issue = purchase_order_signature_issue(instance)
         if issue:
             data['approval_signature'] = ''
@@ -1349,7 +1359,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(exc.detail['contact_persons']) from exc
         value = dict(value)
         existing = getattr(self.instance, 'contact_persons', None) or {}
-        for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS, TRANSMISSION_KEY):
+        for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS, APPROVAL_ROUNDS, TRANSMISSION_KEY):
             value.pop(key, None)
             if key in existing:
                 value[key] = existing[key]
@@ -1426,7 +1436,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         key = id(obj)
         if key not in cached:
             reason = purchase_order_transition_issue(obj, 'completed')
-            send_reason = purchase_order_transition_issue(obj, 'sent')
+            send_reason = purchase_order_transition_issue(obj, 'sent') or vendor_issue(obj.vendor)
             if obj.status in {'completed', 'cancelled'}:
                 reason = 'This purchase order is closed.'
             cached[key] = {
@@ -1449,6 +1459,27 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     def get_vendor_transmission(self, obj):
         from .services.vendor_transmission import latest_transmission
         return latest_transmission(obj)
+
+    def get_can_reopen(self, obj):
+        from .services.purchase_order_revisions import can_reopen
+        return can_reopen(obj, self.context.get('request'))
+
+    def get_revision_in_progress(self, obj):
+        return revision_in_progress(obj)
+
+    def get_approval_rounds(self, obj):
+        fields = ('stage', 'level', 'approver', 'status', 'comments', 'decided_at')
+        return [{
+            'round': row.get('round'),
+            'rejection_reason': row.get('rejection_reason', ''),
+            'reopened_at': row.get('reopened_at'),
+            'reopened_by_name': row.get('reopened_by_name'),
+            'resubmitted_at': row.get('resubmitted_at'),
+            'stages': [
+                {field: stage.get(field) for field in fields}
+                for stage in row.get('approval_log') or [] if isinstance(stage, dict)
+            ],
+        } for row in approval_rounds(obj) if isinstance(row, dict)]
 
     def get_commercial_edit_locked(self, obj):
         return commercial_edit_locked(obj)
@@ -1506,6 +1537,13 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
                     for row in (self.instance.approval_log or []) if isinstance(row, dict))
         ):
             raise serializers.ValidationError({'status': 'A submitted approval workflow cannot be reset through an ordinary edit.'})
+        # An existing order may keep a supplier that was blocked later, so that
+        # unrelated corrections still save; it cannot be approved or sent.
+        vendor = attrs.get('vendor')
+        if vendor is not None and (self.instance is None or self.instance.vendor_id != vendor.pk):
+            supplier_issue = vendor_issue(vendor)
+            if supplier_issue:
+                raise serializers.ValidationError({'vendor': supplier_issue})
         pr = attrs.get('pr_reference')
 
         # Existing legacy POs may not have a PR. Do not prevent unrelated edits
@@ -1690,7 +1728,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             from .services.procurement_lifecycle import RETAINED_ATTACHMENTS, RETAINED_SOURCES
             from .services.vendor_transmission import TRANSMISSION_KEY
             contacts = instance.contact_persons or {}
-            for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS, TRANSMISSION_KEY):
+            for key in (RETAINED_ATTACHMENTS, RETAINED_SOURCES, PO_NUMBER_CORRECTIONS, APPROVAL_ROUNDS, TRANSMISSION_KEY):
                 validated_data['contact_persons'].pop(key, None)
                 if key in contacts:
                     validated_data['contact_persons'][key] = contacts[key]
