@@ -114,6 +114,48 @@ class ApprovalSequenceAPITests(TestCase):
         self.assertEqual(self.pr.approval_workflow_config[0], row)
         self.assertEqual(self.pr.approval_workflow_config[1]['signature'], self.ceo.rbac_profile.signature_image)
 
+    def test_manager_of_engineering_approval_requires_assignee_and_records_signature(self):
+        self.pr.po_applicable = True
+        self.pr.approval_workflow_config = [{
+            'level': 2, 'stage': 'Level 2 - Manager of Engineering (Optional)',
+            'role': 'Manager of Engineering (MoE)', 'user_id': str(self.procurement.pk),
+            'user_email': self.procurement.email, 'status': 'pending',
+        }]
+        self.pr.save(update_fields=['po_applicable', 'approval_workflow_config'])
+
+        self.client.force_authenticate(self.ceo)
+        denied = self.client.post(self.url + 'eng_manager_approve/', {}, format='json')
+        self.assertEqual(denied.status_code, 403, denied.data)
+        self.pr.refresh_from_db()
+        self.assertEqual(self.pr.approval_workflow_config[0]['status'], 'pending')
+
+        self.client.force_authenticate(self.procurement)
+        approved = self.client.post(self.url + 'eng_manager_approve/', {}, format='json')
+        self.assertEqual(approved.status_code, 200, approved.data)
+        self.pr.refresh_from_db()
+        self.assertEqual(self.pr.approval_workflow_config[0]['status'], 'approved')
+        self.assertEqual(self.pr.eng_manager_name_id, self.procurement.pk)
+        self.assertEqual(self.pr.eng_manager_signature, self.procurement.rbac_profile.signature_image)
+        self.assertEqual(self.pr.eng_manager_approval_status, 'approved')
+
+    def test_manager_of_engineering_rejection_records_decision(self):
+        self.pr.po_applicable = True
+        self.pr.approval_workflow_config = [{
+            'level': 2, 'stage': 'Level 2 - Manager of Engineering (Optional)',
+            'role': 'Manager of Engineering (MoE)', 'user_id': str(self.procurement.pk),
+            'user_email': self.procurement.email, 'status': 'pending',
+        }]
+        self.pr.save(update_fields=['po_applicable', 'approval_workflow_config'])
+        self.client.force_authenticate(self.procurement)
+        rejected = self.client.post(
+            self.url + 'eng_manager_reject/', {'reason': 'More details are required.'}, format='json',
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.data)
+        self.pr.refresh_from_db()
+        self.assertEqual(self.pr.status, 'rejected')
+        self.assertEqual(self.pr.eng_manager_approval_status, 'not_approved')
+        self.assertEqual(self.pr.approval_workflow_config[0]['rejected_by_id'], str(self.procurement.pk))
+
     def test_known_wrong_signer_is_flagged_and_does_not_unlock_ceo(self):
         self.pr.approval_workflow_config[0].update(
             status='approved', signature='wrong-person-signature',

@@ -70,7 +70,7 @@ class RequisitionWorkflowService:
             'timestamp_field': 'pm_approved_at',
         },
         'eng_manager': {
-            'labels': ('engineering manager', 'engineering review'),
+            'labels': ('engineering manager', 'manager of engineering', 'engineering review'),
             'name_field': 'eng_manager_name',
             'signature_field': 'eng_manager_signature',
             'status_field': 'eng_manager_approval_status',
