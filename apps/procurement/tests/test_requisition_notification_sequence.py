@@ -66,6 +66,8 @@ class RequisitionNotificationSequenceTests(SimpleTestCase):
         self.notification_filter.return_value.exclude.return_value = self.notification_filter.return_value
         self.notification_filter.return_value.values_list.return_value = []
         self.start_patch(f'{SERVICE_PATH}.transaction.on_commit', side_effect=lambda callback: callback())
+        self.start_patch(f'{SERVICE_PATH}.transaction.atomic', side_effect=lambda callback: callback)
+        self.start_patch(f'{SERVICE_PATH}.PurchaseRequisition.objects.select_for_update')
         self.start_patch(
             f'{SERVICE_PATH}.employee_display_name', side_effect=lambda user: user.full_name,
         )
@@ -181,6 +183,9 @@ class RequisitionNotificationSequenceTests(SimpleTestCase):
 @override_settings(TEAMS_APPROVAL_WEBHOOK_URL='', WEB_PUSH_VAPID_PRIVATE_KEY='')
 class RequisitionNotificationDeduplicationTests(TestCase):
     def setUp(self):
+        lock = patch(f'{SERVICE_PATH}.PurchaseRequisition.objects.select_for_update')
+        lock.start()
+        self.addCleanup(lock.stop)
         self.user = get_user_model().objects.create_user(
             username='notification-sequence-approver', email='sequence@example.com',
         )

@@ -95,23 +95,14 @@ def name_only(value):
     return _humanize_identifier(cleaned) if '@' in cleaned else cleaned
 
 
-def is_jarmo_ceo_stage(stage):
-    """Identify the conditional CEO approval, including legacy GM labels."""
-    if not isinstance(stage, dict):
-        return False
-    identity = ' '.join(_clean(stage.get(field)).casefold() for field in (
-        'user_name', 'approver', 'user_email', 'approver_email',
-    ))
+def _is_ceo_stage(stage):
+    """Identify conditional Level 5 approval independently of its assignee."""
     role = f"{stage.get('role', '')} {stage.get('stage', '')}".casefold()
     try:
         is_level_five = int(stage.get('level')) == 5
     except (TypeError, ValueError):
-        is_level_five = False
-    return (
-        'jarmo suominen' in identity
-        or 'jarmo.suominen@' in identity
-        or is_level_five and any(label in role for label in ('general manager', ' ceo', 'ceo '))
-    )
+        is_level_five = bool(re.search(r'\blevel\s+5\b', role))
+    return is_level_five and bool(re.search(r'\b(?:ceo|general manager)\b', role))
 
 
 def normalize_ceo_workflow(workflow, po_reference='', po_applicable=None):
@@ -130,7 +121,7 @@ def normalize_ceo_workflow(workflow, po_reference='', po_applicable=None):
         if stage.get('external') and stage.get('source') == 'signed_purchase_requisition_pdf':
             normalized.append(stage)
             continue
-        if is_jarmo_ceo_stage(stage):
+        if _is_ceo_stage(stage):
             if skip_ceo:
                 continue
             stage['role'] = 'CEO'

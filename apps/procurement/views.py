@@ -279,9 +279,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
     parser_classes = [FormParser, MultiPartParser, JSONParser]
 
     def get_permissions(self):
-        # The guard and workflow service enforce the current assignment.
-        # Generic Level 1 employees can decide their assigned request without
-        # module-wide access; fixed business roles retain their approval grants.
+        # The guard and workflow service enforce record-specific access.
         approval_actions = {
             'retrieve',
             'uploaded_document_content',
@@ -308,25 +306,14 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
         return super().get_permissions()
 
     def record_scoped_approval_allowed(self, request, module):
-        """Allow only the current generic Level 1 employee's own decision."""
-        from .services.approval_eligibility import MODULE_PR, is_employee_selected_pr_stage
+        """Authorize the assigned employee's decision on the active PR stage."""
+        from .services.approval_eligibility import MODULE_PR
 
-        if module != MODULE_PR or getattr(self, 'action', '') not in {
-            'pm_approve', 'pm_reject',
-            'process_dynamic_approval', 'process_dynamic_rejection',
-        }:
+        if module != MODULE_PR or self.action not in self.business_approval_actions:
             return False
         pr = self.get_object()
         pr = PurchaseRequisition.objects.select_for_update().get(pk=pr.pk)
-        if not RequisitionWorkflowService.can_approve(pr, request.user):
-            return False
-        workflow = RequisitionWorkflowService._workflow(pr)
-        _, active_stages = RequisitionWorkflowService._active_level_stages(pr, workflow)
-        return any(
-            is_employee_selected_pr_stage(stage)
-            and RequisitionWorkflowService._stage_matches_user(stage, request.user)
-            for _, stage in active_stages
-        )
+        return RequisitionWorkflowService.can_approve(pr, request.user)
 
     def retrieve(self, request, *args, **kwargs):
         pr = self.get_object()

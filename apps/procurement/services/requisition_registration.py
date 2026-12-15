@@ -5,7 +5,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.db.models.functions import Lower
 
-from .approval_eligibility import MODULE_PR, eligible_stage_assignee, is_employee_selected_pr_stage
+from .approval_eligibility import MODULE_PR, eligible_stage_assignee
 from .employee_display import normalize_ceo_workflow
 from .procurement_vat import decimal_amount
 from .requisition_workflow import RequisitionWorkflowService
@@ -75,21 +75,6 @@ def requisition_registration_warnings(pr):
         expected_levels.add(5)
     for level in sorted(expected_levels - levels):
         warnings.append(f'Level {level} approval is not configured.')
-    if project_route and not any(
-        RequisitionWorkflowService._stage_level(stage, index) == 4 and any(
-            identity in ' '.join(str(stage.get(field) or '').strip().lower() for field in (
-                'user_name', 'approver', 'user_email', 'approver_email',
-            )) for identity in ('mohamad el-ghawanmeh', 'mohamed el-ghawanmeh', 'moghawanmeh@rejlers.ae')
-        ) for index, stage in enumerate(stages)
-    ):
-        warnings.append('The default Level 4 VP Delivery approver, Mohamad El-Ghawanmeh, is not assigned.')
-    if getattr(pr, 'po_applicable', True) is False and not any(
-        RequisitionWorkflowService._stage_level(stage, index) == 5
-        and str(stage.get('user_name') or '').strip().lower() == 'jarmo suominen'
-        and any(label in f"{stage.get('role', '')} {stage.get('stage', '')}".lower() for label in ('general manager', 'ceo'))
-        for index, stage in enumerate(stages)
-    ):
-        warnings.append('PO is not applicable and Level 5 Jarmo Suominen (CEO) is not assigned.')
 
     identifiers = [str(stage.get('user_id') or stage.get('approver_id') or '') for stage in stages]
     emails = [RequisitionWorkflowService._stage_email(stage) for stage in stages]
@@ -106,7 +91,7 @@ def requisition_registration_warnings(pr):
         | Q(registration_email__in=[email for email in emails if email]),
     ).select_related('rbac_profile')
     by_id = {str(user.pk): user for user in users}
-    by_email = {str(user.email or '').strip().lower(): user for user in users}
+    by_email = {str(user.email or '').strip().lower(): user for user in users if user.is_active}
     assigned = set()
     for index, stage in enumerate(stages):
         if stage.get('external'):
@@ -121,14 +106,12 @@ def requisition_registration_warnings(pr):
             warnings.append(f'{label} has no assigned approver.')
             continue
         user = by_email.get(email) if email else by_id.get(identifier)
-        identity = str(user.pk) if user else email or identifier
+        identity = (level, str(user.pk) if user else email or identifier)
         if identity in assigned:
-            warnings.append(f'{label} duplicates an approver already selected in this workflow.')
+            warnings.append(f'{label} duplicates an approver already selected at this level.')
         assigned.add(identity)
         if user is None or not RequisitionWorkflowService._actor_is_active(user):
             warnings.append(f'{label} does not have an active employee assigned; approval review needs an active approver.')
         elif not eligible_stage_assignee(user, stage, MODULE_PR):
-            requirement = ('active RADAI employee approval access' if is_employee_selected_pr_stage(stage)
-                           else 'the configured business position and Purchase Requisition approval permission')
-            warnings.append(f'{label}: the selected employee does not currently have {requirement}. Update the assignment or access before approval review.')
+            warnings.append(f'{label}: the assigned employee’s account is unavailable for approval. Check the account or access settings.')
     return warnings

@@ -28,8 +28,9 @@ def load_authored_config(path=None):
         config = yaml.safe_load(handle)
     for key in TEMPLATE_KEYS:
         config['templates'][key] = str((path.parent / config['templates'][key]).resolve())
-    if config['templates'].get('letter'):
-        config['templates']['letter'] = str((path.parent / config['templates']['letter']).resolve())
+    for key in ('letter', 'org_chart', 'hse_questionnaire'):
+        if config['templates'].get(key):
+            config['templates'][key] = str((path.parent / config['templates'][key]).resolve())
     config['templates']['stamp']['image'] = str((path.parent / config['templates']['stamp']['image']).resolve())
     keys = [section['key'] for section in config['sections']]
     if len(keys) != len(set(keys)):
@@ -110,9 +111,11 @@ def _write_runs(paragraph, text, runs=None, *, upper=False, bold=None, size=None
 def _format(paragraph, block):
     if block and block.get('align') in ALIGNMENT:
         paragraph.alignment = ALIGNMENT[block['align']]
-    for key in ('space_before', 'space_after'):   # points; set by template layouts, e.g. the signature block
+    for key in ('space_before', 'space_after'):   # points; template layouts (signature block) or the reviewer
         if block and isinstance(block.get(key), (int, float)):
             setattr(paragraph.paragraph_format, key, Pt(block[key]))
+    if block and isinstance(block.get('line_spacing'), (int, float)):   # a multiple, as Word's 1.0 / 1.15 / 1.5
+        paragraph.paragraph_format.line_spacing = float(block['line_spacing'])
     indent = (block or {}).get('indent') or {}
     if indent:
         paragraph.paragraph_format.left_indent = Pt(indent.get('left') or 0)
@@ -396,7 +399,9 @@ def write_blocks(document, blocks, *, numbered):
         elif kind == 'heading':
             _heading(document, block['text'], int(block.get('level') or 2), numbered, block)
         elif kind == 'paragraph' and block.get('text'):
-            _body(document, block['text'], block)
+            _body(document, block['text'], block)   # a "\n" in the text is written as a line break
+        elif kind == 'paragraph':
+            _format(_spacing(document.add_paragraph()), block)   # a blank line the reviewer added
         elif kind == 'bullets' and block.get('items'):
             if block.get('text'):
                 _body(document, block['text'], intro)
@@ -583,6 +588,23 @@ def _keep_signature_together(document):
         paragraph.paragraph_format.keep_with_next = paragraph is not block[last]
 
 
+def _set_greeting(document, greeting):
+    """The template's generic greeting ("Dear Sir/Madam,") becomes the addressee's greeting, when one
+    is known; the paragraph keeps its own runs and formatting."""
+    from .template_edits import _GENERIC_GREETING
+
+    if not greeting:
+        return
+    for paragraph in document.paragraphs:
+        if _GENERIC_GREETING.fullmatch(' '.join(paragraph.text.split())):
+            runs = [run for run in paragraph.runs if run.text]
+            if runs:
+                runs[0].text = greeting
+                for run in runs[1:]:
+                    run.text = ''
+            return
+
+
 def letter_document(config, facts, path):
     company = config['company']
     if config.get('rft_driven') and config['templates'].get('letter'):
@@ -605,6 +627,7 @@ def letter_document(config, facts, path):
         from docx import Document
 
         document = Document(path)
+        _set_greeting(document, facts.get('salutation'))
         if not fields['submission_due_date']:
             row = next((row for table in document.tables for row in table.rows
                         if row.cells[0].text.strip() == 'Scheduled submission:'), None)
@@ -769,38 +792,56 @@ def compliance_content(requirements, traceability, labels):
 def letter_file_blocks(path):
     """The text of a covering letter document (DOCX) as editable blocks, in document order."""
     from docx import Document
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
 
+    from .template_edits import letter_slots
+
+    return [block for block, _ in letter_slots(Document(str(path)))]
+
+
+def fill_placeholders(edited, own):
+    from .template_edits import fill_placeholders as fill
+
+    return fill(edited, own)
+
+
+def edited_letter_document(config, facts, blocks, path, issued=None):
+    """The covering letter with a reviewer's edits written into its own layout: the issued letter
+    (`issued` DOCX) or the template letter is rendered first, then only the edited text changes.
+    Returns (path, the unedited letter's blocks)."""
+    import shutil
+
+    from docx import Document
+
+    from .template_edits import apply_edits, letter_slots
+
+    if issued:
+        shutil.copyfile(str(issued), str(path))
+    else:
+        letter_document(config, facts, path)
     document = Document(str(path))
-    blocks = []
-    for child in document.element.body.iterchildren():
-        if child.tag == qn('w:p'):
-            paragraph = Paragraph(child, document)
-            text = ' '.join(paragraph.text.split())[:4000]
-            if not text:
-                continue
-            block = {'type': 'paragraph', 'text': text}
-            runs = [run for run in paragraph.runs if run.text.strip()]
-            if runs and all(run.bold for run in runs):
-                block['runs'] = [{'text': text, 'bold': True}]
-            blocks.append(block)
-        elif child.tag == qn('w:tbl'):
-            rows = []
-            for row in Table(child, document).rows:
-                cells, seen = [], set()
-                for cell in row.cells:
-                    if id(cell._tc) in seen:   # merged cells repeat
-                        continue
-                    seen.add(id(cell._tc))
-                    cells.append(' '.join(cell.text.split())[:600])
-                if any(cells):
-                    rows.append(cells[:8])
-            if rows:
-                width = max(len(row) for row in rows)
-                rows = [row + [''] * (width - len(row)) for row in rows]
-                blocks.append({'type': 'table', 'text': '', 'header': False, 'columns': [''] * width, 'rows': rows})
-    return blocks[:400]
+    slots = letter_slots(document)
+    apply_edits(slots, blocks)
+    _keep_signature_together(document)
+    document.save(str(path))
+    return path, [block for block, _ in slots]
+
+
+def edited_cover_document(config, facts, blocks, path):
+    """The designed cover with a reviewer's edited lines written into its text box; None when the
+    cover template has no text box holding the cover lines."""
+    from docx import Document
+
+    from .template_edits import apply_edits, textbox_slots
+
+    cover_document(config, facts, path)
+    document = Document(str(path))
+    groups = textbox_slots(document, cover_blocks(facts))
+    if not groups:
+        return None
+    for slots in groups:   # the DrawingML text box and its VML fallback
+        apply_edits(slots, blocks)
+    document.save(str(path))
+    return path
 
 
 def cover_blocks(facts):
@@ -971,12 +1012,26 @@ def render(config, facts, sections, requirements, traceability, converter, workd
         facts = {**facts, 'archive_draft': False}
         letter = None
     labels = dict(review_units(config))
-    generated_blocks, generated = {}, []
+    generated_blocks, generated, filled_blocks = {}, [], {}
     for section in config['sections']:
         key, kind = section['key'], section['kind']
         path = workdir / 'sections' / f'{len(files) + 1:02d}-{key}.docx'
         current_attachments = list((attachments or {}).get(key) or [])
         content = dict(sections.get(key) or {})
+        if kind in ('letter', 'cover') and content.get('override'):
+            # A system value the reviewer's saved page still holds from an earlier build (a
+            # "[placeholder]", the generic greeting, an older revision or issue date) takes the value
+            # the page now has from its source; the reviewer's own wording stays.
+            issued = (letter or {}).get('docx') if kind == 'letter' else None
+            own = (cover_blocks(facts) if kind == 'cover' else
+                   letter_file_blocks(issued if issued else letter_document(config, facts, path)))
+            content['blocks'], count = fill_placeholders(content.get('blocks') or [], own)
+            if count:
+                filled_blocks[key] = content['blocks']
+                findings.append(('INFO', 'LETTER_PLACEHOLDER_FILLED',
+                                 f"{section['title']}: {count} field(s) of the edited page were brought up to date "
+                                 f"from their source (addressee and greeting from the EOI letter or CRM contact, "
+                                 f"current revision and date)."))
         if controlled:
             content['blocks'] = printable_blocks(content.get('blocks') or [], section['title'], facts, findings)
         pending = [entry for entry in (evidence_manifest or {}).get(key, []) if entry.get('reuse_status') == 'pending_approval']
@@ -988,7 +1043,16 @@ def render(config, facts, sections, requirements, traceability, converter, workd
             # The issued letter keeps its own look: its PDF in the binder, its DOCX in the Word file.
             files[key] = [letter.get('pdf') or letter['docx']]
             continue
-        if kind in GENERATED_KINDS and (sections.get(key) or {}).get('override'):
+        override = kind in GENERATED_KINDS and (sections.get(key) or {}).get('override')
+        if override and kind == 'letter':
+            # A reviewer's edit keeps the letter's own layout (template table, spacing, signature).
+            files[key], own_blocks = edited_letter_document(config, facts, content.get('blocks') or [], path,
+                                                            issued=(letter or {}).get('docx'))
+            if controlled:
+                generated_blocks[key] = own_blocks
+        elif override and kind == 'cover' and edited_cover_document(config, facts, content.get('blocks') or [], path):
+            files[key] = path   # the designed cover with the edited lines
+        elif override:
             files[key] = section_document(config, section, content, facts['quote_ref'], path)
         elif kind == 'cover':
             files[key] = cover_document(config, facts, path)
@@ -1079,7 +1143,7 @@ def render(config, facts, sections, requirements, traceability, converter, workd
     findings.extend(_reference_leaks(generated, facts['quote_ref']))
     return {'pdf': pdf, 'docx': docx, 'section_pages': section_pages, 'findings': findings,
             'generated': generated_blocks, 'layout': effective_layout, 'evidence_pages': evidence_pages,
-            'excluded_evidence': excluded_evidence}
+            'excluded_evidence': excluded_evidence, 'filled': filled_blocks}
 
 
 def _reference_leaks(paths, quote_ref):

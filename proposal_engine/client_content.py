@@ -199,7 +199,8 @@ def filter_evidence(config, facts, attachments, manifest, directory, findings, *
                 defects.append(('DUPLICATE_SUBMISSION_LETTER', 'A covering or submission letter belongs in internal review.'))
             if not experience and re.search(r'\b(?:historical|archived)\b', name, re.I):
                 defects.append(('UNAPPROVED_HISTORICAL_ANNEX', 'Historical evidence requires current-bid approval.'))
-            if not experience and _has_stamp(path, stamp):
+            # A company template whose signed and sealed copy is approved for use keeps its seal.
+            if not experience and not entry.get('approved_signature') and _has_stamp(path, stamp):
                 defects.append(('UNAPPROVED_SIGNATURE_OR_STAMP', 'Contains the archived company seal.'))
             if defects:
                 excluded[entry['id']] = defects[0][0].lower()
@@ -325,6 +326,8 @@ def without_empty_headings(blocks, section='', findings=None):
     open_levels = []          # (level, index) of headings still waiting for body text
     for index, block in enumerate(blocks):
         level = _heading_level(block)
+        if level is None and block.get('type') == 'paragraph' and not str(block.get('text') or '').strip():
+            continue   # a blank line is not content under a heading
         if level is None:
             for _, opened in open_levels:
                 has_body[opened] = True

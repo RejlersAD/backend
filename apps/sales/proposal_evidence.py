@@ -107,15 +107,25 @@ def _item(upload):
 def list_evidence(actor, quote_id, section_key):
     from .proposal_workspace_service import _quote
 
+    from .proposal_company_templates import TEMPLATE_IDS, apply_templates
+
     quote = _quote(actor, quote_id)
     section, cfg = _evidence_section(quote, section_key)
     assigned = {row.pk for row in _uploads(quote.deal, section_key)}
-    files = evidence_uploads(quote.deal, cfg)[section_key]
+    evidence = {section_key: evidence_uploads(quote.deal, cfg)[section_key]}
+    manifest = {section_key: [attachment_record(upload) for upload in evidence[section_key]]}
+    apply_templates(cfg, evidence, manifest)   # as the build encloses them
+    uploads = iter(evidence[section_key])
+    files = []
+    for record in manifest[section_key]:
+        if record['id'] in TEMPLATE_IDS:
+            files.append({**record, 'size': record['bytes'], 'folder': 'Company template'})
+            continue
+        upload = next(uploads)
+        files.append(_item(upload) if upload.pk in assigned else
+                     dict(_item(upload), folder=upload.subfolder.name if upload.subfolder else 'Linked evidence'))
     return {'section_key': section_key, 'required': list(section.get('evidence') or []),
-            'accepted_types': list(EVIDENCE_TYPES),
-            'files': [_item(upload) if upload.pk in assigned else
-                      dict(_item(upload), folder=upload.subfolder.name if upload.subfolder else 'Linked evidence')
-                      for upload in files]}
+            'accepted_types': list(EVIDENCE_TYPES), 'files': files}
 
 
 def add_evidence(actor, quote_id, section_key, uploaded, request_id, *, archive=None):
@@ -345,16 +355,18 @@ def _personnel_document(name):
 
 
 def pinned_evidence(deal, sections):
-    """Resolve precisely the attachment revisions already enclosed in this version."""
+    """Resolve precisely the attachment revisions already enclosed in this version. A company
+    template enclosed by the build (no upload; see proposal_company_templates) is added when rendering."""
     from .models import OpportunityWorkspaceUpload
 
-    keys = {item['id'].removeprefix('radai-') for section in sections for item in section.get('attachments', [])}
+    uploaded = lambda section: [item for item in section.get('attachments', []) if item['id'].startswith('radai-')]  # noqa: E731
+    keys = {item['id'].removeprefix('radai-') for section in sections for item in uploaded(section)}
     found = {str(upload.pk): upload for upload in OpportunityWorkspaceUpload.objects.filter(
         pk__in=keys, workspace__opportunity=deal, provider='radai', status='ready',
         folder_key__in=(EVIDENCE_FOLDER, LEGACY_EVIDENCE_FOLDER))}
     if found.keys() != keys:
         raise ValidationError({'evidence': 'An enclosed document is unavailable. Generate a new proposal revision.'})
-    return {section['key']: [found[item['id'].removeprefix('radai-')] for item in section.get('attachments', [])]
+    return {section['key']: [found[item['id'].removeprefix('radai-')] for item in uploaded(section)]
             for section in sections}
 
 

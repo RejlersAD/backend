@@ -52,21 +52,21 @@ No migration or new permission is introduced.
 
 ## Implementation locations
 
-| File | Change |
-| --- | --- |
-| `apps/procurement/services/purchase_order_number_correction.py:58` | Atomic number correction, validation, reference updates and audit |
-| `apps/procurement/views.py:2081` | Saved-order correction endpoint |
-| `apps/rbac/action_policy.py:242` | Existing PO update permission mapping |
-| `apps/procurement/services/purchase_order_content.py:120` | Preserve approved fingerprints through verified number-only corrections |
-| `apps/procurement/serializers.py:1332` and `:1639` | Protect correction history from generic writes |
-| `apps/procurement/services/purchase_order_document_preview.py:150` | Preserve trusted metadata in unsaved previews |
-| `apps/procurement/services/purchase_order_sources.py:53` | Keep access to retained original upload keys |
-| `apps/procurement/services/signed_po_pdf_import.py:769` | Prevent old-source reimports from rebinding a corrected PO |
-| `frontend/src/pages/Procurement/PurchaseOrderNumberEditor.jsx:39` | Compact editor and save/error handling |
-| `frontend/src/pages/Procurement/PurchaseOrderDetail.jsx:667` | Detail-header editor placement |
-| `frontend/src/pages/Procurement/PurchaseOrderForm.jsx:3072` | Route normal locked/completed Edit to number correction |
-| `frontend/src/pages/Procurement/OrderManagement.jsx:625` | Load current order for permitted register editing |
-| `frontend/src/pages/Procurement/ProcurementRegister.jsx:111` | Allow existing Edit actions for completed orders |
+| File                                                               | Change                                                                  |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `apps/procurement/services/purchase_order_number_correction.py:58` | Atomic number correction, validation, reference updates and audit       |
+| `apps/procurement/views.py:2081`                                   | Saved-order correction endpoint                                         |
+| `apps/rbac/action_policy.py:242`                                   | Existing PO update permission mapping                                   |
+| `apps/procurement/services/purchase_order_content.py:120`          | Preserve approved fingerprints through verified number-only corrections |
+| `apps/procurement/serializers.py:1332` and `:1639`                 | Protect correction history from generic writes                          |
+| `apps/procurement/services/purchase_order_document_preview.py:150` | Preserve trusted metadata in unsaved previews                           |
+| `apps/procurement/services/purchase_order_sources.py:53`           | Keep access to retained original upload keys                            |
+| `apps/procurement/services/signed_po_pdf_import.py:769`            | Prevent old-source reimports from rebinding a corrected PO              |
+| `frontend/src/pages/Procurement/PurchaseOrderNumberEditor.jsx:39`  | Compact editor and save/error handling                                  |
+| `frontend/src/pages/Procurement/PurchaseOrderDetail.jsx:667`       | Detail-header editor placement                                          |
+| `frontend/src/pages/Procurement/PurchaseOrderForm.jsx:3072`        | Route normal locked/completed Edit to number correction                 |
+| `frontend/src/pages/Procurement/OrderManagement.jsx:625`           | Load current order for permitted register editing                       |
+| `frontend/src/pages/Procurement/ProcurementRegister.jsx:111`       | Allow existing Edit actions for completed orders                        |
 
 The `frontend/` paths above are relative to the parent workspace, since it is a
 separate Git repository. Tests are in `test_po_number_correction.py` and

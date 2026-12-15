@@ -708,6 +708,14 @@ def prepare_letter(opportunity, actor, letter_type, custom_data=None):
             # This is the known client-master fallback, not a previously
             # extracted company. Use the explicit inviting company in the file.
             missing['recipient_company'] = extracted['recipient_company']
+        if (opportunity.client and not extracted.get('recipient_address') and 'recipient_address' not in manual
+                and 'recipient_address' not in previously_detected):
+            # The address came from the client record (no address in the correspondence, never
+            # edited in the letter): follow a corrected record, e.g. a country fixed to Qatar.
+            from .letter_context import _client_address
+            current = _client_address(opportunity.client)
+            if current and saved_head.get('recipient_address', '') != current:
+                missing['recipient_address'] = current
         if same_contact and missing:
             saved_head.update(missing)
             saved_data['letterhead'] = saved_head

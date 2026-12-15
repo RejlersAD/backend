@@ -4,6 +4,7 @@ from decimal import Decimal
 from copy import deepcopy
 import re
 from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q
@@ -18,7 +19,7 @@ from .requisition_validation import line_items_total, normalize_line_items
 from .employee_display import employee_display_name, normalize_ceo_workflow
 from .notification_context import requisition_teams_context
 from .approval_integrity import stage_signature_issue
-from .approval_eligibility import MODULE_PR, eligible_stage_assignee
+from .approval_eligibility import MODULE_PR, eligible_stage_assignee, requisition_stage_email
 
 
 def notify_requisition_approver_changes(pr, previous_workflow):
@@ -201,18 +202,7 @@ class RequisitionWorkflowService:
             raise ValidationError({'error': f'{stage_name} must be completed next.'})
         raise PermissionDenied(f'Only an assigned approver may act on {stage_name}.')
 
-    @staticmethod
-    def _stage_email(stage):
-        email = str(
-            stage.get('user_email')
-            or stage.get('approver_email')
-            or stage.get('email')
-            or ''
-        ).strip().lower()
-        if email:
-            return email
-        username = str(stage.get('username') or '').strip().lower()
-        return username if '@' in username else ''
+    _stage_email = staticmethod(requisition_stage_email)
 
     @classmethod
     def _actor_is_active(cls, actor):
@@ -254,7 +244,7 @@ class RequisitionWorkflowService:
                 recipient = User.objects.get(pk=assigned_id, is_active=True)
             else:
                 return None
-        except (ObjectDoesNotExist, MultipleObjectsReturned, ValueError, TypeError):
+        except (ObjectDoesNotExist, MultipleObjectsReturned, ValueError, TypeError, DjangoValidationError):
             return None
         if not cls._actor_is_active(recipient) or not eligible_stage_assignee(recipient, stage, MODULE_PR):
             return None
@@ -270,8 +260,6 @@ class RequisitionWorkflowService:
         it rejects a stage, and follows its email-first account lookup.
         """
         from apps.rbac.action_policy import record_workflow_not_denied
-        from apps.rbac.approval_eligibility import approval_access
-        from .approval_eligibility import is_employee_selected_pr_stage, position_matches_stage
 
         assigned_email = cls._stage_email(stage)
         assigned_id = stage.get('user_id') or stage.get('approver_id')
@@ -287,7 +275,7 @@ class RequisitionWorkflowService:
             if users.filter(**lookup).exists():
                 return 'inactive_account', 'the assigned employee account is inactive.'
             return 'missing_account', 'the assigned employee account could not be found.'
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, DjangoValidationError):
             return 'missing_account', 'the assigned employee account identifier is invalid.'
 
         if not cls._actor_is_active(recipient):
@@ -302,14 +290,7 @@ class RequisitionWorkflowService:
         employee = EmployeeMaster.objects.filter(user_id=recipient.pk).first()
         if employee is not None and employee.employment_status not in ('active', 'probation', 'notice_period'):
             return 'inactive_employee', 'the assigned employee does not have an active employment status.'
-        selected_employee = is_employee_selected_pr_stage(stage)
-        if not selected_employee and not position_matches_stage(recipient, stage):
-            return 'missing_business_position', 'the assigned employee does not hold the current business position required by this approval stage.'
-        permitted = (
-            record_workflow_not_denied(recipient, MODULE_PR, 'approve')
-            if selected_employee else approval_access(recipient, MODULE_PR)
-        )
-        if not permitted:
+        if not record_workflow_not_denied(recipient, MODULE_PR, 'approve'):
             return 'missing_approval_permission', 'the assigned employee does not have permission to approve this purchase requisition.'
         return 'assignment_changed', 'the assignment or approval eligibility changed; refresh and review the assigned employee.'
 
@@ -346,12 +327,15 @@ class RequisitionWorkflowService:
         pr_id = pr.pk
         pr_number = pr.pr_number
 
+        @transaction.atomic
         def send_notifications():
             from apps.notifications.models import Notification
             from apps.notifications.services import NotificationService
-            # Decisions and assignment edits can commit before this callback
-            # runs. Never send an alert from an obsolete in-memory route.
+            # Serialize the existence check and notification creation across
+            # callbacks, then verify the active route from the committed row.
             try:
+                if not PurchaseRequisition.objects.select_for_update().filter(pk=pr_id).exists():
+                    return
                 pr.refresh_from_db()
                 current_workflow = cls._workflow(pr)
                 if not cls._is_awaiting_approval(pr, current_workflow):

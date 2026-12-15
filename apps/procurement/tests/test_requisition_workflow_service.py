@@ -159,6 +159,8 @@ class RequisitionWorkflowServiceTests(SimpleTestCase):
     @patch('apps.notifications.services.NotificationService.create_notification')
     @patch('apps.notifications.models.Notification.objects.filter')
     @patch.object(RequisitionWorkflowService, '_resolve_stage_user')
+    @patch('apps.procurement.services.requisition_workflow.PurchaseRequisition.objects.select_for_update')
+    @patch('apps.procurement.services.requisition_workflow.transaction.atomic', side_effect=lambda callback: callback)
     @patch(
         'apps.procurement.services.requisition_workflow.transaction.on_commit',
         side_effect=lambda callback: callback(),
@@ -166,6 +168,8 @@ class RequisitionWorkflowServiceTests(SimpleTestCase):
     def test_every_approver_at_active_level_receives_notification(
         self,
         _on_commit,
+        _atomic,
+        _locked_requisition,
         resolve_stage_user,
         notification_filter,
         create_notification,

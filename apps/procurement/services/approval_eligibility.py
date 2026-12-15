@@ -58,41 +58,37 @@ def position_matches_stage(user, stage):
     return bool(positions and has_business_position(user, positions))
 
 
-def is_employee_selected_pr_stage(stage):
-    """Recognize the configurable Level 1 employee group, not fixed-role stages."""
-    try:
-        if int(stage.get('level', 1)) != 1:
-            return False
-    except (TypeError, ValueError):
-        return False
-    if _key(stage.get('role')) != 'level 1 approver':
-        return False
-    label = _key(stage.get('stage'))
-    return not label or bool(re.fullmatch(r'level 1(?: approver(?: \d+(?: of \d+)?)?)?', label))
+def requisition_stage_email(stage):
+    email = str(stage.get('user_email') or stage.get('approver_email') or stage.get('email') or '').strip().lower()
+    username = str(stage.get('username') or '').strip().lower()
+    return email or (username if '@' in username else '')
 
 
-def _eligible_selected_employee(user, module):
+def _eligible_selected_employee(user, stage, module):
     """Match the active RADAI directory without granting module-wide access."""
     from django.contrib.auth import get_user_model
     from apps.hr_core.models import EmployeeMaster
 
     if not user or not user.is_authenticated or not getattr(user, 'pk', None):
         return False
-    current = get_user_model().objects.filter(pk=user.pk, is_active=True).select_related('rbac_profile').first()
+    active_users = get_user_model().objects.filter(is_active=True)
+    current = active_users.filter(pk=user.pk).select_related('rbac_profile').first()
     if not current or not record_workflow_not_denied(current, module, 'approve'):
+        return False
+    email = requisition_stage_email(stage)
+    if email and (
+        current.email.strip().lower() != email
+        or active_users.filter(email__iexact=email).exclude(pk=current.pk).exists()
+    ):
         return False
     employment = EmployeeMaster.objects.filter(user_id=current.pk).values_list('employment_status', flat=True).first()
     return employment is None or employment in {'active', 'probation', 'notice_period'}
 
 
 def eligible_stage_assignee(user, stage, module):
-    """Check access for a person explicitly assigned to a workflow stage.
-
-    The assignment and current stage are checked by callers. Position matching
-    belongs to candidate discovery, not authorization after a person is assigned.
-    """
-    if module == MODULE_PR and is_employee_selected_pr_stage(stage):
-        return _eligible_selected_employee(user, module)
+    """Check account eligibility for a stage whose assignment the caller verifies."""
+    if module == MODULE_PR:
+        return _eligible_selected_employee(user, stage, module)
     if not approval_access(user, module):
         return False
     positions = stage_positions(stage)

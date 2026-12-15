@@ -328,15 +328,18 @@ SCOPE_PART = {'heading': 'SCOPE OF SERVICES', 'categories': ['technical'],
 # later arrive as a stand-alone terms of reference ("TOR FOR MODIFICATION WORKS AT ...").
 _SOW_FOLDER = re.compile(r'(?:^|/)(\d{1,2})\s*\.\s*SOW\s*[-–]\s*(P\d{4,6}[A-Z]?)\s*/', re.I)
 _STANDALONE_TOR = re.compile(r'(?:^|/)(TOR\b[^/]*|Terms of Reference[^/]*)\.(?:pdf|docx?)$', re.I)
+# A tender issued as one scope-of-work file ("SOW_ASAB-01_Flare Header Purge … study.pdf", Q-102144).
+_STANDALONE_SOW = re.compile(r'(?:^|/)((?:SOW|Scope of Work)(?=[\s_\-.(])[^/]*)\.(?:pdf|docx?)$', re.I)
 
 
 def package_register(pool):
     """Scope packages the tender files define, in tender order: [{'key', 'number', 'code', 'items'}].
 
     Built from the document structure, not by the AI, so no package is missed or invented.
-    Duplicate copies of a stand-alone TOR (e.g. in the RFT and a bulletin) count once.
+    Duplicate copies of a stand-alone TOR (e.g. in the RFT and a bulletin) count once. A stand-alone
+    scope-of-work file is a package only when the tender has no SOW folders and no stand-alone TOR.
     """
-    register, seen_tor = {}, {}
+    register, seen_tor, sow_files = {}, {}, []
     for item in pool:
         # The archive path holds the SOW folder ("02_RFT/.../8. SOW - P14462/..."); the name alone does not.
         source = str(item.get('source_path') or item.get('source') or '').replace('\\', '/')
@@ -352,6 +355,18 @@ def package_register(pool):
             key = seen_tor.setdefault(name, f'TOR-{len(seen_tor) + 1}')
             entry = register.setdefault(key, {'key': key, 'number': 1000 + len(seen_tor), 'code': '', 'items': [],
                                               'name': tor.group(1)})
+            entry['items'].append(item)
+            continue
+        sow = _STANDALONE_SOW.search(source)
+        if sow:
+            sow_files.append((sow.group(1), item))
+    if not register:
+        seen_sow = {}
+        for name, item in sow_files:
+            title = re.sub(r'[-_ ]*\d*$', '', name).strip().casefold()
+            key = seen_sow.setdefault(title, f'SOW-{len(seen_sow) + 1}')
+            entry = register.setdefault(key, {'key': key, 'number': 2000 + len(seen_sow), 'code': '', 'items': [],
+                                              'name': name})
             entry['items'].append(item)
     for entry in register.values():   # copies of the same document (RFT and bulletin) count once
         unique, texts = [], set()
@@ -712,21 +727,38 @@ _PACKAGE_FILE = re.compile(r'^P\d{5}[A-Z]?[-_ ]', re.I)
 
 def is_package_document(item):
     """A single scope package's own document: a SOW folder file, a stand-alone TOR (also when a
-    bulletin issues it) or a project-coded package file such as 'P14460B-30-99-93-0601-…'."""
+    bulletin issues it) or a project-coded package file such as 'P14460B-30-99-93-0601-…'.
+    A tender's only scope-of-work file is not a package document here: its duration is the
+    tender's overall duration."""
     path = str(item.get('source_path') or item.get('source') or '').replace('\\', '/')
     name = path.rsplit('/', 1)[-1]
     return bool(_SOW_FOLDER.search(path) or _STANDALONE_TOR.search(path) or _PACKAGE_FILE.match(name))
 
 
-def proposal_facts(quote, pool, config, version):
-    deal = quote.deal
-    today = date.today()
-    from .letter_context import build_letterhead
+ADDRESSEE_PLACEHOLDER = '[Insert addressee name and title]'
+_RECIPIENT_KEYS = ('recipient_name', 'recipient_title', 'recipient_company', 'recipient_address', 'recipient_email')
 
-    letterhead = build_letterhead(deal)
+
+def letter_addressee(deal, rft_driven=True):
+    """(facts, provenance) of the covering letter's addressee, from the one source the sales
+    letters use: the opportunity's latest EOI letter that names a recipient (the contact detected
+    in the correspondence and reviewed in the letter editor; a sent letter before a draft), else the
+    CRM client contact. The contact is taken whole from that source, never mixed with another, and
+    client master records are not changed."""
+    from .letter_context import build_letterhead
+    from .letter_extraction import recipient_present
+
+    manager = getattr(deal, 'letters', None)
+    found = manager.filter(letter_type='eoi').exclude(status='archived') if manager is not None else []
+    letters = sorted(found, key=lambda letter: (letter.status == 'sent', letter.generated_at), reverse=True)
+    letter = next((item for item in letters
+                   if recipient_present((item.custom_data or {}).get('letterhead') or {})), None)
+    provided = {}
+    if letter is not None:
+        head = letter.custom_data['letterhead']
+        provided = {key: str(head.get(key) or '') for key in _RECIPIENT_KEYS}
+    letterhead = build_letterhead(deal, {'letterhead': provided} if provided else None)
     facts = {
-        'quote_ref': deal.deal_code, 'client': quote.client.company_name, 'tender_title': deal.deal_name,
-        'company': config['company']['name'], **revision_facts(version, today, rft_driven=bool(config.get('rft_driven'))),
         'contact_person': letterhead['recipient_name'],
         'contact_details': ', '.join(filter(None, (
             letterhead['recipient_title'], letterhead['recipient_company'], letterhead['recipient_address'],
@@ -734,15 +766,52 @@ def proposal_facts(quote, pool, config, version):
         'contact_email': letterhead['recipient_email'],
         'adnoc_unified_code': letterhead['adnoc_unified_code'],
     }
+    source = (f"{letter.get_letter_type_display()} letter of {letter.generated_at:%d %B %Y} (correspondence contact)"
+              if letter is not None else 'CRM client contact' if facts['contact_person'] else 'Not found')
+    facts['salutation'], greeting_source = _letter_greeting(letter, facts['contact_person'], source)
+    if rft_driven:
+        facts['contact_person'] = facts['contact_person'] or ADDRESSEE_PLACEHOLDER
+    provenance = {key: {'value': facts[key], 'source': source, 'location': label}
+                  for key, label in (('contact_person', 'Recipient name'), ('contact_details', 'Recipient details'),
+                                     ('contact_email', 'Recipient email'))}
+    provenance['salutation'] = {'value': facts['salutation'] or 'Dear Sir/Madam,', 'source': greeting_source,
+                                'location': 'Letter greeting'}
+    return facts, provenance
+
+
+_NAMED_GREETING = re.compile(r'dear\s+(?!(?:sir|madam|sirs|sir\s*(?:/|or)\s*madam)\s*[,.:;]?$)\S.{0,80}', re.I)
+
+
+def _letter_greeting(letter, name, source):
+    """(greeting, source) for the covering letter: the named greeting the source EOI letter itself
+    uses, else one addressed to the detected contact by name as recorded (no title or gender is
+    assumed), else '' (the template's own "Dear Sir/Madam,")."""
+    from .letter_context import normalize_body_text
+
+    if letter is not None:
+        first = normalize_body_text(letter.body).split('\n', 1)[0].strip()
+        if _NAMED_GREETING.fullmatch(first):
+            return (first if first[-1] in ',.:;' else f'{first},'), f'{source}: its greeting'
+    if name:
+        return f'Dear {name},', f'{source}: addressee name'
+    return '', 'Template greeting (no addressee found)'
+
+
+def proposal_facts(quote, pool, config, version):
+    deal = quote.deal
+    today = date.today()
+    addressee, addressee_provenance = letter_addressee(deal, rft_driven=bool(config.get('rft_driven')))
+    facts = {
+        'quote_ref': deal.deal_code, 'client': quote.client.company_name, 'tender_title': deal.deal_name,
+        'company': config['company']['name'], **revision_facts(version, today, rft_driven=bool(config.get('rft_driven'))),
+        **addressee,
+    }
     if not config.get('rft_driven'):
         facts['project_duration_months'] = deal.project_duration_months
     provenance = {key: {'value': value, 'source': 'Opportunity record'} for key, value in
                   (('quote_ref', facts['quote_ref']), ('client', facts['client']), ('tender_title', facts['tender_title']))}
     if config.get('rft_driven'):
-        facts['contact_person'] = facts['contact_person'] or '[Insert addressee name and title]'
-        provenance['contact_person'] = {
-            'value': facts['contact_person'], 'source': 'Opportunity letter contact', 'location': 'Recipient name',
-        }
+        provenance.update(addressee_provenance)
     from proposal_engine.precedence import fact_order
 
     # Facts a Tender Bulletin legitimately changes (`bulletin_overrides`: validity, closing dates)
@@ -859,6 +928,7 @@ EDITABLE_KINDS = ('authored', 'not_applicable', 'cover', 'letter', 'compliance')
 GENERATED_KINDS = ('cover', 'letter', 'compliance')
 MAX_EDIT_BLOCKS = 400
 MAX_RUNS = 400
+MAX_SPACE = 96   # points of space before/after a paragraph
 _MARKUP = re.compile(r'<\s*[a-zA-Z/!?]')
 _FONT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 \-]{0,62}$')
 _COLOR = re.compile(r'^#[0-9A-Fa-f]{6}$')
@@ -867,10 +937,16 @@ _RUN_KEYS = {'text', 'bold', 'italic', 'underline', 'strike', 'font', 'size', 'c
 LAYOUT_KEYS = ('banner', 'widths', 'header_shade', 'space_before', 'space_after')
 
 
+def _line_breaks(text):
+    """A "\n" is a line break inside the paragraph (Shift+Enter). Spaces before it are dropped (they
+    are not visible); spaces after it indent the next line, as printed, and are kept."""
+    return re.sub(r'[ \t]+\n', '\n', text.replace('\r\n', '\n').replace('\r', '\n'))
+
+
 def _edit_text(value, field, limit, required=True):
     if not isinstance(value, str):
         raise ValidationError({'blocks': f'{field} must be text.'})
-    text = value.strip()
+    text = _line_breaks(value).strip()
     if required and not text:
         raise ValidationError({'blocks': f'{field} cannot be empty.'})
     if len(text) > limit:
@@ -899,7 +975,7 @@ def _edit_runs(value, text, field, limit, required=True):
     for run in value:
         if not isinstance(run, dict) or not isinstance(run.get('text'), str) or set(run) - _RUN_KEYS:
             raise ValidationError({'blocks': f'{field}: a formatted run is invalid.'})
-        item = {'text': run['text']}
+        item = {'text': _line_breaks(run['text'])}
         for flag in ('bold', 'italic', 'underline', 'strike'):
             if run.get(flag) is True:
                 item[flag] = True
@@ -939,6 +1015,14 @@ def _paragraph_format(block, record, field):
         first = _number(indent.get('first', 0), -144, 288, f'{field} first-line indent')
         if left or first:
             record['indent'] = {'left': left, 'first': first}
+    for key, label in (('space_before', 'space before'), ('space_after', 'space after')):
+        if block.get(key) is not None:
+            record[key] = _number(block[key], 0, MAX_SPACE, f'{field} {label} (points)')
+    if block.get('line_spacing') is not None:
+        value = block['line_spacing']
+        if type(value) not in (int, float) or value != value or not 0.5 <= value <= 3:
+            raise ValidationError({'blocks': f'{field}: line spacing is a multiple between 0.5 and 3.'})
+        record['line_spacing'] = round(float(value), 2)
 
 
 def _runs_list(value, count, field):
@@ -989,7 +1073,12 @@ def validate_section_blocks(original, edited, generated=False):
             record['text'], runs = _edit_runs(block.get('runs'), block.get('text'), label, 200)
             record['level'] = block.get('level') if block.get('level') in (1, 2, 3) else 2
         elif kind == 'paragraph':
-            record['text'], runs = _edit_runs(block.get('runs'), block.get('text'), label, 4000)
+            # An empty paragraph is a blank line the reviewer added between blocks. A generated
+            # paragraph longer than the limit may keep its length, so its section stays editable.
+            limit = max(4000, len(str((source or {}).get('text') or '')))
+            record['text'], runs = _edit_runs(block.get('runs'), block.get('text'), label, limit, required=False)
+            if not record['text']:
+                source = None
         elif kind == 'bullets':
             items = block.get('items')
             if not isinstance(items, list) or not items or len(items) > 100:
@@ -1028,6 +1117,12 @@ def validate_section_blocks(original, edited, generated=False):
                 record['column_runs'] = [formatted for _, formatted in pairs]
             if not header:
                 record['header'] = False
+                # A table without a header row keeps the column names it was stored with (the
+                # editor has no header row to show them in).
+                stored = (source or {}).get('columns')
+                if (source is not None and source.get('header') is False and isinstance(stored, list)
+                        and len(stored) == len(columns) and not any(record['columns'])):
+                    record['columns'] = list(stored)
             cell_runs = block.get('cell_runs') or {}
             if not isinstance(cell_runs, dict) or len(cell_runs) > 2400:
                 raise ValidationError({'blocks': f'{label}: cell formatting is invalid.'})
@@ -1067,6 +1162,13 @@ def validate_section_blocks(original, edited, generated=False):
             else:
                 record['citations'], record['source'] = [], 'reviewer'
         blocks.append(record)
+    blank = lambda item: item['type'] == 'paragraph' and not item['text']  # noqa: E731
+    while blocks and blank(blocks[0]):
+        blocks.pop(0)
+    while blocks and blank(blocks[-1]):
+        blocks.pop()
+    if not blocks:
+        raise ValidationError({'blocks': 'Keep at least one paragraph, list, table or heading.'})
     parts = lambda items: [b.get('text') for b in items if b.get('type') == 'part']  # noqa: E731
     if parts(blocks) != parts(original):
         raise ValidationError({'blocks': 'Chapter headings must stay in their original order.'})

@@ -39,7 +39,8 @@ Domain services additionally check their own assignment, stage, predecessor, sel
 
 | Workflow | Business assignment source | Sequence checks |
 | --- | --- | --- |
-| PR / PO | Recorded stage assignee plus required organizational position; the PR Level 1 employee group accepts any active RADAI employee | Current lowest pending level, completed predecessors, current assignment identity |
+| PR | Recorded assignment to an active RADAI employee | Current lowest pending level, completed predecessors, current assignment identity |
+| PO | Recorded stage assignee plus required organizational position and effective approval access | Current lowest pending level, completed predecessors, current assignment identity |
 | Leave / overtime / HR tasks | Canonical reporting manager and configured HR workflow stage | Current instance and stage; no missing-manager or superuser shortcut |
 | Payroll engine | HR and Finance positions for their respective stages | HR before Finance before release |
 | Invoice | Authenticated user matching the unique assigned approver identity | Pending invoice and approval; all lower-level peers completed |
@@ -78,22 +79,18 @@ Example schema only; this is **not an approved RAD policy**:
 
 `positions` and `pending_states` must be nonempty lists. Position codes resolve to explicit official title aliases; generic Admin/Manager/VP access labels do not confer unrelated authority. Optional `assignee_field` requires that object's user-ID field to match the actor; `department_field` additionally restricts the route to the canonical employee department; `submitter_field` forbids self-approval. Use actual model attributes, including `_id` for foreign keys. Sales Deal routes need `state_field: "stage"`. Configure each decision operation separately. Multi-stage processes require their domain workflow, not a permissive single-step route.
 
-The PR **Level 1 Approver** group accepts any active RADAI employee without a
-designated business position or a module-wide approval grant. Their assignment
-permits a decision only on that request, when Level 1 is current. The account and
-profile must remain active and unlocked; a linked HR employee must remain active,
-on probation, or in their notice period. Disabled modules and explicit approval
-denies still block assignment and decisions. Every selected Level 1 employee must
-approve before the next level opens. This does not grant access to the procurement
-register or authorize changes to other requests.
+Every PR stage accepts an explicitly assigned active RADAI employee. The
+assignment authorizes the decision and approval notification for that request
+when the stage is current, independently of organizational position and module
+role grants. The account and profile must be active and unlocked. A linked HR
+employee must be active, on probation, or in their notice period. Disabled
+modules and explicit approval denies still block decisions and delivery. Every
+assigned approver at a level must approve before the next level opens.
 
-The Level 1 position selector and dependency on the organization catalog are
-removed. A saved Level 1 `business_position` is retained as legacy route metadata
-when editing an existing assignment, but no longer restricts that group. Fixed
-PR business stages, generic Vice President stages, and all PO stages retain their
-position and module-permission checks. Relabeling a known role's numeric level as
-1 does not make it an open employee stage. Submitted workflows still cannot be
-rewritten by a routine record edit.
+Saved PR `business_position` values can remain as historical route metadata.
+An authorized save of a PR under review checks for missing notifications at the
+active level using assignment-aware deduplication. Submitted route structure
+and recorded decisions stay protected by the existing edit checks.
 
 ## Rollout and data corrections
 

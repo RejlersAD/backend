@@ -98,16 +98,13 @@ class RequisitionRecoveryDiagnosticTests(TestCase):
             self.assertTrue(after['evidence_requested_at'])
         notify.assert_called_once_with(result, result.approval_workflow_config, 4, force=True)
 
-    def test_wrong_ceo_position_blocks_recovery_and_is_explained(self):
+    def test_ceo_stage_recovery_uses_assignment_without_position_or_role_grant(self):
         EmployeeMaster.objects.filter(user=self.ceo).update(designation='Engineer')
-        error = self.assert_recovery_error('missing_business_position')
-        self.assertIn('business position', error)
-
-    def test_missing_approval_grant_is_reported_as_permission_not_inactivity(self):
         UserRole.objects.filter(user_profile=self.ceo.rbac_profile).delete()
-        error = self.assert_recovery_error('missing_approval_permission')
-        self.assertIn('permission', error)
-        self.assertNotIn('inactive', error)
+        result, count = RequisitionWorkflowService.resend_missing_approvals(self.pr.pk, self.issuer)
+        self.assertEqual(count, 2)
+        self.assertEqual(result.approval_workflow_config[2]['user_id'], str(self.ceo.pk))
+        self.assertEqual(result.approval_workflow_config[2]['status'], 'pending')
 
     def test_missing_assignment_is_distinguished_from_a_missing_account(self):
         self.pr.approval_workflow_config[2].update(user_id='', user_email='')
@@ -137,9 +134,10 @@ class RequisitionRecoveryDiagnosticTests(TestCase):
         EmployeeMaster.objects.filter(user=self.ceo).update(employment_status='terminated')
         self.assert_recovery_error('inactive_employee')
 
-    def test_missing_employee_record_blocks_fixed_business_stage_recovery(self):
+    def test_active_account_can_recover_a_pr_without_a_linked_employee_record(self):
         EmployeeMaster.objects.filter(user=self.ceo).delete()
-        self.assert_recovery_error('missing_business_position')
+        _, count = RequisitionWorkflowService.resend_missing_approvals(self.pr.pk, self.issuer)
+        self.assertEqual(count, 2)
 
     def test_failed_recovery_does_not_persist_resolved_legacy_ids_or_existing_decisions(self):
         self.pr.approval_workflow_config[2].update(

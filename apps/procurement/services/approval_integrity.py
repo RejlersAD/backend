@@ -34,13 +34,12 @@ def protect_approval_route(existing, incoming, *, level, label, freeze_route=Fal
 
 
 def protect_requisition_approval_route(existing, incoming, **kwargs):
-    """Obsolete Level 1 positions do not prevent a pending employee replacement."""
-    from .approval_eligibility import is_employee_selected_pr_stage
+    """Compare PR stages without their legacy position metadata."""
 
     def comparable(rows):
         return [
             {**row, 'business_position': ''}
-            if isinstance(row, dict) and is_employee_selected_pr_stage(row) else row
+            if isinstance(row, dict) else row
             for row in rows
         ]
 

@@ -87,10 +87,57 @@ def letter_salutation(body):
     return 'Dear Sir / Madam,'
 
 
+# Country of a client's mailbox by its country-code domain (e.g. qapco.com.qa -> Qatar), used to
+# check the letter address. Names as written in the client record; aliases map to the same name.
+EMAIL_COUNTRIES = {
+    'ae': 'United Arab Emirates', 'qa': 'Qatar', 'sa': 'Saudi Arabia', 'om': 'Oman', 'kw': 'Kuwait',
+    'bh': 'Bahrain', 'iq': 'Iraq', 'jo': 'Jordan', 'eg': 'Egypt', 'in': 'India', 'se': 'Sweden',
+    'uk': 'United Kingdom', 'no': 'Norway', 'fi': 'Finland', 'dk': 'Denmark', 'de': 'Germany',
+    'nl': 'Netherlands', 'fr': 'France', 'it': 'Italy', 'es': 'Spain', 'my': 'Malaysia', 'sg': 'Singapore',
+    'pk': 'Pakistan', 'lb': 'Lebanon', 'ly': 'Libya', 'dz': 'Algeria', 'ma': 'Morocco', 'tr': 'Turkey',
+}
+COUNTRY_ALIASES = {'uae': 'United Arab Emirates', 'u.a.e': 'United Arab Emirates', 'u.a.e.': 'United Arab Emirates',
+                   'ksa': 'Saudi Arabia', 'kingdom of saudi arabia': 'Saudi Arabia', 'state of qatar': 'Qatar',
+                   'sultanate of oman': 'Oman', 'kingdom of bahrain': 'Bahrain', 'state of kuwait': 'Kuwait',
+                   'uk': 'United Kingdom', 'great britain': 'United Kingdom'}
+_COUNTRY_NAMES = {name.casefold(): name for name in EMAIL_COUNTRIES.values()} | COUNTRY_ALIASES
+
+
+def _country(part):
+    return _COUNTRY_NAMES.get(re.sub(r'\s+', ' ', str(part or '')).strip().casefold())
+
+
+def address_country_check(address, email):
+    """Compare the countries named in a letter address with the client's mailbox country.
+
+    Returns None when every country named is the mailbox's (or either is unknown); otherwise
+    {'address_country', 'email_country', 'suggested'}, where `suggested` is the address with the
+    email's country in place of the other one (a part repeating it is dropped).
+    """
+    domain = str(email or '').rpartition('@')[2].casefold().rstrip('.')
+    email_country = EMAIL_COUNTRIES.get(domain.rpartition('.')[2]) if '.' in domain else None
+    parts = [part.strip() for part in str(address or '').split(',') if part.strip()]
+    named = [_country(part) for part in parts]
+    other = [country for country in named if country and country != email_country]
+    if not email_country or not other:
+        return None
+    suggested = []
+    for part, country in zip(parts, named):
+        value = email_country if country else part
+        if value not in suggested:
+            suggested.append(value)
+    return {'address_country': other[-1], 'email_country': email_country, 'suggested': ', '.join(suggested)}
+
+
 def _client_address(client):
     if not client:
         return ''
-    parts = [p.strip() for p in (client.address, client.city, client.country) if p and p.strip()]
+    parts = []
+    for part in (client.address, client.city, client.country):
+        value = (part or '').strip()
+        # A city entered as the country ("Qatar, Qatar") is printed once.
+        if value and value.casefold() not in {existing.casefold() for existing in parts}:
+            parts.append(value)
     return ', '.join(parts)
 
 

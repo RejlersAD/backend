@@ -234,6 +234,17 @@ the Word file.
     `evidence_sections`. `evidence_mode: replace` (1. Qualification Statement: a signed statement)
     makes the upload replace the drafted text and skips AI drafting; `append` (2.4 Work Schedule,
     2.6 HSE) keeps the text first. Keys that replace are listed in `evidence_replaces`.
+  - **Edit and View show the same document (15 December 2026, local):** the canvas editor (Edit)
+    lays a section out as the PDF (View) prints it: Arial 11 pt, single spacing, 6 pt before and
+    after (added, as in Word), the template's 57 pt / 35.35 pt margins, headings as printed
+    (14 pt in sections with `numbered_headings`, listed in the workspace version's
+    `numbered_sections`; the numbers themselves are not shown), list markers • – ▪ and 1. at the
+    template indents, and tables with their printed column widths, header shading and alignment,
+    company-form caption rows and the borderless definitions layout. Saving keeps the stored text
+    and layout: spaces are kept as typed (only spaces before a line break are dropped); a table
+    without a header row keeps its stored column names; a generated paragraph longer than
+    4,000 characters may keep its length. Tender figures show their caption and source; the
+    picture itself is printed from the tender in View only.
   - **AI service failures:** a part the AI service cannot draft (`provider_*` errors, after one
     retry for transient errors) keeps the latest version's text with a `PART_KEPT_FROM_PREVIOUS`
     warning. When every AI call of a build fails, the job fails with `ai_provider_unavailable` and
@@ -320,6 +331,27 @@ those files in review with `reuse_status: pending_approval`. A section approval 
 approve their reuse. Applicable project evidence must be resolved through the existing gate.
 The current submission letter is generated from the bid details and the editable company
 letter template. Historical letters remain available as internal references.
+
+Project Organization Chart template (14 December 2026, local): RFT-driven builds enclose
+`proposal_engine/templates/rejlers/project_organization_chart.docx` first in the Resources
+section, with `{{quote_ref}}` / `{{revision}}` filled when printed, in place of another bid's
+project organization chart (`pending_approval` default). It counts as this bid's chart. A chart
+the bid team provides for this bid (a current-bid file named "Project Organization Chart") is used
+instead. Nominated persons read "To be assigned" until the Employee master is connected; the build
+reports `ORG_CHART_NOMINATIONS_PENDING` (WARN, not blocking, by user decision) and
+`ORG_CHART_TEMPLATE_USED` (INFO). The section evidence list shows it as "Company template".
+
+HSE Bid Technical Evaluation Questionnaire template (15 December 2026, local): RFT-driven builds
+enclose `proposal_engine/templates/rejlers/hse_bid_technical_evaluation_questionnaire.pdf` (the
+company's signed response, 178 pages) first in Specific HSE Requirements (2.6), in place of another
+bid's questionnaire (`pending_approval` default); a current-bid file or folder named "HSE …
+Questionnaire" is used instead. Only the page-1 Contract Title changes: it is a scan, so the
+current tender title is printed in capitals over the original in its cell. The cell position
+belongs to that file (SHA-256 pinned); a revised file is refused until the position is reviewed.
+Its other entries, including ADNOC Contract No, signatory and seal, are as signed: the signed copy
+is approved for use (`approved_signature`), so the archived-seal check does not apply to it. The
+build reports `HSE_QUESTIONNAIRE_TEMPLATE_USED` (INFO). Both templates are defined in
+`apps/sales/proposal_company_templates.py`.
 
 `workspace/artifacts/evidence-assembly/` lists pinned evidence, client PDF page ranges and
 exclusion reasons. The protected

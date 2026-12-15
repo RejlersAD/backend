@@ -91,9 +91,8 @@ def reassigned_workflow(pr, commands, request):
             status='pending', approved_at=None, assignment_id=str(uuid4()),
         )
         if previous.get('external') and not updated.get('business_position'):
-            # Original PDFs abbreviate fixed roles (MoE, MoP, VP). Carry that
-            # same authority into the new live assignment, never infer it from
-            # the selected employee or the row's ordinal position.
+            # Original PDFs abbreviate role labels (MoE, MoP, VP). Carry the
+            # source role metadata into the live row for display and mirroring.
             from .pr_pdf_semantics import approval_role
             source_role = {'pm': ('project_manager', 'Project Manager'),
                            'moe': ('engineering_manager', 'Engineering Review'),
