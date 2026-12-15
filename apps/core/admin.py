@@ -11,6 +11,10 @@ class EnquiryAdmin(admin.ModelAdmin):
     readonly_fields = ['created_at', 'updated_at', 'source_ip', 'user_agent']
     list_per_page = 50
 
+    def get_queryset(self, request):
+        from apps.core.hr_help_desk import visible_enquiries
+        return visible_enquiries(super().get_queryset(request), request.user)
+
 
 @admin.register(Project)
 class ProjectAdmin(admin.ModelAdmin):

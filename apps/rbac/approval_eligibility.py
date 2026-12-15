@@ -15,7 +15,7 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
-from .action_policy import module_action_allowed
+from .action_policy import module_action_allowed, record_workflow_not_denied
 from .organization_catalog import ORGANIZATIONAL_ROLES
 
 
@@ -105,6 +105,19 @@ def approval_access(user, module):
     return bool(current and module and module_action_allowed(current, module, 'approve'))
 
 
+def assigned_approval_access(user, module):
+    """An active account may decide the record assigned to it without holding the module.
+
+    Callers must first prove the current assignment (line manager, named reviewer,
+    project manager). This grants no visibility of the module; an explicit denial
+    of approving in the module still wins. Stages owned by HR, payroll or finance
+    keep using approval_access, which needs a positive grant. An account stripped of
+    every role is suspended and decides nothing.
+    """
+    return (active_approval_user(user) and record_workflow_not_denied(user, module, 'approve')
+            and (user.is_superuser or user.rbac_profile.roles.filter(is_active=True).exists()))
+
+
 def canonical_employee(user):
     if not active_approval_user(user):
         return None
@@ -152,8 +165,10 @@ def eligible_approver(user, module, *, assigned, current, positions=None):
                 and (positions is None or has_business_position(user, positions)))
 
 
-def require_approval(user, module, *, assigned, current, positions=None):
-    if not approval_access(user, module):
+def require_approval(user, module, *, assigned, current, positions=None, by_assignment=False):
+    """by_assignment: 'assigned' names this person, so the module grant is not needed."""
+    permitted = assigned_approval_access if by_assignment and assigned else approval_access
+    if not permitted(user, module):
         raise PermissionDenied('Your current access does not permit this approval action.')
     if not assigned or (positions is not None and not has_business_position(user, positions)):
         raise PermissionDenied('You do not hold the designated approval position or assignment for this request.')
@@ -272,6 +287,7 @@ def guarded_business_approval(module, *, reporting_manager=False):
                     require_approval(request.user, module,
                                      assigned=bool(manager and manager.user_id == request.user.pk
                                                    and request.user.pk != employee_id),
+                                     by_assignment=True,
                                      current=getattr(obj, 'status', None) == 'PENDING')
                 else:
                     require_configured_approval(request.user, module, obj, command.__name__)

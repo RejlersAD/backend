@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 from statistics import median
 
+from apps.core import hr_help_desk
 from apps.core.models import Enquiry, EnquiryActivity, EnquiryAttachment, EnquiryFeedback, EnquiryMessage, EnquiryRoutingRule
 from apps.core.enquiry_workflow import (
     DEFAULT_ROUTING, add_initial_message, add_response, confirm_resolution, escalate_enquiry,
@@ -138,6 +139,8 @@ def submit_enquiry(request):
         message = data.get('message', '').strip()
         service = data.get('service', '').strip()
         inquiry_type = normalize_inquiry_type(data.get('inquiry_type') or service)
+        if inquiry_type == hr_help_desk.HR_TYPE:
+            service = hr_help_desk.service_for_topic(data.get('hr_topic'))
         urgency = data.get('urgency', 'normal').strip()
         attachments = request.FILES.getlist('attachments')
 
@@ -252,6 +255,11 @@ def submit_enquiry(request):
             'password-reset': 'Password Reset Request',
         }
         service_label = service_names.get(service, 'General Enquiry')
+        # HR enquiries are confidential. HR is told inside RADAI by route_enquiry; the
+        # general mailbox must not receive a copy of the employee's message.
+        is_hr = inquiry_type == hr_help_desk.HR_TYPE
+        if is_hr:
+            service_label = service_names['hr']
         
         # Urgency level mapping
         urgency_labels = {
@@ -449,8 +457,11 @@ def submit_enquiry(request):
         )
         email_message.attach_alternative(html_content, "text/html")
         try:
-            email_message.send(fail_silently=False)
-            logger.info(f"✅ Enquiry submitted: {subject} from {email}")
+            if is_hr:
+                logger.info('HR enquiry %s submitted', enquiry_obj.reference if enquiry_obj else '')
+            else:
+                email_message.send(fail_silently=False)
+                logger.info(f"✅ Enquiry submitted: {subject} from {email}")
         except Exception as mail_err:
             # Email failure must not lose the enquiry — it is already persisted.
             logger.error(f"⚠️ Enquiry email failed (DB row was saved): {mail_err}")
@@ -567,13 +578,17 @@ def _serialize_enquiry(e: Enquiry, *, detail=False, include_internal=False) -> d
         'first_response_at': e.first_response_at.isoformat() if e.first_response_at else None,
         'resolved_at': e.resolved_at.isoformat() if e.resolved_at else None,
         'closed_at': e.closed_at.isoformat() if e.closed_at else None,
-        'is_overdue': bool(e.due_at and e.due_at < timezone.now() and e.status not in ('resolved', 'closed', 'spam', 'pending_confirmation')),
+        'hr_topic': hr_help_desk.topic_of(e),
+        'hr_topic_label': hr_help_desk.topic_label(e),
+        'is_overdue': hr_help_desk.is_hr_overdue(e) if hr_help_desk.is_hr_enquiry(e) else bool(e.due_at and e.due_at < timezone.now() and e.status not in ('resolved', 'closed', 'spam', 'pending_confirmation')),
         'source_ip':   e.source_ip,
         'user_agent':  e.user_agent,
         'created_at':  e.created_at.isoformat() if e.created_at else None,
         'updated_at':  e.updated_at.isoformat() if e.updated_at else None,
         'attachment_count': e.attachments.count(),
     }
+    if hr_help_desk.is_hr_enquiry(e) and not include_internal:
+        payload['admin_notes'] = ''  # HR's working notes are not for the employee.
     if detail:
         try:
             feedback = e.feedback
@@ -589,6 +604,10 @@ def _serialize_enquiry(e: Enquiry, *, detail=False, include_internal=False) -> d
         messages = e.messages.select_related('author').all()
         if not include_internal:
             messages = messages.filter(is_internal=False)
+        else:
+            handed_over_at = hr_help_desk.internal_note_cutoff(e)
+            if handed_over_at:
+                messages = messages.exclude(is_internal=True, created_at__lt=handed_over_at)
         payload['messages'] = [
             {
                 'id': message.pk, 'body': message.body, 'sender_type': message.sender_type,
@@ -625,7 +644,7 @@ def _can_manage_enquiries(user):
 def _managed_queryset(user):
     queryset = Enquiry.objects.select_related('requester', 'assigned_to', 'assigned_by', 'approved_by')
     if _can_manage_enquiries(user):
-        return queryset
+        return hr_help_desk.visible_enquiries(queryset, user)
     return queryset.none()
 
 
@@ -883,6 +902,9 @@ def enquiry_detail(request, pk: int):
     if 'assigned_to' in payload:
         assignee_id = payload.pop('assigned_to')
         assignee = get_object_or_404(get_user_model().objects.filter(is_active=True), pk=assignee_id) if assignee_id else None
+        if assignee and hr_help_desk.is_hr_enquiry(enquiry) and not hr_help_desk.can_use_help_desk(assignee, 'update'):
+            return Response({'success': False, 'message': 'HR enquiries can only be assigned to HR Help Desk staff.'},
+                            status=status.HTTP_400_BAD_REQUEST)
         enquiry.assigned_to = assignee
         enquiry.assigned_by = request.user
         enquiry.assigned_at = timezone.now() if assignee else None
@@ -978,6 +1000,18 @@ def enquiry_propose_resolution(request, pk: int):
         return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     enquiry.refresh_from_db()
     return Response({'success': True, 'enquiry': _serialize_enquiry(enquiry, detail=True, include_internal=True)})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated, CanManageEnquiries])
+def enquiry_send_to_hr(request, pk: int):
+    """Pass an HR matter that was filed as a general enquiry to the HR Help Desk."""
+    enquiry = get_object_or_404(_managed_queryset(request.user), pk=pk)
+    try:
+        hr_help_desk.send_to_hr(enquiry, actor=request.user, reason=request.data.get('reason'))
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    return Response({'success': True, 'reference': enquiry.reference})
 
 
 @api_view(['GET'])
@@ -1093,13 +1127,14 @@ def requisition_approval(request, pk: int):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def enquiry_attachment_download(request, pk: int, attachment_id: int):
+    # Managers keep the enquiries they may read plus the ones they raised themselves;
+    # HR staff read HR enquiries with or without the general enquiry module.
+    readable = Q(requester=request.user) | Q(requester__isnull=True, email__iexact=request.user.email)
+    if hr_help_desk.can_use_help_desk(request.user):
+        readable |= Q(inquiry_type=hr_help_desk.HR_TYPE)
     if _can_manage_enquiries(request.user):
-        enquiry = get_object_or_404(_managed_queryset(request.user), pk=pk)
-    else:
-        enquiry = get_object_or_404(
-            Enquiry.objects.filter(Q(requester=request.user) | Q(requester__isnull=True, email__iexact=request.user.email)).distinct(),
-            pk=pk,
-        )
+        readable |= ~Q(inquiry_type=hr_help_desk.HR_TYPE)
+    enquiry = get_object_or_404(Enquiry.objects.filter(readable).distinct(), pk=pk)
     attachment = get_object_or_404(enquiry.attachments.all(), pk=attachment_id)
     return FileResponse(
         attachment.file.open('rb'), as_attachment=True,
@@ -1149,6 +1184,7 @@ def enquiry_options(request):
              'sla_hours': (rules[value].sla_hours if value in rules else DEFAULT_ROUTING[value][1])}
             for value, label in Enquiry.TYPE_CHOICES
         ],
+        'hr_topics': [{'value': value, 'label': label} for value, label in hr_help_desk.HR_TOPICS],
         'statuses': [{'value': value, 'label': label} for value, label in Enquiry.STATUS_CHOICES],
         'urgencies': [{'value': value, 'label': label} for value, label in Enquiry.URGENCY_CHOICES],
     })

@@ -78,6 +78,7 @@ from .serializers import (
     MicrosoftGraphUserLinkSerializer,
 )
 from .workflows import HRWorkflowService
+from apps.rbac.action_policy import module_action_allowed
 from apps.rbac.approval_eligibility import require_approval, has_business_position
 from .assistant import accessible_policies, answer_question
 from .governance import audit, employee_for_user, is_manager
@@ -315,6 +316,17 @@ class HRWorkflowStageViewSet(viewsets.ModelViewSet):
         instance.delete()
 
 
+class AssignedWorkflowApprovalMixin:
+    """Let the person a request is currently assigned to decide it without the HR module."""
+
+    def record_scoped_approval_allowed(self, request, module):
+        instance = self.get_object().workflow_instance
+        if instance is None or instance.current_stage_id is None:
+            return False
+        task = instance.tasks.filter(status='pending', stage=instance.current_stage).first()
+        return bool(task and HRWorkflowService.can_act(task, request.user))
+
+
 class HRWorkflowInstanceViewSet(viewsets.ReadOnlyModelViewSet):
     business_approval_actions = {'approve', 'reject'}
     permission_classes = [IsAuthenticated]
@@ -453,13 +465,24 @@ class PerformanceGoalViewSet(viewsets.ModelViewSet):
         goal.save(update_fields=['status', 'updated_at'])
         return Response(self.get_serializer(goal).data)
 
+    @staticmethod
+    def _is_line_manager(goal, user):
+        return bool(goal.employee.manager_id and goal.employee.manager.user_id == user.pk)
+
+    def record_scoped_approval_allowed(self, request, module):
+        from apps.rbac.approval_eligibility import assigned_approval_access
+        goal = self.get_object()
+        return (goal.status == 'pending' and self._is_line_manager(goal, request.user)
+                and assigned_approval_access(request.user, module))
+
     @action(detail=True, methods=['post'])
     @transaction.atomic
     def approve(self, request, pk=None):
         goal = PerformanceGoal.objects.select_for_update().get(pk=self.get_object().pk)
+        line_manager = self._is_line_manager(goal, request.user)
         require_approval(request.user, 'hr_management',
-            assigned=bool(goal.employee.manager_id and goal.employee.manager.user_id == request.user.id)
-                     or has_business_position(request.user, ('hr_manager', 'hr_admin')),
+            assigned=line_manager or has_business_position(request.user, ('hr_manager', 'hr_admin')),
+            by_assignment=line_manager,
             current=goal.status == 'pending')
         total_weight = PerformanceGoal.objects.filter(
             employee=goal.employee, cycle=goal.cycle, status__in=['active', 'completed']
@@ -693,7 +716,7 @@ class SuccessionCandidateViewSet(HRRestrictedViewSet):
     filterset_fields = ['plan', 'employee', 'readiness']
 
 
-class PromotionCaseViewSet(viewsets.ModelViewSet):
+class PromotionCaseViewSet(AssignedWorkflowApprovalMixin, viewsets.ModelViewSet):
     business_approval_actions = {'approve', 'reject'}
     permission_classes = [IsAuthenticated]
     serializer_class = PromotionCaseSerializer
@@ -840,7 +863,7 @@ class OvertimePagination(PageNumberPagination):
     page_size = 10
 
 
-class OvertimeRequestViewSet(viewsets.ModelViewSet):
+class OvertimeRequestViewSet(AssignedWorkflowApprovalMixin, viewsets.ModelViewSet):
     business_approval_actions = {'approve', 'reject'}
     pagination_class = OvertimePagination
     serializer_class = OvertimeRequestSerializer
@@ -1009,7 +1032,7 @@ class OvertimeRequestViewSet(viewsets.ModelViewSet):
         return Response(self.get_serializer(overtime).data)
 
 
-class EmployeeServiceRequestViewSet(viewsets.ModelViewSet):
+class EmployeeServiceRequestViewSet(AssignedWorkflowApprovalMixin, viewsets.ModelViewSet):
     business_approval_actions = {'approve', 'reject'}
     serializer_class = EmployeeServiceRequestSerializer
     permission_classes = [IsAuthenticated]
@@ -1024,7 +1047,9 @@ class EmployeeServiceRequestViewSet(viewsets.ModelViewSet):
             'employee__user', 'employee__manager__user',
             'workflow_instance__current_stage', 'assigned_to',
         ).prefetch_related('comments__author')
-        if _is_hr(user):
+        # Every employee holds Employee Self-Service, so this route is not behind the
+        # HR module: company-wide visibility needs the HR module itself.
+        if _is_hr(user) and module_action_allowed(user, 'hr_management', 'read'):
             return queryset
         role_codes = _role_codes(user)
         return queryset.filter(

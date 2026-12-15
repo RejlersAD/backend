@@ -127,6 +127,14 @@ ORGANIZATIONAL_ROLES = [
     _role('administrator', 'Administrator', 'hr', 'head_hr_administration'),
 ]
 
+# Positions people hold that the Rev. 6 chart does not draw. They can be picked for an employee wherever positions
+# are maintained, but are deliberately not organizational roles: approval routes resolve their stages from
+# ORGANIZATIONAL_ROLES, so a title listed here never becomes an approval stage or grants access.
+ADDITIONAL_POSITIONS = [
+    {'label': 'Project Manager', 'department_code': 'project_management'},
+    {'label': 'LOB (Level of Business)', 'department_code': 'operations'},
+]
+
 
 def _key(value):
     return re.sub(r'[^a-z0-9]+', '_', str(value or '').casefold()).strip('_')
@@ -162,7 +170,7 @@ def get_organizational_job_titles():
         title
         for role in ORGANIZATIONAL_ROLES
         for title in [role['label'], *role['additional_titles']]
-    }, key=str.casefold)
+    } | {position['label'] for position in ADDITIONAL_POSITIONS}, key=str.casefold)
 
 
 def get_organization_catalog():
@@ -171,4 +179,5 @@ def get_organization_catalog():
         'source': ORG_CHART_SOURCE,
         'departments': DEPARTMENTS,
         'organizational_roles': ORGANIZATIONAL_ROLES,
+        'additional_positions': ADDITIONAL_POSITIONS,
     })

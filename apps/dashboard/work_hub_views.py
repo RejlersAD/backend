@@ -30,6 +30,7 @@ WORKSPACES = {
     '/hr/leave': ('Leave management', 'payroll'),
     '/hr/attendance': ('Attendance', 'payroll'),
     '/hr/onboarding': ('Onboarding', 'hr_onboarding'),
+    '/hr/help-desk': ('HR Help Desk', 'hr_management'),
     '/finance': ('Finance overview', 'finance_overview'),
     '/finance/incoming-invoices': ('Incoming invoices', 'finance_incoming'),
     '/finance/outgoing-invoices': ('Outgoing invoices', 'finance_outgoing'),
@@ -88,7 +89,7 @@ CHILD_WORKSPACES = (
     '/sales/forecasts', '/sales/email-intake', '/sales/project-handovers',
     '/finance/incoming-invoices', '/finance/outgoing-invoices',
     '/procurement/vendors', '/procurement/requisitions', '/procurement/orders', '/procurement/receipts',
-    '/hr/employees',
+    '/hr/employees', '/hr/help-desk',
 )
 
 

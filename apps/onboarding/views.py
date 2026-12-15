@@ -46,7 +46,8 @@ from apps.notifications.models import Notification
 from apps.hr_core.models import EmployeeMaster
 from apps.hr_core.services import EmployeeService, calculate_probation_end_date
 from apps.rbac.models import UserProfile as RBACUserProfile, Organization
-from apps.rbac.approval_eligibility import approval_access, require_approval
+from apps.rbac.action_policy import module_action_allowed
+from apps.rbac.approval_eligibility import assigned_approval_access, require_approval
 from .rbac import (
     can_manage_offboarding, can_manage_onboarding_stage,
     can_start_onboarding_stage, can_manage_offboarding_stage,
@@ -163,9 +164,23 @@ def _exit_project_managers(record):
     projects = [p for p in get_active_project_assignments(record.user) if p['source'] == 'core_project']
     recipients = {manager.pk: manager for project in projects for manager in project['managers']
                   if manager and manager.pk != record.user_id}
-    if projects and (not recipients or any(not approval_access(user, 'hr_onboarding') for user in recipients.values())):
-        raise ValidationError({'detail': 'Configure an active project manager with onboarding approval access before submitting this exit.'})
+    if projects and (not recipients or any(not assigned_approval_access(user, 'hr_onboarding') for user in recipients.values())):
+        raise ValidationError({'detail': 'Configure an active project manager who is allowed to approve before submitting this exit.'})
     return projects, recipients
+
+
+def exit_review_summary(record, user):
+    """No exit reason, notes, documents, equipment or settlement details."""
+    own = record.exit_approvals.filter(approver=user, approval_step='project_manager').first()
+    return {
+        'id': record.id, 'employee_name': record.employee_name, 'position': record.position,
+        'department': record.department, 'last_working_day': record.last_working_day,
+        'initiated_date': record.initiated_date,
+        'projects': [project['name'] for project in get_active_project_assignments(record.user)
+                     if project['source'] == 'core_project' and user.pk in {m.pk for m in project['managers']}],
+        'can_project_manager_decide': can_decide_exit_project(record, user),
+        'decision_status': own.status if own else 'pending',
+    }
 
 
 def _notify_project_managers_of_exit(record):
@@ -195,7 +210,7 @@ def _deliver_exit_requests(record_id):
             title='Employee initiated an exit process',
             message=f'{record.employee_name} has requested an exit. Review your active project assignment.',
             category='APPROVAL', priority='HIGH',
-            action_url=f'/hr/onboarding?tab=offboarding&record_id={record.id}',
+            action_url=f'/approvals?item=exit:{record.id}',
             action_label='Review Offboarding',
             metadata={'offboarding_id': record.id, 'event': 'employee_exit_initiated',
                       'action_type': 'offboarding_project_manager_decision',
@@ -1332,6 +1347,18 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
 
         return Response(self.get_serializer(record).data)
 
+    def record_scoped_approval_allowed(self, request, module):
+        return can_decide_exit_project(self.get_object(), request.user)
+
+    @action(detail=True, methods=['get'], url_path='exit-review')
+    def exit_review(self, request, pk=None):
+        """What an assigned project manager needs to decide an exit, and nothing else."""
+        record = self.get_object()
+        if not (can_decide_exit_project(record, request.user)
+                or record.exit_approvals.filter(approver=request.user).exists()):
+            raise PermissionDenied('This exit is not assigned to you.')
+        return Response(exit_review_summary(record, request.user))
+
     @action(detail=True, methods=['post'], url_path='project-manager-decision')
     def project_manager_decision(self, request, pk=None):
         """Allow an assigned active-project PoM to approve or reject an exit request."""
@@ -1414,7 +1441,10 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
         return Response({
             'detail': f'Exit process {decision} successfully.',
             'decision': decision,
-            'offboarding': self.get_serializer(record).data,
+            # The full exit record stays with people who hold Onboarding access.
+            'offboarding': (self.get_serializer(record).data
+                            if module_action_allowed(request.user, 'hr_onboarding', 'read')
+                            else exit_review_summary(record, request.user)),
         })
 
     @action(detail=False, methods=['get'], url_path='active-employees')

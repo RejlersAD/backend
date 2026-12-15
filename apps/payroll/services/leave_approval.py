@@ -6,32 +6,53 @@ from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 from apps.hr_core.models import EmployeeMaster
 from apps.hr_core.workflows import HRWorkflowService
-from apps.rbac.approval_eligibility import approval_access, has_business_position, position_users
+from apps.rbac.approval_eligibility import (approval_access, assigned_approval_access, has_business_position,
+                                            position_users)
 
 logger = logging.getLogger(__name__)
 
-HR_ROLES = ('hr_manager', 'hr_admin', 'super_admin', 'superadmin', 'admin')
+HR_ROLES = ('hr_manager', 'hr_admin', 'super_admin', 'superadmin')
 HR_APPROVAL_POSITIONS = ('hr_manager', 'hr_admin', 'head_hr_administration')
 
 # SOFT-CODED fallback (env: LEAVE_HR_APPROVER_ROLE_FALLBACK, default on).
 # When NO active user currently holds an HR approval designation (EmployeeMaster
 # designation) with a payroll approve grant, leave submission dead-blocks with
 # "No active HR approver is assigned". The fallback promotes active HR-role /
-# superuser accounts with payroll approve access so leave keeps flowing while
-# HR completes the designation assignment. Set the env var to false to restore
+# HR staff with payroll approve access, and Super Administrators, so leave keeps
+# flowing while HR completes the designation assignment. A manager who was given
+# the HR role but is not HR staff is never a final approver. Set the env var to false to restore
 # strict designation-only routing.
 LEAVE_HR_APPROVER_ROLE_FALLBACK = config('LEAVE_HR_APPROVER_ROLE_FALLBACK', default=True, cast=bool)
 
 def is_hr(user):
-    return bool(user.is_active and (user.is_superuser or set(HR_ROLES) & HRWorkflowService._role_codes(user)))
+    """Company-wide leave visibility: an HR role (or HR staff) that still holds payroll access.
+
+    The general 'admin' role is not HR. Reading the payroll grant keeps an explicit
+    denial, or a role whose payroll access was removed, effective here as well.
+    """
+    from apps.core.hr_help_desk import is_hr_staff
+    from apps.rbac.action_policy import module_action_allowed
+    if not user or not user.is_active:
+        return False
+    if not user.is_superuser and not (set(HR_ROLES) & HRWorkflowService._role_codes(user) or is_hr_staff(user)):
+        return False
+    return module_action_allowed(user, 'payroll', 'read')
+
+
+def is_hr_reviewer(user):
+    """HR staff or a Super Administrator, with a current payroll approve grant."""
+    from apps.core.hr_help_desk import is_hr_staff
+    if not approval_access(user, 'payroll'):
+        return False
+    return user.is_superuser or user.rbac_profile.is_super_admin() or is_hr_staff(user)
 
 
 def _role_based_hr_approvers():
-    """Active HR-role / superuser accounts with payroll approve access."""
+    """Active HR staff and Super Administrators with payroll approve access."""
     from django.contrib.auth import get_user_model
     User = get_user_model()
     ids = [u.pk for u in User.objects.filter(is_active=True)
-           if (u.is_superuser or is_hr(u)) and approval_access(u, 'payroll')]
+           if is_hr_reviewer(u)]
     if not ids:
         # Last resort: any active superuser, so submission is never dead-blocked
         ids = list(User.objects.filter(is_active=True, is_superuser=True).values_list('pk', flat=True))
@@ -55,11 +76,7 @@ def is_hr_approver(user):
         return True
     if not LEAVE_HR_APPROVER_ROLE_FALLBACK:
         return False
-    return bool(
-        user and user.is_active
-        and (user.is_superuser or is_hr(user))
-        and approval_access(user, 'payroll')
-    )
+    return bool(user and user.is_active and is_hr_reviewer(user))
 
 
 def employee_for_request(request):
@@ -100,14 +117,22 @@ def task_was_referred(task):
 
 def referral_eligible(request, user):
     employee = employee_for_request(request)
-    if not approval_access(user, 'payroll') or user.pk == request.employee_id or (employee and employee.user_id == user.pk):
+    if user.pk == request.employee_id or (employee and employee.user_id == user.pk):
         return False
     stage = request.workflow_instance.current_stage if request.workflow_instance_id else None
-    return bool(stage and (stage.code != 'hr_review' or is_hr_approver(user)))
+    if not stage or not assigned_approval_access(user, 'payroll'):
+        return False
+    return stage.code != 'hr_review' or hr_stage_allowed(user)
+
+
+def hr_stage_allowed(user):
+    """Final approval is HR's own step: it always needs a positive payroll approve grant."""
+    return approval_access(user, 'payroll') and is_hr_approver(user)
 
 
 def can_review(request, user):
-    if not approval_access(user, 'payroll'):
+    """Line managers, named reviewers and referred reviewers decide by assignment; HR by access."""
+    if not assigned_approval_access(user, 'payroll'):
         return False
     employee = employee_for_request(request)
     if request.employee_id == user.pk or (employee and employee.user_id == user.pk):
@@ -124,7 +149,7 @@ def can_review(request, user):
             return task.assigned_to_id == user.pk and referral_eligible(request, user)
         if request.leave_type.code == 'FU':
             if task.stage.code == 'hr_review':
-                return is_hr_approver(user) and request.status == 'RM_APPROVED'
+                return hr_stage_allowed(user) and request.status == 'RM_APPROVED'
             return bool(task.stage.approver_type == 'user' and task.assigned_to_id == user.pk and user.is_active)
     manager = manager_for_request(request)
     if request.status == 'PENDING' and manager:
@@ -137,8 +162,8 @@ def can_review(request, user):
         # assigned-but-inactive manager still counts as a manager and blocks this.
         instance = request.workflow_instance
         return bool(instance.status == 'pending' and instance.current_stage_id
-                    and instance.current_stage.code in ('manager_review', 'hr_review') and is_hr_approver(user))
-    if request.status == 'PENDING' or not is_hr_approver(user):
+                    and instance.current_stage.code in ('manager_review', 'hr_review') and hr_stage_allowed(user))
+    if request.status == 'PENDING' or not hr_stage_allowed(user):
         return False
     if request.workflow_instance_id:
         instance = request.workflow_instance
@@ -384,8 +409,8 @@ def require_approval_route(employee, leave_type=None):
         ids = []
         for stage in stages[:-1]:
             user = get_user_model().objects.filter(pk=stage.approver_value).first() if str(stage.approver_value).isdigit() else None
-            if not user or user.pk == employee.user_id or not approval_access(user, 'payroll'):
-                raise ValidationError({'workflow': 'Configure active, distinct Jemal, Rafat and Mohammed approvers with payroll approval access.'})
+            if not user or user.pk == employee.user_id or not assigned_approval_access(user, 'payroll'):
+                raise ValidationError({'workflow': 'Configure active, distinct Jemal, Rafat and Mohammed approvers who are allowed to approve leave.'})
             ids.append(user.pk)
         if len(set(ids)) != 3:
             raise ValidationError({'workflow': 'The three FU approvers must be distinct accounts.'})

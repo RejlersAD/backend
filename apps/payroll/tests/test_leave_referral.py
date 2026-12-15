@@ -120,10 +120,10 @@ class LeaveReferralTests(TestCase):
         self.assertFalse(HRWorkflowEvent.objects.filter(event_type='referred').exists())
         self.assertEqual(len(self.queue(self.manager)), 1)
 
-    def test_removed_approval_grant_blocks_referred_reviewer(self):
+    def test_explicit_approval_denial_blocks_referred_reviewer(self):
         pk = self.submit().data['id']
         self.assertEqual(self.act(self.manager, pk, 'refer-to', approver_id=self.other.pk).status_code, 200)
-        with patch('apps.payroll.services.leave_approval.approval_access', return_value=False):
+        with patch('apps.payroll.services.leave_approval.assigned_approval_access', return_value=False):
             self.assertEqual(self.queue(self.other), [])
             self.assertEqual(self.act(self.other, pk, 'rm-approve').status_code, 403)
 

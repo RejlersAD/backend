@@ -33,6 +33,7 @@ from apps.payroll_engine.models import (
     PayrollRun as EnginePayrollRun, Payslip as EnginePayslip,
 )
 from apps.payroll_engine.catalog import Status as EngineStatus
+from apps.rbac.action_policy import module_action_allowed
 
 from .models import (
     PayrollValidationLog,
@@ -474,7 +475,9 @@ class EmployeeLeaveRecordViewSet(viewsets.ModelViewSet):
         # role — same flag, same reasoning, same fix LeaveRequestViewSet
         # already uses for the identical problem.
         mine_only = self.request.query_params.get('mine', '').lower() in ('true', '1', 'yes')
-        if _is_hr_manager(user) and not mine_only:
+        # A role name alone (for example a project 'manager') does not open every
+        # employee's balance: the Payroll module must be granted as well.
+        if not mine_only and _is_hr_manager(user) and module_action_allowed(user, 'payroll', 'read'):
             code = self.request.query_params.get('employee_code')
             if code:
                 qs = qs.filter(employee_code=code)
@@ -588,6 +591,11 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
         from .services.leave_approval import is_hr
         return is_hr(user)
 
+    def record_scoped_approval_allowed(self, request, module):
+        """The current reviewer decides this request without holding the Payroll module."""
+        from .services.leave_approval import can_review
+        return module == 'payroll' and can_review(self.get_object(), request.user)
+
     def get_object(self):
         # All mutating decisions acquire the leave row before the workflow row.
         obj = super().get_object()
@@ -611,7 +619,7 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='manager-options')
     def manager_options(self, request):
         from apps.hr_core.models import EmployeeMaster
-        from apps.rbac.approval_eligibility import approval_access
+        from apps.rbac.approval_eligibility import assigned_approval_access
         from .services.leave_approval import allows_manual_manager, manager_for_employee
         employee = EmployeeMaster.objects.filter(user=request.user).first()
         allowed = bool(employee and allows_manual_manager(employee) and not manager_for_employee(employee))
@@ -620,7 +628,7 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
             for manager in EmployeeMaster.objects.select_related('user').filter(
                 employment_status__in=['active', 'probation', 'notice_period'], user__is_active=True,
             ).exclude(pk=employee.pk).order_by('first_name', 'last_name'):
-                if approval_access(manager.user, 'payroll'):
+                if assigned_approval_access(manager.user, 'payroll'):
                     candidates.append({'id': str(manager.pk), 'name': manager.get_full_name(), 'department': manager.department})
         return Response({'manual_selection_required': allowed, 'results': candidates})
 
@@ -734,9 +742,9 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
         manager = None
         if data['leave_type'].code != 'FU':
             manager = require_manager(employee, data.get('selected_manager'))
-            from apps.rbac.approval_eligibility import approval_access
-            if not approval_access(manager.user, 'payroll'):
-                raise ValidationError({'selected_manager': 'The manager needs active payroll approval access.'})
+            from apps.rbac.approval_eligibility import assigned_approval_access
+            if not assigned_approval_access(manager.user, 'payroll'):
+                raise ValidationError({'selected_manager': 'This manager cannot approve leave at the moment: the RADAI account is inactive, or approving leave is blocked for it.'})
         elif data.get('selected_manager'):
             raise ValidationError({'selected_manager': 'Flex Utilization follows its own approval route.'})
         require_approval_route(employee, data['leave_type'])
@@ -1990,36 +1998,36 @@ class DailyWorkLogViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         from apps.hr_core.models import EmployeeMaster
         from .services.leave_approval import manager_for_employee
-        from apps.rbac.approval_eligibility import approval_access
+        from apps.rbac.approval_eligibility import assigned_approval_access
         role = serializer.validated_data.get('submitted_to_role') or 'reporting_manager'
         employee = EmployeeMaster.objects.filter(user=self.request.user).first()
         manager = manager_for_employee(employee, self.request.user.pk)
         if role != 'reporting_manager' or not manager or not manager.user_id or manager.user_id == self.request.user.pk:
             raise ValidationError({'submitted_to_role': 'Configure a designated reporting manager before submitting work approval.'})
-        if not approval_access(manager.user, 'payroll'):
-            raise ValidationError({'submitted_to_role': 'The assigned manager requires active payroll approval access.'})
+        if not assigned_approval_access(manager.user, 'payroll'):
+            raise ValidationError({'submitted_to_role': 'The assigned manager cannot approve work at the moment: the RADAI account is inactive, or approving is blocked for it.'})
         serializer.save(user=self.request.user, submitted_to_role=role)
 
     # ── Permission helper ──────────────────────────────────────────────────
     @staticmethod
     def _can_approve(request_user, log_obj):
         """
-        Returns True if request_user may approve/reject log_obj.
-        Rules (OR):
-          1. request_user.is_staff or is_superuser
-          2. request_user is the direct manager of log_obj.user
-             (UserProfile.manager FK points to a UserProfile; check if that
-              UserProfile.user == request_user)
+        True only for the current reporting manager of the person who logged the
+        work, while the log is pending. No Payroll module access is needed; an
+        explicit denial of payroll approval still wins.
         """
         from apps.hr_core.models import EmployeeMaster
         from .services.leave_approval import manager_for_employee
-        from apps.rbac.approval_eligibility import approval_access
-        if log_obj.approval_status != 'pending' or not approval_access(request_user, 'payroll'):
+        from apps.rbac.approval_eligibility import assigned_approval_access
+        if log_obj.approval_status != 'pending' or not assigned_approval_access(request_user, 'payroll'):
             return False
         if log_obj.submitted_to_role not in ('', 'reporting_manager') or log_obj.user_id == request_user.pk:
             return False
         manager = manager_for_employee(EmployeeMaster.objects.filter(user_id=log_obj.user_id).first(), log_obj.user_id)
         return bool(manager and manager.user_id == request_user.pk)
+
+    def record_scoped_approval_allowed(self, request, module):
+        return module == 'payroll' and self._can_approve(request.user, self.get_object())
 
     def get_object(self):
         instance = super().get_object()

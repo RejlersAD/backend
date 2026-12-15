@@ -2,7 +2,7 @@
 
 from apps.hr_core.models import EmployeeMaster
 from apps.rbac.models import UserRole
-from apps.rbac.approval_eligibility import approval_access, has_business_position
+from apps.rbac.approval_eligibility import approval_access, assigned_approval_access, has_business_position
 from apps.rbac.action_policy import module_action_allowed
 from django.contrib.auth import get_user_model
 
@@ -220,7 +220,8 @@ def can_start_offboarding_stage(user, stage, record=None):
 
 
 def can_decide_exit_project(record, user):
-    if not approval_access(user, 'hr_onboarding') or record.status in {'completed', 'cancelled', 'rejected'}:
+    # Decided by project assignment; the Onboarding module is not needed.
+    if not assigned_approval_access(user, 'hr_onboarding') or record.status in {'completed', 'cancelled', 'rejected'}:
         return False
     if record.project_manager_approval_status != 'pending' or record.user_id == user.pk:
         return False

@@ -6,7 +6,7 @@ from django.urls import path, include
 from apps.rbac.route_guard import secure_module_endpoints
 from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
-from apps.rbac.models import Role
+from apps.rbac.models import Module, Permission, Role, RoleModule, RolePermission
 from apps.hr_core.models import HRWorkflowDefinition, HRWorkflowStage
 from apps.procurement.tests.approval_fixtures import grant_approval, set_position
 from apps.hr_core.models import EmployeeMaster
@@ -30,6 +30,11 @@ class DepartmentEnhancementTests(TestCase):
         set_position(self.hr, 'HR Manager')
         role = Role.objects.create(code='hr_manager', name='HR manager')
         self.hr.rbac_profile.roles.add(role)
+        # HR roles read payroll as well as approve in it; only then is leave visible company-wide.
+        read, _ = Permission.objects.get_or_create(code='payroll.read', defaults={
+            'module': Module.objects.get(code='payroll'), 'name': 'Read payroll', 'action': 'read'})
+        RoleModule.objects.get_or_create(role=role, module=read.module)
+        RolePermission.objects.get_or_create(role=role, permission=read)
         self.manager_record = EmployeeMaster.objects.create(user=self.manager, join_date=date(2020, 1, 1),
             employee_number='M1', employee_code='M1', emp_code='M1', email=self.manager.email, first_name='Line', last_name='Manager')
         self.employee_record = EmployeeMaster.objects.create(user=self.employee, join_date=date(2020, 1, 1),

@@ -109,7 +109,7 @@ from .services.project_relationships import (
     resolve_project_relationship,
     save_project_relationship_exception,
 )
-from .services.governed_dashboard import build_dashboard, create_snapshot
+from .services.governed_dashboard import RECORD_MODULES, RECORD_SETS, build_dashboard, build_records, create_snapshot
 from apps.project_control.access import CommercialModulePermission
 
 
@@ -122,7 +122,24 @@ class ProcurementGovernanceViewSet(viewsets.ViewSet):
     @action(detail=False, methods=['get'], url_path='dashboard')
     def dashboard(self, request):
         try:
-            return Response(build_dashboard(request.user, request.query_params))
+            access = self._record_access(request)
+            return Response({**build_dashboard(request.user, request.query_params, access=access), 'access': access})
+        except ValueError as exc:
+            raise ValidationError({'detail': str(exc)}) from exc
+
+    @staticmethod
+    def _record_access(request):
+        from apps.rbac.action_policy import request_action_allowed
+        return {kind: request_action_allowed(request, module, 'read') for kind, module in RECORD_MODULES.items()}
+
+    @action(detail=False, methods=['get'], url_path='records')
+    def records(self, request):
+        """The documents behind one dashboard number, for people who may open them."""
+        kind = RECORD_SETS.get(request.query_params.get('set') or '', (None, None))[0]
+        if kind and not self._record_access(request)[kind]:
+            raise PermissionDenied('Your account does not have access to these records.')
+        try:
+            return Response(build_records(request.user, request.query_params))
         except ValueError as exc:
             raise ValidationError({'detail': str(exc)}) from exc
 
