@@ -28,6 +28,7 @@ from django.utils import timezone
 
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -131,7 +132,7 @@ class AIChampionViewSet(viewsets.ViewSet):
         # Admin gating for analytics actions
         admin_actions = {
             'leaderboard', 'current', 'history', 'cost_report',
-            'monthly_summary', 'export_csv', 'adoption_dashboard', 'monthly_award', 'workforce_adoption', 'outcomes', 'measurements', 'live_activity',
+            'monthly_summary', 'export_csv', 'adoption_dashboard', 'monthly_award', 'workforce_adoption', 'outcomes', 'measurements', 'live_activity', 'kpis', 'kpi_records', 'kpi_ask', 'radai_training',
         }
         if self.action == 'recompute' or (self.action == 'monthly_award' and self.request.method == 'POST'):
             return [IsAuthenticated(), IsSuperAdmin()]
@@ -204,6 +205,53 @@ class AIChampionViewSet(viewsets.ViewSet):
             return Response({'detail': 'Invalid reporting period or page.'}, status=400)
         return Response(measurement_report(days, organization_id, page, request.query_params.get('module', ''),
                         request.query_params.get('search', '')[:200], request.query_params.get('status', '')))
+
+    def _kpi_scope(self, request):
+        """Organization to report on; None means every organization."""
+        if IsSuperAdmin().has_permission(request, self):
+            return None
+        org = getattr(getattr(request.user, 'rbac_profile', None), 'organization_id', None)
+        if org is None:
+            raise PermissionDenied('An organization profile is required.')
+        return org
+
+    @action(detail=False, methods=['get'], url_path='kpis')
+    def kpis(self, request):
+        from .ai_kpi_service import KpiQuery, kpi_report
+        query = KpiQuery(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        from .ai_kpi_insights import ai_ready, kpi_forecasts
+        report = kpi_report(request.user, self._kpi_scope(request), query.validated_data['department'])
+        return Response({**report, 'forecast': kpi_forecasts(report), 'ai_available': ai_ready(request.user)})
+
+    @action(detail=False, methods=['post'], url_path='kpis/ask')
+    def kpi_ask(self, request):
+        from .ai_kpi_insights import AskInput, AskThrottle, ask_kpis, kpi_forecasts
+        from .ai_kpi_service import kpi_report
+        scope = self._kpi_scope(request)
+        form = AskInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        throttle = AskThrottle()
+        if not throttle.allow_request(request, self):
+            self.throttled(request, throttle.wait())
+        report = kpi_report(request.user, scope, form.validated_data['department'])
+        report['forecast'] = kpi_forecasts(report)
+        return Response(ask_kpis(report, form.validated_data['question'], request.user))
+
+    @action(detail=False, methods=['get'], url_path='kpis/records')
+    def kpi_records(self, request):
+        from .ai_kpi_service import RecordQuery, kpi_records
+        query = RecordQuery(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        return Response(kpi_records(request.user, self._kpi_scope(request), **query.validated_data))
+
+    @action(detail=False, methods=['post', 'patch'], url_path='training')
+    def radai_training(self, request):
+        from .ai_kpi_service import record_training, void_training
+        org = self._kpi_scope(request)
+        if request.method == 'POST':
+            return Response(record_training(request.data, request.user, org), status=201)
+        return Response(void_training(request.data, request.user, org))
 
     @action(detail=False, methods=['get'], url_path='live-activity')
     def live_activity(self, request):
