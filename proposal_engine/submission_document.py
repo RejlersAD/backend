@@ -1,0 +1,689 @@
+"""Submission layout: the whole technical proposal as one editable Word document, and its PDF
+converted from that same Word document.
+
+Used for submission-order tenders (`config['submission_form']`, e.g. a client's "Tenderer Data
+Requirement" list). ADNOC outlines keep the binder in `binder.py`.
+
+Three inputs stay separate:
+  * the Rejlers layout (`templates.submission_layout`): styles, page setup, header and footer, the
+    cover, the contents frame, the item divider and the "Upload the …" page, as prototypes marked
+    `{{prototype:name}}`, with `{{token}}` fields for proposal values. The same for every client;
+    a build stops when the file differs from its approved digest;
+  * tender data: the sections, their order, numbers and titles (the reviewed RFT reading);
+  * approved text: each section's blocks (`rich_blocks`), stored on the proposal version and
+    edited by reviewers.
+
+The contents page numbers are the pages where each item starts in the converted PDF: the document
+is composed with invisible page anchors, converted, measured and composed again until the numbers
+settle, then composed without anchors and converted once more; that PDF is the deliverable.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import re
+from pathlib import Path
+
+from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml.ns import qn
+from lxml import etree
+
+from .rich_blocks import (W_NS, block_elements, element_blocks, fill_blocks, is_rich, paragraph_element,
+                          plain_to_rich, w)
+
+ANCHOR = 'RADAIPG'
+TOKEN = re.compile(r'\{\{(\w+)\}\}')
+PROTOTYPE = re.compile(r'\{\{prototype:(\w+)\}\}')
+INSERT_FIELD = re.compile(r'\[Insert[^\]]*\]')
+PROTOTYPES = ('contents', 'divider', 'upload')
+EMU_PER_TWIP = 635
+IMAGE_DPI = 150
+ENCLOSED = '__enclosed__'   # an assigned document that names no "Upload the …" page, enclosed after the text
+SECTION_UPLOAD = '__section__'
+
+
+def field_settings(config):
+    """The fields the build fills itself (config `submission_fields`): the signatory's signature
+    (every build, from the stored signature), the company stamp and the signing date (only when
+    the proposal is finalized), and the client-form phrases that are open fields too."""
+    settings = config.get('submission_fields') or {}
+    phrases = [p for p in settings.get('open_phrases') or [] if isinstance(p, str) and p.strip()]
+    pattern = re.compile('|'.join([INSERT_FIELD.pattern] + [re.escape(p) for p in phrases]))
+    return {'signature': settings.get('signature'), 'stamp': settings.get('stamp'),
+            'issue_date': settings.get('issue_date'), 'signature_cm': float(settings.get('signature_cm') or 3.6),
+            'stamp_cm': float(settings.get('stamp_cm') or 2.8), 'pattern': pattern}
+
+
+def build_fills(config, facts):
+    """(text fills, picture fields, field pictures) for this build's stage."""
+    settings = field_settings(config)
+    texts, field_pictures = {}, {}
+    if settings['signature'] and facts.get('signature_image'):
+        field_pictures[settings['signature']] = (facts['signature_image'], settings['signature_cm'])
+    if facts.get('issue_stage') == 'final':
+        if settings['stamp'] and facts.get('stamp_image'):
+            field_pictures[settings['stamp']] = (facts['stamp_image'], settings['stamp_cm'])
+        if settings['issue_date'] and facts.get('date'):
+            texts[settings['issue_date']] = facts['date']
+    return texts, tuple(field_pictures), field_pictures
+
+
+class SubmissionLayoutError(ValueError):
+    pass
+
+
+def _text(element):
+    return ''.join(t.text or '' for t in element.iter(w('t')))
+
+
+def _norm(value):
+    return ' '.join(str(value or '').casefold().split())
+
+
+def _is_frame(element):
+    """A Rejlers frame (contents or divider): a table holding the two banner pictures."""
+    return element.tag == w('tbl') and len(list(element.iter(w('drawing')))) == 2
+
+
+# --- template derivation (run once, by an administrator, when the layout is approved) --------
+
+def derive_layout_template(reference, out, replacements):
+    """Build the layout template from an approved proposal: its styles, page setup, header,
+    footer and media, the cover, the first contents frame, the first item divider and the first
+    "Upload the …" page as prototypes; every other body element is removed. `replacements`
+    [(text, token)] turn the proposal's values into `{{token}}` fields (longest first). Returns the
+    template's remaining text, for the administrator to confirm no proposal text is left."""
+    document = Document(reference)
+    body = document.element.body
+    elements = [e for e in body if e.tag != w('sectPr')]
+    cover_end = next(i for i, e in enumerate(elements) if e.find(f'{w("pPr")}/{w("sectPr")}') is not None)
+    frames = [i for i, e in enumerate(elements) if _is_frame(e) and i > cover_end]
+    if len(frames) < 2:
+        raise SubmissionLayoutError('The reference needs a contents frame and at least one item divider.')
+    upload = next((i for i, e in enumerate(elements) if e.tag == w('p') and _text(e).startswith('Upload the ')), None)
+    if upload is None:
+        raise SubmissionLayoutError('The reference needs an "Upload the …" page.')
+
+    def marker(name):
+        p = etree.SubElement(body, w('p'))
+        etree.SubElement(etree.SubElement(p, w('r')), w('t')).text = '{{prototype:%s}}' % name
+        return p
+
+    keep = elements[:cover_end + 1]
+    contents = [copy.deepcopy(e) for e in elements[frames[0] - 1:frames[0] + 2]]
+    divider = [copy.deepcopy(e) for e in elements[frames[1] - 1:frames[1] + 2]]
+    upload_page = [copy.deepcopy(elements[upload - 1]), copy.deepcopy(elements[upload])]
+    sect = body.find(w('sectPr'))
+    for element in list(body):
+        if element is not sect and element not in keep:
+            body.remove(element)
+    for name, group in (('contents', contents), ('divider', divider), ('upload', upload_page)):
+        sect.addprevious(marker(name))
+        for element in group:
+            sect.addprevious(element)
+    sect.addprevious(marker('end'))
+
+    # Contents: the title paragraph and one numbered entry (number, title, page) as the row model.
+    frame = contents[1]
+    cell = frame.findall(w('tr'))[1].find(w('tc'))
+    entries = [p for p in cell.findall(w('p')) if p.find(f'{w("pPr")}/{w("tabs")}') is not None]
+    model = next(p for p in entries if len(p.findall(w('r'))) >= 3 and _text(p.findall(w('r'))[0]).strip())
+    for p in entries:
+        if p is not model:
+            cell.remove(p)
+    texts = model.findall(f'{w("r")}/{w("t")}')
+    texts[0].text, texts[1].text, texts[2].text = '{{toc_number}}', '{{toc_title}}', '{{toc_page}}'
+    title = next(p for p in divider[1].findall(w('tr'))[1].iter(w('p')) if _text(p).strip())
+    _set_single_text(title, '{{divider_title}}')
+    heading, line = upload_page
+    _set_single_text(heading, '{{upload_heading}}')
+    _set_single_text(line, 'Upload the {{upload_document}}')
+
+    parts = [document.element] + [rel.target_part.element for rel in document.part.rels.values()
+                                  if rel.reltype in (RT.HEADER, RT.FOOTER)]
+    ordered = sorted(replacements, key=lambda pair: -len(pair[0]))
+    for root in parts:
+        for node in root.iter(w('t')):
+            for old, new in ordered:
+                if old and node.text and old in node.text:
+                    node.text = node.text.replace(old, new)
+    core = document.core_properties
+    core.title = core.subject = core.keywords = core.comments = core.category = ''
+    document.save(out)
+    return '\n'.join(_text(root) for root in parts)
+
+
+def _set_single_text(paragraph, text):
+    runs = paragraph.findall(f'.//{w("r")}')
+    for run in runs[1:]:
+        run.getparent().remove(run)
+    for node in runs[0].findall(w('t'))[1:]:
+        runs[0].remove(node)
+    for node in runs[0]:
+        if etree.QName(node).localname in ('tab', 'br', 'lastRenderedPageBreak'):
+            runs[0].remove(node)
+    node = runs[0].find(w('t'))
+    if node is None:
+        node = etree.SubElement(runs[0], w('t'))
+    node.text = text
+
+
+# --- composing ------------------------------------------------------------------------------
+
+def _fill(root, values):
+    for node in root.iter(w('t')):
+        if node.text and '{{' in node.text:
+            node.text = TOKEN.sub(lambda m: str(values.get(m[1], m[0])), node.text)
+
+
+def _prototypes(body):
+    found, current = {}, None
+    for element in list(body):
+        if element.tag == w('p') and (match := PROTOTYPE.fullmatch(_text(element).strip())):
+            current = match[1] if match[1] != 'end' else None
+            body.remove(element)
+            if current:
+                found[current] = []
+            continue
+        if current:
+            found[current].append(element)
+            body.remove(element)
+    missing = set(PROTOTYPES) - set(found)
+    if missing:
+        raise SubmissionLayoutError(f"The layout template lacks the {', '.join(sorted(missing))} prototype.")
+    return found
+
+
+def _anchor(paragraph, index):
+    """An invisible marker at the start of a paragraph: 1 pt white text the PDF reader finds."""
+    run = etree.Element(w('r'))
+    rpr = etree.SubElement(run, w('rPr'))
+    etree.SubElement(rpr, w('color')).set(w('val'), 'FFFFFF')
+    etree.SubElement(rpr, w('sz')).set(w('val'), '2')
+    etree.SubElement(run, w('t')).text = f'{ANCHOR}{index:05d}'
+    ppr = paragraph.find(w('pPr'))
+    (ppr.addnext if ppr is not None else lambda r: paragraph.insert(0, r))(run)
+
+
+def _first_paragraph(elements):
+    for element in elements:
+        if element.tag == w('p'):
+            return element
+        found = next(element.iter(w('p')), None)
+        if found is not None:
+            return found
+    return None
+
+
+class _Images:
+    """Uploaded documents as page pictures in the Word file (scans keep their own look)."""
+
+    def __init__(self, document, text_width, text_height):
+        self.document, self.width, self.height = document, text_width, text_height
+
+    def elements(self, pictures, break_first=False):
+        out = []
+        for index, path in enumerate(pictures):
+            import pymupdf
+
+            with pymupdf.open(str(path)) as image:
+                ratio = image[0].rect.height / image[0].rect.width
+            width = self.width
+            height = int(width * ratio)
+            if height > self.height:
+                height, width = self.height, int(self.height / ratio)
+            inline = self.document.part.new_pic_inline(str(path), width, height)
+            p = etree.Element(w('p'))
+            ppr = etree.SubElement(p, w('pPr'))
+            if index or break_first:
+                etree.SubElement(ppr, w('pageBreakBefore'))
+            etree.SubElement(ppr, w('spacing')).set(w('after'), '0')
+            etree.SubElement(ppr, w('jc')).set(w('val'), 'center')
+            run = etree.SubElement(p, w('r'))
+            etree.SubElement(run, w('drawing')).append(inline)
+            out.append(p)
+        return out
+
+
+def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, field_pictures=None):
+    """Write the proposal Word file. `entries` (in order): {'key', 'kind': 'letter' | 'contents' |
+    'section', 'divider': title or None, 'blocks': rich blocks, 'rows': [(number, title, page)]
+    for the contents}. `pictures` maps a normalised document title → page images of the upload
+    that replaces its "Upload the …" line; `field_pictures` maps a field ("[Insert … signature]")
+    → (image path, width in cm) for picture runs made by `fill_blocks`. Returns {anchor index: entry key}."""
+    document = Document(layout_path)
+    body = document.element.body
+    protos = _prototypes(body)
+    sect = body.find(w('sectPr'))
+    page_w = int(sect.find(w('pgSz')).get(w('w')))
+    page_h = int(sect.find(w('pgSz')).get(w('h')))
+    margin = sect.find(w('pgMar'))
+    text_w = (page_w - int(margin.get(w('left'))) - int(margin.get(w('right')))) * EMU_PER_TWIP
+    text_h = (page_h - int(margin.get(w('top'))) - int(margin.get(w('bottom'))) - 1700) * EMU_PER_TWIP
+    images = _Images(document, text_w, text_h)
+    pictures = pictures or {}
+    anchor_keys = {}
+
+    def upload_writer(block):
+        found = pictures.get(_norm(block['title']))
+        return images.elements(found, break_first=block['title'].startswith(ENCLOSED)) if found else None
+
+    def picture_writer(field):
+        found = (field_pictures or {}).get(field)
+        if not found:
+            return None
+        from PIL import Image
+
+        path, width_cm = found
+        with Image.open(path) as image:
+            ratio = image.height / image.width
+        width = int(width_cm * 360000)
+        drawing = etree.Element(w('drawing'))
+        drawing.append(document.part.new_pic_inline(str(path), width, int(width * ratio)))
+        return drawing
+
+    for entry in entries:
+        group = []
+        if entry['kind'] == 'contents':
+            group = [copy.deepcopy(e) for e in protos['contents']]
+            cell = group[1].findall(w('tr'))[1].find(w('tc'))
+            model = next(p for p in cell.findall(w('p')) if '{{toc_title}}' in _text(p))
+            for number, title, page in entry['rows']:
+                row = copy.deepcopy(model)
+                _fill(row, {'toc_number': number, 'toc_title': title, 'toc_page': page})
+                if not number:   # an entry without a number (the covering letter) starts at the tab
+                    first = row.find(f'{w("r")}/{w("t")}')
+                    first.getparent().remove(first)
+                model.addprevious(row)
+            cell.remove(model)
+            target = _first_paragraph([group[1]])
+        else:
+            if entry.get('divider'):
+                group = [copy.deepcopy(e) for e in protos['divider']]
+                _fill(group[1], {'divider_title': entry['divider']})
+            content = block_elements(entry['blocks'], upload_writer, picture_writer)
+            target = (next(p for p in group[1].iter(w('p')) if _text(p).strip()) if entry.get('divider')
+                      else _first_paragraph(content))
+            group += content
+        if anchors and target is not None:
+            index = len(anchor_keys)
+            anchor_keys[index] = entry['key']
+            _anchor(target, index)
+        for element in group:
+            sect.addprevious(element)
+    for root in [body] + [rel.target_part.element for rel in document.part.rels.values()
+                          if rel.reltype in (RT.HEADER, RT.FOOTER)]:
+        _fill(root, values)
+    document.core_properties.title = values.get('document_title', '')
+    document.save(out)
+    return anchor_keys
+
+
+def upload_page(protos_path, heading, document_title):
+    """The layout's "Upload the …" page as rich blocks (a heading and the upload line)."""
+    layout = Document(protos_path)
+    protos = _prototypes(layout.element.body)
+    heading_el, line_el = (copy.deepcopy(e) for e in protos['upload'])
+    _fill(heading_el, {'upload_heading': heading})
+    _fill(line_el, {'upload_document': document_title})
+    return element_blocks([heading_el, line_el])
+
+
+def anchor_pages(pdf_path):
+    import pymupdf
+
+    pages = {}
+    with pymupdf.open(str(pdf_path)) as pdf:
+        for number, page in enumerate(pdf, 1):
+            # The marker runs into the paragraph's first word ("RADAIPG00005Confidentiality").
+            for match in re.finditer(ANCHOR + r'(\d{5})', page.get_text()):
+                pages.setdefault(int(match[1]), number)
+        count = len(pdf)
+    return pages, count
+
+
+# --- the build ------------------------------------------------------------------------------
+
+def layout_path(config):
+    return Path(config['templates']['submission_layout'])
+
+
+def verify_layout(config):
+    path = layout_path(config)
+    expected = (config['templates'].get('approved_sha256') or {}).get('submission_layout')
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if expected != actual:
+        from .authored import TemplateChanged
+
+        raise TemplateChanged(f'The Rejlers submission layout ({path.name}) differs from the approved template.')
+
+
+def _upload_titles(blocks):
+    for block in blocks:
+        if block['type'] == 'upload':
+            yield block['title']
+        elif block['type'] == 'table':
+            for row in block['rich']['rows']:
+                for cell in row['cells']:
+                    yield from _upload_titles(cell['blocks'])
+
+
+def _block_texts(blocks):
+    for block in blocks:
+        if block['type'] == 'table':
+            for row in block['rich']['rows']:
+                for cell in row['cells']:
+                    yield from _block_texts(cell['blocks'])
+        else:
+            yield block.get('text') or ''
+
+
+def page_pictures(path, converter, directory):
+    """Page images of an uploaded document (PDF, Word or picture)."""
+    import pymupdf
+
+    path = Path(path)
+    if path.suffix.lower() in ('.png', '.jpg', '.jpeg'):
+        return [path]
+    source = path if path.suffix.lower() == '.pdf' else Path(converter.to_pdf(path))
+    directory.mkdir(parents=True, exist_ok=True)
+    out = []
+    with pymupdf.open(str(source)) as pdf:
+        for number, page in enumerate(pdf, 1):
+            target = directory / f'{hashlib.sha256(str(path).encode()).hexdigest()[:10]}-{number:03d}.png'
+            page.get_pixmap(dpi=IMAGE_DPI).save(str(target))
+            out.append(target)
+    return out
+
+
+STOP_WORDS = {'the', 'of', 'and', 'for', 'a', 'an', 'in', 'to', 'or', 'pdf', 'docx', 'copy', 'signed', 'rejlers'}
+
+
+def _words(value):
+    return {word for word in re.findall(r'[a-z0-9]+', str(value).casefold()) if word not in STOP_WORDS}
+
+
+def _same_document(title, name):
+    """An uploaded file named after the document it provides ("Tax Card 2026.pdf" → "Tax Card")."""
+    wanted, have = _words(title), _words(Path(str(name)).stem)
+    return bool(wanted) and len(wanted & have) / len(wanted) >= 0.6
+
+
+def _upload_only(blocks):
+    """True when a section prints nothing but its heading and one "Upload the …" page."""
+    texts = [b.get('text') for b in blocks if b['type'] == 'paragraph' and (b.get('text') or '').strip()]
+    return all(b['type'] != 'table' for b in blocks) and len(texts) <= 1
+
+
+def _already_printed(path, approved_text, converter):
+    """True when the approved text already holds this document (its first-page lines appear in it)."""
+    import pymupdf
+
+    path = Path(path)
+    try:
+        source = path if path.suffix.lower() == '.pdf' else Path(converter.to_pdf(path))
+        with pymupdf.open(str(source)) as pdf:
+            lines = [' '.join(line.split()) for page in list(pdf)[:2] for line in page.get_text().splitlines()]
+    except Exception:
+        return False
+    lines = [line for line in lines if len(line) >= 25][:20]
+    if len(lines) < 3:
+        return False
+    return sum(1 for line in lines if _norm(line) in approved_text) >= max(3, len(lines) // 2)
+
+
+def tokens(config, facts, status):
+    title = facts.get('tender_title') or ''
+    date = facts.get('date') or ''
+    day = re.match(r'(\d{1,2})\s+(.+)', date)
+    if day:
+        number = int(day[1])
+        suffix = 'th' if 10 <= number % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(number % 10, 'th')
+        cover_date = f'{number}{suffix} {day[2].upper()}'   # as the cover prints it: "15th DECEMBER 2026"
+    else:
+        cover_date = date.upper()
+    return {'quote_ref': facts.get('quote_ref') or '', 'date': date, 'status': status,
+            'tender_title_upper': title.upper(), 'tender_reference': facts.get('tender_reference') or
+            facts.get('rft_number') or '', 'cover_status': f'{status.upper()}, {cover_date}',
+            'client_upper': str(facts.get('client') or '').upper(),
+            'document_title': f"{facts.get('quote_ref') or ''} Technical Proposal".strip()}
+
+
+def render_submission(config, facts, sections, converter, workdir, attachments=None, evidence_manifest=None,
+                      tender_forms=None, findings=None):
+    """The submission proposal: Word file, PDF from it, page ranges, missing documents and open
+    fields. Never stops for a missing document: its "Upload the …" page is printed."""
+    from .authored import section_label
+    from .client_content import validate_outputs
+
+    verify_layout(config)
+    layout = layout_path(config)
+    workdir = Path(workdir)
+    findings = list(findings or [])
+    status = facts.get('status') or 'Draft'
+    values = tokens(config, facts, status)
+    by_key = {section['key']: section for section in config['sections']}
+    generated = {}   # pages drafted from the template here (the letter without approved text)
+    fill_texts, fill_pictures, field_pictures = build_fills(config, facts)
+    field_pattern = field_settings(config)['pattern']
+
+    def blocks_of(section):
+        content = sections.get(section['key']) or {}
+        blocks = content.get('blocks') or []
+        if content.get('approved') is not None and not blocks:
+            return []   # approved text prints this sub-item inside its parent's text
+        if blocks and is_rich(blocks):
+            return blocks
+        if section['kind'] == 'letter' and not blocks:
+            from .authored import letter_blocks
+
+            blocks = generated[section['key']] = letter_blocks(config, facts)
+        if blocks:
+            return plain_to_rich(blocks)
+        if section['kind'] in ('divider', 'toc', 'cover') or (section.get('rft') or {}).get('applicability'):
+            return []
+        owners = [o for o in section.get('shared_from') or [] if (sections.get(o) or {}).get('blocks')]
+        if owners:   # printed in full at both items
+            return [b for owner in owners for b in blocks_of(by_key[owner])]
+        documents = section.get('evidence') or [section['title']]
+        heading = section_label(section)
+        out = []
+        for index, document in enumerate(documents):
+            page = upload_page(layout, heading, re.sub(r'^(?:[A-Z]\.|Signed copy:|Evidence:)\s*', '', document))
+            out += page if index == 0 else page[1:]
+        return out
+
+    entries, printed = [], {}
+    for section in config['sections']:
+        key, kind = section['key'], section['kind']
+        if kind == 'cover':
+            from .authored import cover_blocks
+
+            generated[key] = cover_blocks(facts)   # the review screen's record of the designed cover
+            continue
+        if kind == 'toc':
+            entries.append({'key': key, 'kind': 'contents', 'rows': []})
+            continue
+        blocks = blocks_of(section)
+        approved = (sections.get(key) or {}).get('approved') or {}
+        divider = approved['divider'] if 'divider' in approved else (
+            section_label(section) if section.get('number') and kind != 'letter' else None)
+        if not blocks and not divider:
+            continue
+        blocks = fill_blocks(list(blocks), fill_texts, fill_pictures)   # a copy: stored text keeps its fields
+        printed[key] = blocks
+        entries.append({'key': key, 'kind': 'letter' if kind == 'letter' else 'section', 'divider': divider,
+                        'blocks': blocks})
+
+    # Uploads replace their "Upload the …" line wherever the same document is asked for.
+    pictures, replaced_sections = {}, set()
+    for key, files in (attachments or {}).items():
+        titles = list(dict.fromkeys(_upload_titles(printed.get(key) or [])))
+        records = (evidence_manifest or {}).get(key) or []
+        section = by_key.get(key) or {}
+        if section.get('evidence_mode') == 'replace' and files and key in printed:
+            images = [p for f in files for p in page_pictures(f, converter, workdir / 'uploads')]
+            title = f'__section__{key}'
+            pictures[title] = images
+            printed[key][:] = [{'type': 'upload', 'title': title, 'text': '', 'rich': {'ppr': None, 'runs': []}}]
+            replaced_sections.add(key)
+            continue
+        approved_text = _norm(' '.join(_block_texts(printed.get(key) or [])))
+        for index, path in enumerate(files):
+            record = records[index] if index < len(records) else {}
+            label = record.get('name') or Path(path).name
+            if _already_printed(path, approved_text, converter):
+                findings.append(('INFO', 'EVIDENCE_PRINTED_AS_TEXT',
+                                 f"{section.get('number') or ''} {section.get('title', key)}: {label} is already printed "
+                                 f"in the approved text; it does not replace an \"Upload the …\" page."))
+                continue
+            open_titles = [t for t in titles if _norm(t) not in pictures]
+            title = next((t for t in open_titles if _same_document(t, label)), None)
+            if title is None and len(titles) == 1 and open_titles and _upload_only(printed.get(key) or []):
+                title = open_titles[0]   # the section is one heading and one "Upload the …" page
+            if title is None:
+                if key not in printed:
+                    findings.append(('WARN', 'EVIDENCE_NOT_PLACED',
+                                     f"{section.get('number') or ''} {section.get('title', key)}: {label} has no "
+                                     f"printed section to go in."))
+                    continue
+                # Assigned to this section but naming none of its "Upload the …" pages: enclosed
+                # after the section's text; the "Upload the …" pages stay until their documents come.
+                title = f'{ENCLOSED}{key}:{index}'
+                printed[key].append({'type': 'upload', 'title': title, 'text': '', 'rich': {'ppr': None, 'runs': []}})
+                findings.append(('INFO', 'EVIDENCE_ENCLOSED',
+                                 f"{section.get('number') or ''} {section.get('title', key)}: {label} is enclosed "
+                                 f"after the text; the \"Upload the …\" pages ({'; '.join(titles) or 'none'}) stay open."))
+            pictures.setdefault(_norm(title), []).extend(page_pictures(path, converter, workdir / 'uploads'))
+
+    contents_rows = {}
+    pdf_path, docx_path = workdir / 'proposal.pdf', workdir / 'proposal.docx'
+    work_docx = workdir / 'proposal-paging.docx'
+    pages = {}
+    for attempt in range(4):
+        for entry in entries:
+            if entry['kind'] == 'contents':
+                entry['rows'] = [(str(by_key[e['key']].get('number') or ''), by_key[e['key']]['title'],
+                                  str(contents_rows.get(e['key'], 0)))
+                                 for e in entries if e['kind'] == 'letter' or (
+                                     e['kind'] == 'section' and by_key[e['key']].get('number')
+                                     and not by_key[e['key']].get('parent'))]
+        keys = compose(layout, values, entries, work_docx, anchors=True, pictures=pictures,
+                       field_pictures=field_pictures)
+        found, _ = anchor_pages(converter.to_pdf(work_docx))
+        if set(found) != set(keys):
+            raise SubmissionLayoutError(f'Page anchors missing in the converted proposal ({len(found)}/{len(keys)}).')
+        pages = {keys[index]: found[index] for index in sorted(found)}
+        if pages == contents_rows:
+            break
+        contents_rows = pages
+    else:
+        raise SubmissionLayoutError('The contents page numbers did not settle.')
+    compose(layout, values, entries, docx_path, anchors=False, pictures=pictures, field_pictures=field_pictures)
+    pdf_path.write_bytes(Path(converter.to_pdf(docx_path)).read_bytes())
+
+    import pymupdf
+
+    with pymupdf.open(str(pdf_path)) as pdf:
+        count = len(pdf)
+        for entry in entries:
+            page = pages.get(entry['key'])
+            if entry.get('divider') and page and _norm(entry['divider']) not in _norm(pdf[page - 1].get_text()):
+                findings.append(('ERROR', 'TOC_PAGE_REFERENCE_UNVERIFIED',
+                                 f"{entry['divider']}: expected its divider on page {page}."))
+    ordered = list(pages.items())   # document order
+    # A section runs to the page before the next section starts; two sections starting on one page
+    # (sub-items under headings) share that page.
+    section_pages = {key: [start, max(start, ordered[i + 1][1] - 1) if i + 1 < len(ordered) else count]
+                     for i, (key, start) in enumerate(ordered)}
+    section_pages['cover'] = [1, 1]
+    page_map = [{'page': page, 'section': key, 'component': 'generated:contents' if by_key[key]['kind'] == 'toc'
+                 else 'generated', 'source': 'generated', 'source_page': page - start + 1,
+                 'experience_evidence': False, 'editable': True}
+                for key, (start, end) in section_pages.items() for page in range(start, end + 1)]
+
+    # Missing documents: every "Upload the …" document still printed, counted once.
+    missing, seen = [], {}
+    for key, blocks in printed.items():
+        section = by_key[key]
+        for title in _upload_titles(blocks):
+            if _norm(title) in pictures or title.startswith((SECTION_UPLOAD, ENCLOSED)):
+                continue
+            entry = seen.get(_norm(title))
+            if entry is None:
+                entry = seen[_norm(title)] = {
+                    'key': key, 'number': str(section.get('number') or ''), 'title': title,
+                    'reason': 'an "Upload the …" page is printed in its place', 'evidence': [title],
+                    'enclosed': [], 'interview': bool(section.get('interview')), 'items': [],
+                    'blocking': section.get('blocking') or 'Mandatory tender submission (all items are mandatory).'}
+                missing.append(entry)
+            entry['items'].append(str(section.get('number') or section['title']))
+    open_fields = []
+    for key, blocks in printed.items():
+        if key in replaced_sections:
+            continue
+        section = by_key[key]
+        for text in _block_texts(blocks):
+            for field in field_pattern.findall(text):
+                open_fields.append({'key': key, 'number': str(section.get('number') or ''),
+                                    'section': section['title'], 'field': field})
+    for entry in missing:
+        findings.append(('ERROR', 'REQUIRED_SECTION_MISSING',
+                         f"{entry['title']}: required by the tender (item {', '.join(entry['items'])}); "
+                         f"{entry['reason']}; blocks publication."))
+    for field in open_fields:
+        findings.append(('ERROR', 'UNRESOLVED_PROPOSAL_FIELD',
+                         f"{field['number']} {field['section']}: {field['field']} is still open; blocks publication."))
+    settings = field_settings(config)
+    if settings['signature'] and not facts.get('signature_image') and any(
+            f['field'] == settings['signature'] for f in open_fields):
+        findings.append(('ERROR', 'SIGNATURE_NOT_STORED',
+                         f"No signature is stored for {config['company'].get('signatory') or 'the signatory'}: the "
+                         f"{settings['signature']} fields stay open; blocks publication."))
+    validate_outputs(pdf_path, docx_path, page_map, config, facts, findings)
+    originals = [(f"{by_key[key].get('number') or ''} {by_key[key]['title']}".strip(), Path(path).read_bytes())
+                 for key, paths in (tender_forms or {}).items() if key in by_key for path in paths]
+    signed, open_forms = sign_original_forms(config, facts, originals)
+    for name, reason in open_forms:
+        findings.append(('ERROR', 'CLIENT_FORM_OPEN', f'{name}: {reason}; blocks publication.'))
+    return {'pdf': pdf_path, 'docx': docx_path, 'section_pages': section_pages, 'findings': findings,
+            'generated': generated, 'layout': {}, 'evidence_pages': {}, 'excluded_evidence': {}, 'filled': {},
+            'missing': missing, 'open_fields': open_fields, 'original_forms': originals, 'signed_forms': signed,
+            'open_forms': [{'form': name, 'reason': reason} for name, reason in open_forms], 'page_count': count}
+
+
+def _client_names(facts):
+    client = str(facts.get('client') or facts.get('company_name') or '').strip()
+    names = [client] + re.findall(r'\(([A-Z][A-Za-z&]{2,})\)', client)
+    if '(' in client:
+        names.append(client.split('(')[0].strip())
+    return [n for n in dict.fromkeys(names) if len(n) >= 3]
+
+
+def sign_original_forms(config, facts, originals):
+    """Signed copies of the client's forms ([(name, bytes)]) and the forms still open [(name, reason)].
+    A form without signature lines needs no signature; the client's own lines stay blank."""
+    from .form_signing import sign_copy
+
+    company = config.get('company') or {}
+    title = company.get('signatory_title') or []
+    position = ', '.join(title) if isinstance(title, list) else str(title)
+    final = facts.get('issue_stage') == 'final'
+    signed, open_forms = [], []
+    for name, data in originals:
+        if not facts.get('signature_image'):
+            # Without the stored signature nothing is placed; a form with a signature line stays open.
+            _, report = sign_copy(data, signature=None, clients=_client_names(facts), dry_run=True)
+            if report['signed'] or report['unassigned']:
+                open_forms.append((name, 'no stored signature to place on the copy'))
+            continue
+        copy_bytes, report = sign_copy(
+            data, signature=facts['signature_image'], clients=_client_names(facts),
+            name=company.get('signatory') or '', position=position,
+            stamp=facts.get('stamp_image') if final else None, date=facts.get('date') if final else None)
+        if report['unassigned']:
+            open_forms.append((name, f"{report['unassigned']} signature line(s) could not be assigned to a party"))
+        if report['signed']:
+            signed.append((name, copy_bytes))
+    return signed, open_forms

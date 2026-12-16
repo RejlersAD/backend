@@ -817,6 +817,22 @@ SCHEDULE_ITEMS = (
     'Work-package engineering phases (per scope)', 'Internal discipline checks and inter-discipline reviews',
     'COMPANY review periods and comment incorporation', 'HAZID / HAZOP and other workshops, where applicable',
     'Final study / FEED dossiers and EPC tender packages', 'Close-out')
+# A non-ADNOC call-off drafting tender (as-built drafting): the approved workflow
+# (user, 15 Dec 2026) per Contract Release Order; no study, FEED, EPC or HAZID/HAZOP rows.
+CALL_OFF_SCHEDULE_ITEMS = (
+    'Contract Release Order (CRO) received and kick-off', 'Redline validation and existing-data review',
+    'Site verification, where required', 'Drafting / CAD conversion / modelling',
+    'Two-stage internal check', 'Rev A issue to COMPANY', 'COMPANY review (15 working days) and comment incorporation',
+    'As-built issue and drawing index update')
+
+
+def _client_neutral(text, facts):
+    """Standard company text names ADNOC for ADNOC tenders; for another client it reads COMPANY."""
+    from proposal_engine.authored import adnoc_tender
+
+    if adnoc_tender(facts or {}):
+        return text
+    return re.sub(r'\bADNOC\s*/\s*COMPANY\b|\bADNOC\b', 'COMPANY', text)
 
 
 def _generated(text, citations=()):
@@ -870,10 +886,14 @@ def bid_input_part(part, pool, facts):
             else:
                 cited.add(planning[0]['id'])
                 blocks.append({'type': 'paragraph', 'text': planning[0]['text'], 'citations': [planning[0]['id']]})
+        from proposal_engine.authored import adnoc_tender
+
+        call_off = (facts or {}).get('_submission_form') and not adnoc_tender(facts)
+        items = CALL_OFF_SCHEDULE_ITEMS if call_off else SCHEDULE_ITEMS
         blocks.append(_generated('Rejlers will issue a Level 2 / Level 3 work schedule in Primavera P6, resource '
                                  'loaded per work package, covering the following activities and milestones:'))
         blocks.append({'type': 'table', 'columns': ['Activity / milestone', 'Planned start', 'Planned finish'],
-                       'rows': [[item, '[Insert date]', '[Insert date]'] for item in SCHEDULE_ITEMS],
+                       'rows': [[item, '[Insert date]', '[Insert date]'] for item in items],
                        'citations': [], 'source': 'generated'})
         return blocks, cited, findings_
     if part.get('rft_row'):
@@ -892,7 +912,9 @@ def applicability_part(part, pool, facts):
     number, title = row['number'], row['title']
     instruction, applicability = row.get('instructions') or '', row.get('applicability') or ''
     citations = _fact_citations(pool, instruction if len(instruction) > 12 else row.get('source_title') or title)
-    where = f'Section {number} of the Technical Bid structure in Appendix 4 of RFT {rft}'
+    # A submission-order tender (QAPCO) names its own table; ADNOC rows keep the Appendix 4 wording.
+    where = (f"Item {number} of the {row['outline_name']} of RFQ {rft}" if row.get('outline_name')
+             else f'Section {number} of the Technical Bid structure in Appendix 4 of RFT {rft}')
     if _NOT_APPLICABLE.match(instruction):
         basis = f' ("{applicability}")' if applicability else ''
         blocks = [_generated(f'Not applicable. Basis: {where} marks this section{basis} as "{instruction}" for this '
@@ -900,7 +922,9 @@ def applicability_part(part, pool, facts):
         return blocks, set(citations), []
     blocks = [_generated(f'{where} requires the following' + (f' ({applicability.lower()})' if applicability else '')
                          + f': "{instruction}"', citations)]
-    if applicability:
+    if row.get('position'):
+        position = row['position']
+    elif applicability:
         position = (f"[Insert Rejlers' position on {title}: the details and supporting documents the RFT requires, "
                     f'or the statement that this section does not apply to Rejlers and the basis]')
     else:
@@ -950,6 +974,10 @@ def draft_part_deterministic(part, pool, standard, facts, config):
             facts.setdefault('_scope_packages', ({'status': 'completed', 'register': True}, packages))
     elif part.get('standard'):
         blocks, cited = _standard_part(part, standard, pool, det, quote_requirements=not config.get('rft_driven'))
+        if config.get('submission_form'):
+            for block in blocks:
+                if block.get('type') == 'paragraph':
+                    block['text'] = _client_neutral(block['text'], facts)
         extra = [] if blocks else [finding('WARN', 'TENDER_CLAUSE_NOT_FOUND', f'{label}: no approved standard text')]
         if not blocks:
             blocks = [placeholder(label.lower())]

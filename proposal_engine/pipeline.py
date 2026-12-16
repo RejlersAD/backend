@@ -254,6 +254,8 @@ def consistency_findings(results, out_root, old, new):
 
     quote = re.sub(r'\D', '', new.get('quote_ref') or '')
     previous = re.sub(r'\D', '', old.get('quote_ref') or '')
+    own = {f'Q-{quote}', f'Q-{previous}'} | ({f"Q-{re.sub(r'[^0-9]', '', new['display_reference'])}"}
+                                               if new.get('display_reference') else set())
     rft, old_rft = str(new.get('rft_number') or ''), str(old.get('rft_number') or '')
     found = []
     for result in results:
@@ -264,7 +266,7 @@ def consistency_findings(results, out_root, old, new):
                              if '(hidden)' not in location)
         except Exception:
             continue
-        others = sorted({f'Q-{m}' for m in QUOTE_REFERENCE.findall(text)} - {f'Q-{quote}', f'Q-{previous}'}) if quote else []
+        others = sorted({f'Q-{m}' for m in QUOTE_REFERENCE.findall(text)} - own) if quote else []
         tenders = sorted(set(RFT_REFERENCE.findall(text)) - {rft, old_rft}) if rft else []
         if others or tenders:
             found.append(('ERROR', 'IDENTIFICATION_INCONSISTENT',

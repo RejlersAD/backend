@@ -1048,6 +1048,25 @@ def validate_section_blocks(original, edited, generated=False):
         raise ValidationError({'blocks': f'Provide between 1 and {MAX_EDIT_BLOCKS} blocks.'})
     blocks = []
     for position, block in enumerate(edited, 1):
+        if isinstance(block, dict) and isinstance(block.get('rich'), dict):
+            # Approved text kept with its Word formatting (proposal_engine.rich_blocks): the
+            # reviewer edits its text; the paragraph and table formatting stays.
+            from proposal_engine.rich_blocks import RichBlockError, validate_block
+
+            try:
+                record = validate_block({k: v for k, v in block.items() if k not in ('citations', 'source')})
+            except RichBlockError as error:
+                raise ValidationError({'blocks': f'Block {position}: {error}'}) from None
+            ref = record.pop('ref', None)
+            source = original[ref] if isinstance(ref, int) and 0 <= ref < len(original) else None
+            if source is not None and source.get('type') == record['type']:
+                record['citations'] = list(source.get('citations') or [])
+                if source.get('source'):
+                    record['source'] = source['source']
+            else:
+                record['citations'], record['source'] = [], 'reviewer'
+            blocks.append(record)
+            continue
         if not isinstance(block, dict) or block.get('type') not in ('part', 'heading', 'paragraph', 'bullets', 'table',
                                                                     'figure'):
             raise ValidationError({'blocks': f'Block {position} has an unsupported type.'})
@@ -1162,7 +1181,8 @@ def validate_section_blocks(original, edited, generated=False):
             else:
                 record['citations'], record['source'] = [], 'reviewer'
         blocks.append(record)
-    blank = lambda item: item['type'] == 'paragraph' and not item['text']  # noqa: E731
+    # An empty paragraph of approved (rich) text is layout (a page break, spacing) and stays.
+    blank = lambda item: item['type'] == 'paragraph' and not item['text'] and 'rich' not in item  # noqa: E731
     while blocks and blank(blocks[0]):
         blocks.pop(0)
     while blocks and blank(blocks[-1]):

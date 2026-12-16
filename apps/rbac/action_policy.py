@@ -331,9 +331,13 @@ def operation_action(request, view):
                              'technical_proposal_workspace_evidence_remove': 'update',
                              'technical_proposal_workspace_evidence_include': 'update',
                              'technical_proposal_workspace_section_content': 'update',
-                             'technical_proposal_workspace_layout': 'update'}
+                             'technical_proposal_workspace_layout': 'update',
+                             # The people picker serves only those who fill fields (Employee
+                             # Master Data, work contacts); Finalize re-renders the proposal.
+                             'technical_proposal_workspace_field_people': 'update',
+                             'technical_proposal_workspace_finalize': 'update'}
         if operation in ('technical_proposal_workspace_evidence', 'technical_proposal_workspace_folder_update',
-                         'technical_proposal_workspace_folder_source'):
+                         'technical_proposal_workspace_folder_source', 'technical_proposal_workspace_fields'):
             # Listing evidence / previewing the folder update reads the proposal; uploading or
             # storing updated template files changes it (and the opportunity documents).
             return 'read' if method in ('GET', 'HEAD') else 'update'
