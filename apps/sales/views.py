@@ -1691,6 +1691,35 @@ class QuoteViewSet(viewsets.ModelViewSet):
         job, _ = request_layout_edit(request.user, pk, request.data)
         return Response({'job': job}, status=status.HTTP_202_ACCEPTED, headers={'Cache-Control': 'no-store, private'})
 
+    @action(detail=True, methods=['get', 'post'], url_path='workspace/fields')
+    def technical_proposal_workspace_fields(self, request, pk=None):
+        """Open "[Insert …]" fields: GET lists them with suggestions; POST fills values or a person's
+        group and re-renders in one reviewer edit (no AI)."""
+        from .proposal_fields import list_fields, request_fill
+        headers = {'Cache-Control': 'no-store, private'}
+        if request.method == 'GET':
+            if request.query_params:
+                raise ValidationError({'detail': 'The field list takes no parameters.'})
+            return Response(list_fields(request.user, pk), headers=headers)
+        job, _ = request_fill(request.user, pk, request.data)
+        return Response({'job': job}, status=status.HTTP_202_ACCEPTED, headers=headers)
+
+    @action(detail=True, methods=['get'], url_path='workspace/fields/people')
+    def technical_proposal_workspace_field_people(self, request, pk=None):
+        """People for a person field, from the Employee Master Data the user may see (work contacts only)."""
+        from .proposal_fields import search_people
+        if set(request.query_params) - {'q'}:
+            raise ValidationError({'detail': 'Only q is accepted.'})
+        return Response(search_people(request.user, pk, request.query_params.get('q')),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path='workspace/finalize')
+    def technical_proposal_workspace_finalize(self, request, pk=None):
+        """Finalize: "Rev. N", the issue date and the stored company stamp; refused while anything is open."""
+        from .proposal_engine_service import request_finalize
+        job, _ = request_finalize(request.user, pk, request.data)
+        return Response({'job': job}, status=status.HTTP_202_ACCEPTED, headers={'Cache-Control': 'no-store, private'})
+
     @action(detail=True, methods=['get', 'post'], url_path=r'workspace/evidence/(?P<section_key>[a-z][a-z0-9_-]*)')
     def technical_proposal_workspace_evidence(self, request, pk=None, section_key=None):
         """Company evidence enclosed in an evidence section (list, or upload one file)."""

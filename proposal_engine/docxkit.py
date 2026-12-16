@@ -209,6 +209,18 @@ def _set_runs(paragraph, pieces, rpr_from=None, *, exact_case=False):
         paragraph.append(run)
 
 
+# Contents lines that fit inside the white frame of the Rejlers contents page (the template shows
+# 12 entries; 16 one-line entries reach the bottom banner). An entry longer than
+# TOC_LINE_CHARS wraps onto a second line.
+TOC_PAGE_LINES = 14
+TOC_LINE_CHARS = 56
+
+
+def toc_lines(number, title):
+    text = f'{number} {title}'.strip()
+    return 1 + max(0, len(text) - 1) // TOC_LINE_CHARS
+
+
 def build_frontmatter(template_path, toc_entries, dividers, out_path, *, exact_case=False,
                       toc_pages=None, include_toc=True):
     """Write a DOCX whose page 1 is the TOC and each following page one divider.
@@ -235,12 +247,40 @@ def build_frontmatter(template_path, toc_entries, dividers, out_path, *, exact_c
         depth = len([part for part in number.split('.') if part])
         same = [c for c in toc_items if len([p for p in re.match(r'^[\d.]*', _text(c)).group(0).split('.') if p]) == depth]
         return (same or toc_items or [None])[0]
+
+    # Everything above the first entry (spacing, title) repeats on a continuation page, so every
+    # entry stays inside the template's white frame, clear of the banners.
+    preamble = []
+    for element in toc_page:
+        if _style(element).lower().startswith('toc'):
+            break
+        preamble.append(element)
+
+    def continuation_page():
+        breaker = OxmlElement('w:p')
+        run = OxmlElement('w:r')
+        br = OxmlElement('w:br')
+        br.set(qn('w:type'), 'page')
+        run.append(br)
+        breaker.append(run)
+        sect.addprevious(breaker)
+        for element in preamble:
+            copy = deepcopy(element)
+            for bookmark in list(copy.iter(qn('w:bookmarkStart'))) + list(copy.iter(qn('w:bookmarkEnd'))):
+                bookmark.getparent().remove(bookmark)
+            sect.addprevious(copy)
+    used = 0
     emitted = False
     for element in toc_page if include_toc else []:
         if _style(element).lower().startswith('toc'):
             if emitted or not toc_items:
                 continue
             for number, title in toc_entries:
+                lines = toc_lines(number, title)
+                if used and used + lines > TOC_PAGE_LINES:
+                    continuation_page()
+                    used = 0
+                used += lines
                 paragraph = deepcopy(toc_proto(number))
                 for bookmark in list(paragraph.iter(qn('w:bookmarkStart'))) + list(paragraph.iter(qn('w:bookmarkEnd'))):
                     bookmark.getparent().remove(bookmark)
