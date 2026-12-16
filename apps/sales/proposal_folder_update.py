@@ -54,8 +54,11 @@ def technical_proposal_files(deal):
     )).select_related('subfolder__parent__parent__parent__parent', 'document')
     from .proposal_engine_service import config
 
-    # The generated proposal PDF is filed in the folder too; it is an output, not a template.
+    # The build's own outputs are filed in the folder too (proposal PDF; for submission-order
+    # tenders also the Word file, section zip, missing-items list and internal review copy), under
+    # the opportunity code or the printed bid number: outputs, not templates.
     deliverable = config()['deliverable']['name'].format(quote_ref=deal.deal_code)
+    outputs = build_output_names(deal)
     rows = []
     for upload in uploads.order_by('pk')[:MAX_FILES + 1]:
         path = _path(upload)
@@ -64,7 +67,7 @@ def technical_proposal_files(deal):
             continue
         parts = PurePosixPath(path).parts
         index = next((i for i, part in enumerate(parts[:-1]) if ROOT_SEGMENT.search(part)), None)
-        if index is None or parts[index + 1:] == (deliverable,):
+        if index is None or parts[index + 1:] == (deliverable,) or (len(parts) == index + 2 and parts[-1] in outputs):
             continue
         rows.append((upload, '/'.join(parts[index + 1:]), parts[index]))
     if len(rows) > MAX_FILES:
@@ -79,6 +82,29 @@ def technical_proposal_files(deal):
 # Source path of the PDF copy stored next to each generated Word document; it is an output, not a
 # template the folder update edits.
 PDF_MARK = 'RADAI PDF/'
+
+
+def printed_references(deal):
+    """This bid's own numbers: the opportunity code and, when the latest proposal version records
+    one, the bid number printed on it (a reviewed RFT correction)."""
+    from .models import QuoteTechnicalProposalVersion
+
+    refs = {deal.deal_code}
+    latest = (QuoteTechnicalProposalVersion.objects.filter(quote__deal=deal).order_by('-version')
+              .values_list('content__build_meta__facts__quote_ref__value', flat=True).first())
+    if isinstance(latest, str) and latest.strip():
+        refs.add(latest.strip())
+    return refs
+
+
+def build_output_names(deal):
+    from .proposal_engine_service import config, output_names
+
+    names = set()
+    for ref in printed_references(deal):
+        names.add(config()['deliverable']['name'].format(quote_ref=ref))
+        names.update(output_names(ref).values())
+    return names
 
 
 def _store_pdf_copies(quote, actor, documents, request_id):
@@ -154,6 +180,8 @@ def new_identification(quote, actor):
     new = {'quote_ref': quote.deal.deal_code, 'rft_title': values.get('tender_title') or quote.deal.deal_name,
            'client': values.get('company_name'), 'rft_number': values.get('rft_number'),
            'validity_days': values.get('validity_days')}
+    if values.get('quote_ref') and values['quote_ref'] != quote.deal.deal_code:
+        new['display_reference'] = values['quote_ref']   # the reviewed printed bid number is this bid's too
     return {key: str(value) for key, value in new.items() if value}, provenance
 
 

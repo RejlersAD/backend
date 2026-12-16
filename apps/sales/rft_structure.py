@@ -18,7 +18,7 @@ CHANGE = re.compile(r'\b(replac\w*|amend\w*|revis\w*|supersed\w*|delet\w*|add\w*
 ENCLOSURE = re.compile(r'\b(?:attached\s+document\s+named|attachment\s+titled)\s+(.+?)\.?$', re.I)
 MAX_SECTIONS = 80
 # A tender that orders its technical submission in a numbered "Notes to Tenderer – Tenderer Data
-# Requirement" table (QAPCO RFQ P05-01-216) instead of an ADNOC "Technical Bid Structure".
+# Requirement" table instead of an ADNOC "Technical Bid Structure".
 SUBMISSION_ORDER = re.compile(r'\btenderer\s+data\s+requirements?\b|'
                               r'\bset\s+the\s+technical\s+submission\s+in\s+the\s+(?:below|following)\s+order\b', re.I)
 SUBMISSION_FORM = 'submission_order'
@@ -413,8 +413,9 @@ def _classify(text, part=False):
 
 def _sub_parts(row):
     """The separate submissions one row asks for: its lettered list ("a) … b) …"), otherwise two or
-    more distinct named submissions ("project execution plan, master schedule, …")."""
-    text = row['source_title']
+    more distinct named submissions ("project execution plan, master schedule, …"). Read from the
+    tender text, which a reviewed correction keeps as the instructions under its own title."""
+    text = row.get('instructions') or row['source_title']
     marks = list(LETTERED.finditer(text))
     if len(marks) >= 2 and [mark[1] for mark in marks] == list('abcdefgh'[:len(marks)]):
         parts = []
@@ -498,13 +499,14 @@ def extract_structure(sources, read_pdf, *, correction=None, snapshot='', read_d
         if not rows:
             raise RFTStructureError(f'Technical Bid Structure could not be extracted from {_path(effective)}. '
                                     'Supply a reviewed correction citing the source.')
-        if form and effective is governing:
-            rows = _validate_order(rows)
+    if form and (correction or effective is governing):
+        rows = _validate_order(rows)   # the reviewed correction keeps the table's 1..N numbering too
     rows = _validate(rows)
     if form:
         for row in rows:
             row['sub_parts'] = _sub_parts(row)
-            row['handler'] = 'parts' if row['sub_parts'] else _classify(row['title'])
+            # Classified from the tender's own wording, never from a reviewer's title.
+            row['handler'] = 'parts' if row['sub_parts'] else _classify(_short_title(row['instructions'] or row['title']))
     for row in rows:
         enclosure = ENCLOSURE.search(row['title'])
         if enclosure:
@@ -523,13 +525,62 @@ def extract_structure(sources, read_pdf, *, correction=None, snapshot='', read_d
     if form:
         # Only submission-order outlines carry these keys: stored ADNOC outlines compare unchanged.
         structure.update(form=form, front=_front_documents(governing))
+        if (correction or {}).get('printed_titles'):
+            # The bid team's short printed titles (contents, dividers, headings), by item number.
+            structure['printed_titles'] = dict(correction['printed_titles'])
     return structure
+
+
+DISPLAY_REFERENCE = re.compile(r'Q-\d{5,7}')
+TENDER_FORM_NUMBER = re.compile(r'(?:F\d{1,2}|\d{1,3})(?:\.[a-z0-9]{1,3}){0,2}')
+TENDER_FORM_PAGES = re.compile(r'\d{1,4}(?:-\d{1,4})?(?:,\d{1,4}(?:-\d{1,4})?){0,9}')
+
+
+def form_pages(pages):
+    """'14-15,13' -> [14, 15, 13] (1-based tender pages, in the order given)."""
+    result = []
+    for part in pages.split(','):
+        start, _, end = part.partition('-')
+        result.extend(range(int(start), int(end or start) + 1))
+    return result
 
 
 def validate_correction(value, snapshot):
     """Validate the reviewer command before the job records it."""
     fields = {'snapshot', 'governing_source_key', 'reason', 'sections'}
-    if (not isinstance(value, dict) or set(value) != fields or value['snapshot'] != snapshot
+    # Optional: the bid number the bid team prints (bid folder number) when it differs from the
+    # RADAI opportunity code; the RADAI code stays the internal identifier.
+    if isinstance(value, dict) and 'display_reference' in value and not (
+            isinstance(value['display_reference'], str) and DISPLAY_REFERENCE.fullmatch(value['display_reference'])):
+        raise RFTStructureError('The printed bid reference must look like Q-123456.')
+    # Optional: the client's own blank forms in the governing tender file (section number -> pages),
+    # printed until the completed form is uploaded. Tender data, recorded with the reviewed outline.
+    forms = value.get('tender_forms') if isinstance(value, dict) else None
+    if forms is not None and (not isinstance(forms, list) or len(forms) > 40 or any(
+            not isinstance(item, dict) or set(item) != {'number', 'pages'}
+            or not isinstance(item['number'], str) or not TENDER_FORM_NUMBER.fullmatch(item['number'])
+            or not isinstance(item['pages'], str) or not TENDER_FORM_PAGES.fullmatch(item['pages'])
+            for item in forms)):
+        raise RFTStructureError('Each tender form needs a section number and tender page ranges (e.g. "14-15,13").')
+    # Optional: the full tender title as the tender states it (cover, letter subject).
+    if isinstance(value, dict) and 'tender_title' in value and not (
+            isinstance(value['tender_title'], str) and 1 <= len(value['tender_title'].strip()) <= 300):
+        raise RFTStructureError('The tender title must be 1 to 300 characters.')
+    # Optional: the tender reference as printed on the cover (e.g. the client's "RFQ <number>").
+    if isinstance(value, dict) and 'tender_reference' in value and not (
+            isinstance(value['tender_reference'], str) and 1 <= len(value['tender_reference'].strip()) <= 80):
+        raise RFTStructureError('The printed tender reference must be 1 to 80 characters.')
+    # Optional: the printed (short) title of an item, front document or sub-item, by its number
+    # ("F1", "4", "17.a"). Order, numbers and requirements still come from the tender.
+    titles = value.get('printed_titles') if isinstance(value, dict) else None
+    if titles is not None and (not isinstance(titles, dict) or len(titles) > 120 or any(
+            not isinstance(number, str) or not TENDER_FORM_NUMBER.fullmatch(number)
+            or not isinstance(title, str) or not 1 <= len(title.strip()) <= 200 or '\x00' in title
+            for number, title in titles.items())):
+        raise RFTStructureError('Each printed title needs an item number (e.g. "F1", "17.a") and 1 to 200 characters.')
+    if (not isinstance(value, dict) or set(value) - {'display_reference', 'tender_forms', 'tender_title',
+                                                     'tender_reference', 'printed_titles'} != fields
+            or value['snapshot'] != snapshot
             or not isinstance(value['governing_source_key'], str)
             or not isinstance(value['reason'], str) or not 1 <= len(value['reason'].strip()) <= 500
             or not isinstance(value['sections'], list) or not 1 <= len(value['sections']) <= MAX_SECTIONS):
@@ -569,9 +620,12 @@ HANDLER_PATTERNS = dict(HANDLERS)
 OUTLINE_REVISION = 2
 
 
-def same_outline(first, second):
-    """Equal RFT outlines, ignoring the drafting revision (a section rebuild adopts the current one)."""
-    strip = lambda value: {k: v for k, v in (value or {}).items() if k != 'outline'}  # noqa: E731
+def same_outline(first, second, ignore_sources=False):
+    """Equal RFT outlines, ignoring the drafting revision (a section rebuild adopts the current one).
+    `ignore_sources`: also ignore the source-selection snapshot, which changes whenever a document
+    is uploaded to the bid (the approved text belongs to the outline, not to the file selection)."""
+    skip = {'outline', 'snapshot'} if ignore_sources else {'outline'}
+    strip = lambda value: {k: v for k, v in (value or {}).items() if k not in skip}  # noqa: E731
     return strip(first) == strip(second)
 
 
@@ -582,10 +636,218 @@ def _bid_input(key, heading, purpose):
                         '"[Insert ...]" field for every value the tender and approved company sources do not state.'}
 
 
+# What a submission row asks to be enclosed, read from the tender's own wording (QAPCO items 11, 20).
+RESOURCE_ITEMS = (('Company profile', r'\bcompany\s+profile\b'),
+                  ('Organization chart', r'\borgani[sz]ation\s+chart\b'))
+QUALITY_ITEMS = (
+    ('ISO 9001:2015 certificate', r'\bISO\s*9001'),
+    ('Quality plan', r'\bquality\s+plan\b'),
+    ('Quality assurance procedure', r'\bA/Procedure\b|\bquality\s+(?:assurance\s+)?procedure\b'),
+    ('Document register', r'\bdocument\s+register\b'),
+    ('Quality checklists', r'\bquality\s+check\s*lists?\b'),
+    ('Drawing review checklists', r'\bdrawing\s+review\s+check\s*lists?\b'),
+    ('Other quality accreditation certificates (if available)', r'\bother\s+quality\s+accreditation\b'),
+)
+# The evidence folders of a tender HSE questionnaire, in the order of its Section 2 (QAPCO "Request
+# for Bidder HSE Performance Demonstration"). The statistics are Section 1 of the form, not a
+# folder; Folder 11 is the project-specific (preliminary) HSE plan, printed at its own item too.
+HSE_FOLDERS = (
+    ('HSE Policy', ['A. HSE policy demonstrating management commitment to HSE']),
+    ('HSE Organization and CVs', ['A. HSE organization chart with defined HSE roles and responsibilities',
+                                  'B. CVs of HSE staff']),
+    ('Incident Reporting', ['A. Procedure for analysing and investigating near-miss and incident reports',
+                            'B. Samples of near-miss and incident investigation reports']),
+    ('Scope Procedures', ['HSE procedures for the scope of work (PPE, manual handling, LOTO, confined space entry, '
+                          'lifting); PPE specification per QAPCO Contractor Safety Rules IN-250-HSE-05']),
+    ('Risk Assessment', ['A. Risk management procedure (hazard identification and risk assessment)',
+                         'B. Samples of risk assessments (risk register, JSA)']),
+    ('Training', ['A. HSE training procedure and yearly training plan',
+                  'B. Trained / certified personnel as per QAPCO HSE requirements']),
+    ('Audit and Inspection', ['A. HSE audit reports of the last 3 years',
+                              'B. Contractor safety checklist for tools and equipment',
+                              'C. Equipment / tools inspection certificates (samples)']),
+    ('Waste Management', ['A. Waste management procedure', 'B. Samples of waste management reports']),
+    ('Emergency Response', ['A. Emergency response procedure and plan of contractor facilities',
+                            'B. Samples of emergency exercise (drill) reports']),
+    ('Certification', ['A. ISO 14001 / RCA 14001 certificate', 'B. OHSAS 18001 certificate']),
+)
+HSE_PLAN_FOLDER = (11, 'Preliminary HSE Plan')
+SUBMISSION_OUTLINE_NAME = 'Notes to Tenderer – Tenderer Data Requirement'
+# 27.a is answered only from the bid team's reviewed text: the company methodology describes FEED/EPC work.
+EXECUTION_AWAITING = ('[Insert the reviewed project execution plan text (as-built drafting: CRO, redline validation, '
+                      'site verification, drafting, two-stage check, Rev A issue, 15-day QAPCO review, as-built issue, '
+                      'index update) - awaiting review]')
+INTERVIEW = re.compile(r'\binterviews?\b', re.I)
+MANDATORY = re.compile(r'\bmandatory\b', re.I)
+
+
+def _signature(text):
+    """What a submission asks for, to find the same submission asked twice (QAPCO 17c/28, 17d/27,
+    17e/19, 17f/18): the set of named submissions, else the normalised requirement."""
+    named = frozenset(title for _, title, pattern in SUB_PARTS if re.search(pattern, text, re.I))
+    if len(named) >= 2:
+        return named
+    head = re.sub(r'^submission\s+of\s+', '', _short_title(text).casefold())
+    return ' '.join(re.sub(r'[^a-z0-9]+', ' ', head).split())
+
+
+def _submission_unit(handler, key, title, text, row, base, present):
+    """The section for one submission row or sub-part: enclosed documents (`evidence`) and/or
+    drafted parts. Interview results, resumes and histograms are bid-team inputs, never drafted;
+    compliance statements are left unsigned. `base`: the company sections by key."""
+    rft = {**row, 'title': title, 'instructions': text, 'outline_name': SUBMISSION_OUTLINE_NAME}
+    evidence, parts, flags = [], [], {}
+
+    def drafted(purpose, **extra):
+        part = _bid_input(f'{key}-text', title.upper(), purpose)
+        part['rft_row'] = {**rft, **extra}
+        return part
+
+    if handler in ('tender_forms', 'company_documents', 'drawing_samples', 'experience'):
+        evidence = [title]
+    elif handler == 'resources':
+        evidence = [label for label, pattern in RESOURCE_ITEMS if re.search(pattern, text, re.I)] or [title]
+    elif handler == 'personnel' or INTERVIEW.search(text):
+        evidence = [title, *(['Interview results'] if INTERVIEW.search(text) else [])]
+        flags['interview'] = bool(INTERVIEW.search(text))
+    elif handler == 'confirmation':
+        part = drafted('State that Rejlers confirms full compliance with the requirement in the tender text. '
+                       'A statement only: it is left unsigned, with no signature, stamp or signatory block')
+        parts, flags['unsigned'] = [part], True
+        # Drafted unsigned; publication waits for the signed copy, which replaces the draft.
+        evidence, flags['evidence_mode'] = [f'Signed copy: {title}'], 'replace'
+        if re.search(r'\bcontract\s+terms\b|\bterms\s+and\s+conditions\b', text, re.I):
+            flags['approval'] = 'management'
+    elif handler == 'quality':
+        parts = [deepcopy(next(p for p in base['execution']['parts'] if p['key'] == 'quality'))]
+        evidence = [label for label, pattern in QUALITY_ITEMS if re.search(pattern, text, re.I)]
+        # One enclosed document never completes the item: each listed document is confirmed.
+        flags['checklist'] = [label for label in evidence if 'if available' not in label]
+    elif handler == 'hse' and re.search(r'questionnaire', title, re.I):
+        evidence = ['HSE questionnaire (completed and signed)']
+    elif handler == 'hse' and re.search(r'\bcompany\b', title, re.I):
+        evidence = [title]
+    elif handler == 'hse':
+        part = deepcopy(next(p for p in base['execution']['parts'] if p['key'] == 'hse_plan'))
+        part.update(key=f'{key}-hse-plan', heading=title.upper())
+        parts, flags['blocking'] = [part], 'A missing project-specific (preliminary) HSE plan blocks publication.'
+        flags['hse_folder'] = list(HSE_PLAN_FOLDER)
+    elif handler == 'execution':
+        parts = [drafted('Leave the reviewed project execution plan field open', position=EXECUTION_AWAITING)]
+        flags['blocking'] = 'Awaiting the reviewed project execution plan text; blocks publication.'
+    elif handler == 'deliverables':
+        parts = [deepcopy(next(p for p in base['execution']['parts'] if p['key'] == 'deliverables'))]
+    elif handler == 'schedule':
+        parts, evidence = deepcopy(base['schedule']['parts']), list(base['schedule'].get('evidence') or [])
+    elif handler == 'office_visit':
+        parts = [drafted("Confirm that Rejlers' offices and facilities are available for the verification visit "
+                         'described in the tender text, and give the office address')]
+    else:   # bid_input
+        parts = [drafted(f'Answer every point of this tender requirement as asked (a Yes/No question is '
+                         f'answered Yes or No): "{text}"')]
+        if MANDATORY.search(text):
+            evidence = [f'Evidence: {title}']
+            flags['blocking'] = f'Mandatory requirement: missing evidence for "{title}" blocks publication.'
+    section = {'kind': 'authored' if parts else 'evidence', 'evidence': evidence, 'handler': handler, **flags}
+    if parts:
+        section['parts'] = parts
+        if evidence:
+            section.setdefault('evidence_mode', 'append')
+    return section
+
+
+def with_upload_pages(cfg, content):
+    """A submission-order section whose stored (approved) text prints "Upload the …" pages takes
+    those documents as uploads, so each page can be replaced; its text stays (append)."""
+    if not cfg.get('submission_form') or not content:
+        return cfg
+    stored = {s['key']: [b['title'] for b in s.get('blocks') or [] if b.get('type') == 'upload' and b.get('title')]
+              for s in content.get('sections') or [] if s.get('approved_text')}
+    for section in cfg['sections']:
+        titles = stored.get(section['key'])
+        if titles and section.get('kind') == 'authored' and not section.get('evidence'):
+            section['evidence'] = list(dict.fromkeys(titles))
+            section['evidence_mode'] = 'append'
+    return cfg
+
+
+def _submission_config(cfg, structure, base):
+    """The assembly plan of a submission-order tender: the front documents the Instructions to
+    Tenderer require, then every table row in the tender's order with its own sub-parts. A
+    submission asked twice is drafted or enclosed once and printed in full in both places."""
+    handlers = {item['key']: item for item in base['sections']}
+    sections = [deepcopy(handlers[key]) for key in ('cover', 'letter', 'toc')]
+    sections[1]['evidence'] = ['Historical technical submission letter (internal reference)']
+    rows = structure['sections']
+    present = {row['handler'] for row in rows} | {part['handler'] for row in rows for part in row['sub_parts']}
+    row_key = {row['number']: 'rft-' + row['number'] for row in rows}
+    owners = {}
+    for row in rows:
+        signature = (frozenset(part['title'] for part in row['sub_parts']) if row['sub_parts']
+                     else _signature(row['instructions'] or row['title']))
+        owners.setdefault(signature, [f"{row_key[row['number']]}-{part['label']}" for part in row['sub_parts']]
+                          or [row_key[row['number']]])
+    for item in structure.get('front') or []:
+        unit = _submission_unit(item['handler'], f"rft-front-{item['key']}", item['title'], item['instructions'],
+                                item, handlers, present)
+        sections.append({**unit, 'key': f"rft-front-{item['key']}", 'number': item['number'], 'title': item['title'],
+                         'parent': None, 'depth': 1, 'rft': item})
+    for row in rows:
+        key = row_key[row['number']]
+        if row['sub_parts']:
+            sections.append({'kind': 'divider', 'key': key, 'number': row['number'], 'title': row['title'],
+                             'parent': None, 'depth': 1, 'rft': row, 'handler': 'parts'})
+            for part in row['sub_parts']:
+                child_key = f"{key}-{part['label']}"
+                text = part['instructions'] or part['title']
+                entry = {**_submission_unit(part['handler'], child_key, part['title'], text, row, handlers, present),
+                         'key': child_key, 'number': f"{row['number']}.{part['label']}", 'title': part['title'],
+                         'parent': key, 'depth': 2, 'rft': {**row, 'title': part['title'], 'instructions': text}}
+                shared = owners.get(_signature(text))
+                if shared and not shared[0].startswith(key + '-') and shared[0] != key:
+                    # Drafted or enclosed once, at the owning item; printed in full here as well.
+                    entry['shared_from'] = shared
+                    if entry.get('parts'):
+                        entry['parts'] = []
+                sections.append(entry)
+                if part['handler'] == 'hse' and re.search(r'questionnaire', part['title'], re.I):
+                    # The questionnaire's evidence folders, each enclosed and checked on its own.
+                    for index, (name, requirements) in enumerate(HSE_FOLDERS, 1):
+                        sections.append({
+                            'kind': 'evidence', 'key': f'{child_key}-folder-{index:02d}',
+                            'number': f"{row['number']}.{part['label']}.{index}",
+                            'title': f'HSE Folder {index:02d} - {name}', 'evidence': list(requirements),
+                            'checklist': list(requirements),
+                            'handler': 'hse', 'hse_folder': [index, name], 'parent': key, 'depth': 2,
+                            'rft': {**row, 'title': f'HSE Folder {index:02d} - {name}',
+                                    'instructions': f'HSE questionnaire evidence folder {index}: {name}'}})
+        else:
+            unit = _submission_unit(row['handler'], key, row['title'], row['instructions'] or row['title'],
+                                    row, handlers, present)
+            sections.append({**unit, 'key': key, 'number': row['number'], 'title': row['title'],
+                             'parent': None, 'depth': 1, 'rft': row})
+    for section in sections:
+        section.setdefault('evidence_role', section['key'])
+        for part in section.get('parts') or []:
+            if part.get('rft_row'):
+                cfg['deterministic']['clauses'][part['key']] = re.escape(section['title'])
+    printed = structure.get('printed_titles') or {}
+    for section in sections:   # printed titles only; clauses above keep matching the tender's wording
+        if printed.get(str(section.get('number') or '')):
+            section['title'] = printed[str(section['number'])].strip()
+    cfg['sections'] = sections
+    cfg['rft_driven'] = True
+    cfg['submission_form'] = True
+    cfg['governing_rft_source'] = structure.get('rft_source')
+    return cfg
+
+
 def structure_config(base, structure):
     """Use the extracted outline as the assembly plan; retain company formatting and writers."""
     if structure is None:
         return base  # immutable versions generated before RFT-driven outlines
+    if structure.get('form') == SUBMISSION_FORM:
+        return _submission_config(deepcopy(base), structure, base)
     cfg = deepcopy(base)
     bid_inputs = structure.get('outline', 1) >= 2
     handlers = {item['key']: item for item in cfg['sections']}

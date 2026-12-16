@@ -350,6 +350,55 @@ def _bid_input_only(text, defects):
             and all(code == 'UNRESOLVED_PROPOSAL_FIELD' for code, _ in defects))
 
 
+CURRENCY = r'(?:QAR|QR|USD|AED|EUR|SEK)'
+PRICE = re.compile(rf'(?<![A-Za-z]){CURRENCY}\.?\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s?(?:[kKmM]|mn|million|thousand)?'
+                   rf'\s?{CURRENCY}(?![A-Za-z])')
+# Technical files that legitimately state amounts: bank details, project reference values, audited accounts.
+PRICE_EXEMPT = re.compile(r'\bbank\b|\breferences?\b|\bfinancial\s+statements?\b|\baudited\b', re.I)
+INSERT_FIELD = re.compile(r'\[\s*insert\b', re.I)
+REFERENCES_OR_CVS = re.compile(r'\breferences?\b|\bresumes?\b|\bcvs?\b|curriculum\s+vitae|\bexperience\b', re.I)
+ADNOC_TEXT = re.compile(r'\bADNOC\b|Abu\s+Dhabi\s+National\s+Oil|\bUnified\s+Code\b', re.I)
+
+
+def scan_technical_files(pdf_path, page_map, config, findings, foreign_client=False):
+    """A submission-order tender's technical envelope carries no prices and no unfilled fields:
+    every printed page (drafted pages and enclosed documents) is read; an amount with a currency
+    or an "[Insert" field blocks publication. For a client other than ADNOC (`foreign_client`),
+    ADNOC wording on a drafted page blocks too (enclosed references and CVs may name ADNOC).
+    Pages without a text layer cannot be read and are left to the reviewer."""
+    if not config.get('submission_form'):
+        return
+    import pymupdf
+
+    by_key = {section['key']: section for section in config['sections']}
+
+    def exempt(key):
+        section = by_key.get(key) or {}
+        parent = by_key.get(section.get('parent')) or {}
+        return bool(PRICE_EXEMPT.search(f"{section.get('title', '')} {parent.get('title', '')}"))
+
+    hits = {}
+    with pymupdf.open(str(pdf_path)) as pdf:
+        for item in page_map:
+            text = pdf[item['page'] - 1].get_text()
+            label = f"{(by_key.get(item['section']) or {}).get('number') or ''} " \
+                    f"{(by_key.get(item['section']) or {}).get('title') or item['section']}".strip()
+            if not exempt(item['section']) and (match := PRICE.search(text)):
+                hits.setdefault(('PRICE_IN_TECHNICAL_ENVELOPE', label), []).append((item['page'], match.group(0)))
+            if not item.get('editable') and (match := INSERT_FIELD.search(text)):
+                hits.setdefault(('UNRESOLVED_PROPOSAL_FIELD', label), []).append((item['page'], match.group(0)))
+            if (foreign_client and item.get('editable') and not item.get('experience_evidence')
+                    and not REFERENCES_OR_CVS.search(label) and (match := ADNOC_TEXT.search(text))):
+                hits.setdefault(('OTHER_CLIENT_TEXT', label), []).append((item['page'], match.group(0)))
+    details = {'PRICE_IN_TECHNICAL_ENVELOPE': 'an amount with a currency; prices belong in the commercial envelope only',
+               'UNRESOLVED_PROPOSAL_FIELD': 'an unfilled "[Insert" field in an enclosed document',
+               'OTHER_CLIENT_TEXT': 'ADNOC wording in drafted text for a different client'}
+    for (code, label), pages in hits.items():
+        shown = ', '.join(f'p. {page} "{value}"' for page, value in pages[:5])
+        detail = details[code]
+        findings.append(('ERROR', code, f'{label}: {detail} ({shown}{" …" if len(pages) > 5 else ""}).'))
+
+
 def validate_outputs(pdf_path, master_path, page_map, config, facts, findings):
     import pymupdf
     from docx import Document
@@ -369,7 +418,9 @@ def validate_outputs(pdf_path, master_path, page_map, config, facts, findings):
                     for key, label in (('quote_ref', 'proposal number'), ('tender_title', 'project title'),
                                        ('rft_number', 'RFT number'), ('client', 'client name')):
                         value = facts.get(key)
-                        if not value or _normalize(value) not in _normalize(text):
+                        # A reference number may wrap on the designed cover ("P05-\n01-216").
+                        compact = (lambda s: re.sub(r'\s+', '', str(s)).casefold()) if key == 'rft_number' else _normalize
+                        if not value or compact(value) not in compact(text):
                             defects.append(('PROPOSAL_IDENTITY_MISMATCH', f'Expected the current {label}.'))
                     revisions = REVISION_LABEL.findall(text)
                     if not revisions or any(int(value) != facts['revision'] for value in revisions):
@@ -380,6 +431,8 @@ def validate_outputs(pdf_path, master_path, page_map, config, facts, findings):
                         defects.append(('PROPOSAL_DATE_MISMATCH', 'Expected the current issue date in the front matter.'))
                 for code, detail in defects:
                     findings.append(('ERROR', code, f"{item['section']} (PDF page {number}): {detail}"))
+    named = f"{facts.get('company_name') or ''} {facts.get('client') or ''}"
+    scan_technical_files(pdf_path, page_map, config, findings, foreign_client=not ADNOC_TEXT.search(named))
     document = Document(master_path)
     if document.settings.element.xpath('./w:documentProtection'):
         findings.append(('ERROR', 'PROPOSAL_MASTER_PROTECTED', 'The proposal Word master has editing protection.'))

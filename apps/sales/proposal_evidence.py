@@ -340,13 +340,24 @@ def evidence_uploads(deal, cfg, skipped=None, issues=None):
             for fallback in ('experience', 'subcontractors'):
                 if fallback not in roles:
                     uploads += current(fallback)
-        uploads = [row for row in uploads if row.sha256 not in governed_hashes
+        # Submission-order tenders: the outline has no library roles, so a governed company
+        # document is enclosed only where a reviewer explicitly put it (e.g. an HSE folder).
+        explicit = f'{EVIDENCE_PREFIX}{key}/' if cfg.get('submission_form') else None
+        uploads = [row for row in uploads
+                   if (row.sha256 not in governed_hashes
+                       or (explicit and str(row.source_path or '').startswith(explicit)))
                    and (row.sha256 not in archive_parents or archived_evidence(row))]
         unique = list({row.sha256: row for row in [*uploads, *managed.get(key, [])]}.values())
         printed, duplicates = without_office_duplicates(unique)
         result[key] = printed
         if duplicates and skipped is not None:
             skipped[key] = duplicates
+    # A submission the tender asks for twice (rft_structure: `shared_from`) is uploaded once, at the
+    # item that owns it, and printed in full in both places.
+    for section in cfg['sections']:
+        if section.get('shared_from') and section['key'] in result:
+            owned = [row for owner in section['shared_from'] for row in result.get(owner, [])]
+            result[section['key']] = list({row.sha256: row for row in [*result[section['key']], *owned]}.values())
     return result
 
 
