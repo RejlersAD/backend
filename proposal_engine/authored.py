@@ -28,7 +28,7 @@ def load_authored_config(path=None):
         config = yaml.safe_load(handle)
     for key in TEMPLATE_KEYS:
         config['templates'][key] = str((path.parent / config['templates'][key]).resolve())
-    for key in ('letter', 'org_chart', 'hse_questionnaire'):
+    for key in ('letter', 'org_chart', 'hse_questionnaire', 'submission_layout'):
         if config['templates'].get(key):
             config['templates'][key] = str((path.parent / config['templates'][key]).resolve())
     config['templates']['stamp']['image'] = str((path.parent / config['templates']['stamp']['image']).resolve())
@@ -563,7 +563,54 @@ def cover_document(config, facts, path):
         header = cover.first_page_header if cover.different_first_page_header_footer else cover.header
         header.add_paragraph('CONTROLLED INTERNAL DRAFT')
         document.save(path)
+    cover_logos(config, facts, path)
     return result
+
+
+class TemplateChanged(ValueError):
+    """A Rejlers template file differs from the approved one: the build stops."""
+
+
+def verify_template(config):
+    """The Rejlers template is constant for every client; the tender changes only content, order,
+    titles and the file split. A template file that differs from its approved digest fails the build."""
+    import hashlib
+
+    approved = config['templates'].get('approved_sha256') or {}
+    changed = []
+    for key, digest in approved.items():
+        path = config['templates'].get(key)
+        if path and hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
+            changed.append(f'{key} ({Path(path).name})')
+    if changed:
+        raise TemplateChanged(f"Rejlers template changed: {', '.join(changed)}; the build stops until the "
+                              f"approved template is restored or the change is approved.")
+
+
+def uae_tender(facts):
+    """The ICV (UAE In-Country Value) logo belongs to UAE tenders only: an ADNOC tender, or a
+    client whose country is the UAE. An unknown country keeps the template as it is."""
+    country = str(facts.get('client_country') or '').strip()
+    return adnoc_tender(facts) or not country or bool(
+        re.fullmatch(r'(?:the\s+)?(?:UAE|U\.A\.E\.?|United\s+Arab\s+Emirates)', country, re.I))
+
+
+def cover_logos(config, facts, path):
+    """Remove the template's ICV logo from the cover of a non-UAE tender; the rest of the Rejlers
+    cover design is unchanged."""
+    name = config['templates'].get('cover_icv_picture')
+    if not name or uae_tender(facts):
+        return
+    from docx import Document
+
+    document = Document(path)
+    removed = False
+    for drawing in list(document.element.body.iter(qn('w:drawing'))):
+        if any(pr.get('name') == name for pr in drawing.iter(qn('wp:docPr'))):
+            drawing.getparent().remove(drawing)
+            removed = True
+    if removed:
+        document.save(path)
 
 
 def _letter_paragraphs(config, facts):
@@ -605,6 +652,12 @@ def _set_greeting(document, greeting):
             return
 
 
+def adnoc_tender(facts):
+    """An ADNOC (group) tender: the client the tender names, or the CRM client, is ADNOC."""
+    named = f"{facts.get('company_name') or ''} {facts.get('client') or ''}"
+    return bool(re.search(r'\bADNOC\b|Abu\s+Dhabi\s+National\s+Oil', named, re.I))
+
+
 def letter_document(config, facts, path):
     company = config['company']
     if config.get('rft_driven') and config['templates'].get('letter'):
@@ -628,6 +681,12 @@ def letter_document(config, facts, path):
 
         document = Document(path)
         _set_greeting(document, facts.get('salutation'))
+        if config.get('submission_form') and not adnoc_tender(facts):
+            # The ADNOC supplier code belongs to ADNOC tenders only.
+            for table in document.tables:
+                for row in list(table.rows):
+                    if ' '.join(row.cells[0].text.split()).casefold().startswith('our adnoc unified'):
+                        row._tr.getparent().remove(row._tr)
         if not fields['submission_due_date']:
             row = next((row for table in document.tables for row in table.rows
                         if row.cells[0].text.strip() == 'Scheduled submission:'), None)
@@ -972,15 +1031,18 @@ def build_plan(config, files):
             'key': section['key'], 'title': section['title'], 'number': section.get('number'),
             'label': section_label(section), 'depth': section.get('depth', 2 if parent else 1), 'parent': parent,
             'exact_title': bool(section.get('rft')),
+            # The Rejlers divider precedes every item, "Upload the …" pages and client forms included.
             'divider': numbered and kind not in ('cover', 'letter', 'toc'), 'subdivider': False,
-            'required': False, 'generated': 'toc' if kind == 'toc' else None, 'toc': numbered,
+            'required': False, 'generated': 'toc' if kind == 'toc' else None,
+            # Submission-order tenders list the tender items only; sub-items keep their dividers.
+            'toc': numbered and not (config.get('submission_form') and parent),
             'not_applicable': kind == 'not_applicable', 'components': component,
         })
     return plan
 
 
 def render(config, facts, sections, requirements, traceability, converter, workdir, attachments=None, layout=None,
-           letter=None, evidence_manifest=None):
+           letter=None, evidence_manifest=None, tender_forms=None):
     """Write every section document, compile the PDF binder and the Word master.
 
     `sections` maps section key → {'blocks': [...]} for authored/evidence/not-applicable sections;
@@ -991,6 +1053,7 @@ def render(config, facts, sections, requirements, traceability, converter, workd
     given it is the letter page instead of the template letter, unless a reviewer override applies.
     Returns {'pdf', 'docx', 'section_pages', 'findings', 'generated', 'layout'}.
     """
+    verify_template(config)
     from .binder import bind_authored_master, build_binder
     from .client_content import filter_evidence, is_experience_evidence, printable_blocks, validate_outputs
     from .master import build_master
@@ -1011,6 +1074,13 @@ def render(config, facts, sections, requirements, traceability, converter, workd
             config, facts, attachments, evidence_manifest, workdir, findings, converter=converter)
         facts = {**facts, 'archive_draft': False}
         letter = None
+    if config.get('submission_form'):
+        # Submission-order tender: one Word document in the Rejlers submission layout, the PDF
+        # converted from it (proposal_engine.submission_document).
+        from .submission_document import render_submission
+
+        return render_submission(config, facts, sections, converter, workdir, attachments, evidence_manifest,
+                                 tender_forms, findings=findings)
     labels = dict(review_units(config))
     generated_blocks, generated, filled_blocks = {}, [], {}
     for section in config['sections']:
@@ -1051,6 +1121,7 @@ def render(config, facts, sections, requirements, traceability, converter, workd
             if controlled:
                 generated_blocks[key] = own_blocks
         elif override and kind == 'cover' and edited_cover_document(config, facts, content.get('blocks') or [], path):
+            cover_logos(config, facts, path)
             files[key] = path   # the designed cover with the edited lines
         elif override:
             files[key] = section_document(config, section, content, facts['quote_ref'], path)
@@ -1102,6 +1173,17 @@ def render(config, facts, sections, requirements, traceability, converter, workd
             insert_at = len(section_files) - len(current_attachments) + first_archive
             section_files.insert(max(0, insert_at), history_path)
             files[key] = section_files
+    placeholders = place_missing_documents(config, files, tender_forms, facts['quote_ref'], workdir / 'sections')
+    print_shared_sections(config, files)
+    shared_attachments = {**(attachments or {}), **{
+        section['key']: [path for owner in section['shared_from'] for path in (attachments or {}).get(owner) or []]
+        for section in config['sections'] if section.get('shared_from')}}
+    missing = missing_sections(config, files, shared_attachments, findings, placeholders)
+    for entry in missing:
+        findings.append(('ERROR', 'REQUIRED_SECTION_MISSING',
+                         f"{entry['number']} {entry['title']}: required by the tender, {entry['reason']}"
+                         f"{' (' + ', '.join(entry['evidence']) + ')' if entry['evidence'] else ''}; "
+                         f"blocks publication."))
     config['_title'] = f"{facts['quote_ref']} Technical Proposal Rev {facts['revision']}"
     config['_controlled_evidence_draft'] = facts.get('archive_draft', False)
     config.setdefault('_build_identity', facts.get('_build_identity'))
@@ -1143,7 +1225,120 @@ def render(config, facts, sections, requirements, traceability, converter, workd
     findings.extend(_reference_leaks(generated, facts['quote_ref']))
     return {'pdf': pdf, 'docx': docx, 'section_pages': section_pages, 'findings': findings,
             'generated': generated_blocks, 'layout': effective_layout, 'evidence_pages': evidence_pages,
-            'excluded_evidence': excluded_evidence, 'filled': filled_blocks}
+            'excluded_evidence': excluded_evidence, 'filled': filled_blocks, 'missing': missing}
+
+
+NOT_REQUIRED_KINDS = ('toc', 'divider', 'cover', 'letter', 'compliance', 'not_applicable')
+
+
+def missing_sections(config, files, attachments=None, findings=None, placeholders=None):
+    """The tender's required sections that are incomplete. A submission-order tender (QAPCO
+    "Tenderer Data Requirement") makes every row mandatory: a section without content prints the
+    client's blank form or an "Upload the …" page (`placeholders`) and is reported as missing; a
+    section that must enclose documents is missing until one is enclosed; an item printed from
+    another (shared) is missing while that one is. The one exception: interview results
+    (resumes, histograms), where the reviewer's own statement (e.g. "available for QAPCO
+    interview") is accepted and flagged. ADNOC outlines keep their current behaviour."""
+    if not config.get('submission_form'):
+        return []
+    missing = []
+    placeholders = placeholders or {}
+    for section in config['sections']:
+        if section['kind'] in NOT_REQUIRED_KINDS or (section.get('rft') or {}).get('applicability'):
+            continue
+        key = section['key']
+        enclosed = bool((attachments or {}).get(key))
+        if key not in files:
+            reason = 'no content'
+        elif placeholders.get(key) == 'form':
+            reason = "the client's blank form is printed; upload the completed and signed form"
+        elif placeholders.get(key) == 'upload':
+            reason = 'an "Upload the …" page is printed in its place'
+        elif section.get('shared_from'):
+            continue   # judged with its owners below
+        elif section.get('unsigned') and not enclosed:
+            reason = 'printed unsigned; upload the signed copy'
+        elif section.get('evidence') and not enclosed and section.get('interview'):
+            if findings is not None:
+                findings.append(('WARN', 'INTERVIEW_STATEMENT_ACCEPTED',
+                                 f"{section.get('number')} {section['title']}: the reviewer's statement is printed in "
+                                 f"place of the interview results; the reviewer who edited this section accepts it."))
+            continue
+        elif section.get('evidence') and not enclosed:
+            reason = 'required documents not enclosed'
+        elif section.get('checklist'):
+            # One enclosed document never completes a multi-document requirement (item 20, HSE folders).
+            reason = 'enclosed documents still to be checked against every listed requirement'
+        else:
+            continue
+        missing.append({'key': key, 'number': str(section.get('number') or ''), 'title': section['title'],
+                        'reason': reason, 'evidence': list(section.get('checklist') or section.get('evidence') or []),
+                        'enclosed': [Path(str(path)).name for path in (attachments or {}).get(key) or []],
+                        'interview': bool(section.get('interview')),
+                        'blocking': section.get('blocking') or 'Mandatory tender submission (all items are mandatory).'})
+    open_keys = {entry['key'] for entry in missing}
+    numbers = {section['key']: str(section.get('number') or '') for section in config['sections']}
+    for section in config['sections']:
+        owners = section.get('shared_from') or []
+        open_owners = [owner for owner in owners if owner in open_keys or owner not in files]
+        if not owners or section['key'] in open_keys or not _required(section) or not open_owners:
+            continue
+        missing.append({'key': section['key'], 'number': str(section.get('number') or ''), 'title': section['title'],
+                        'reason': f"printed from item(s) {', '.join(numbers.get(o, o) for o in open_owners)}, "
+                                  f"which are not complete", 'evidence': [], 'enclosed': [],
+                        'interview': bool(section.get('interview')), 'blocking': 'Completes with the shared item(s).'})
+    return missing
+
+
+def _required(section):
+    return section['kind'] not in NOT_REQUIRED_KINDS and not (section.get('rft') or {}).get('applicability')
+
+
+def place_missing_documents(config, files, tender_forms, quote_ref, directory):
+    """Submission-order tenders never stop a draft for a missing document: a required section with
+    nothing to print gets the client's own blank form from the tender (`tender_forms`), else one
+    page with its heading and "Upload the <item>". An upload replaces it everywhere (the section,
+    its HSE folder and the items that share it). Returns {section key: 'form' | 'upload'}."""
+    if not config.get('submission_form'):
+        return {}
+    placeholders = {}
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def upload_page(section):
+        path = directory / f"upload-{section['key']}.docx"
+        number = f"{section.get('number')} " if section.get('number') else ''
+        section_document(config, section, {'blocks': [
+            {'type': 'part', 'text': f"{number}{section['title']}".upper()},
+            {'type': 'paragraph', 'text': f"Upload the {section['title']}"}]}, quote_ref, path)
+        return path
+
+    for section in config['sections']:
+        key = section['key']
+        if not _required(section) or key in files or section.get('shared_from'):
+            continue
+        if (tender_forms or {}).get(key):
+            files[key], placeholders[key] = list(tender_forms[key]), 'form'
+        else:
+            files[key], placeholders[key] = upload_page(section), 'upload'
+    for section in config['sections']:
+        owners = section.get('shared_from') or []
+        if owners and _required(section) and all(placeholders.get(owner) == 'upload' or owner not in files
+                                                 for owner in owners):
+            files[section['key']], placeholders[section['key']] = upload_page(section), 'upload'
+    config['_upload_pages'] = sorted(key for key, kind in placeholders.items() if kind == 'upload')
+    return placeholders
+
+
+def print_shared_sections(config, files):
+    """A submission the tender asks for twice is drafted or enclosed once, at its owning item, and
+    printed in full in both places (QAPCO 17.c/28, 17.d/27, 17.e/19, 17.f/18)."""
+    for section in config['sections']:
+        if section['key'] in (config.get('_upload_pages') or ()):
+            continue   # every owner is still an upload page: this item has its own
+        owners = [owner for owner in section.get('shared_from') or [] if owner in files]
+        if owners:
+            files[section['key']] = [path for owner in owners
+                                     for path in (files[owner] if isinstance(files[owner], list) else [files[owner]])]
 
 
 def _reference_leaks(paths, quote_ref):

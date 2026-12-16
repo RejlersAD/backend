@@ -86,9 +86,71 @@ def standard_section_titles():
 
 
 def version_config(content=None):
-    from .rft_structure import structure_config
+    from .rft_structure import structure_config, with_upload_pages
 
-    return structure_config(config(), ((content or {}).get('build_meta') or {}).get('rft_structure'))
+    return with_upload_pages(structure_config(config(), ((content or {}).get('build_meta') or {}).get('rft_structure')),
+                             content)
+
+
+def _approved_text_version(quote, latest, structure, depth=20):
+    """The version whose approved text a submission-order build carries: the latest one, or, when
+    it holds none, the newest earlier version of the same template and tender outline that does
+    (a regeneration never loses the approved text of an unchanged outline). None: draft again."""
+    from .rft_structure import same_outline
+
+    def usable(version):
+        content = version.content or {}
+        return (content.get('template_version') == TEMPLATE_VERSION
+                and same_outline(structure, (content.get('build_meta') or {}).get('rft_structure'), ignore_sources=True))
+
+    if latest is None or not usable(latest):
+        return None
+    if any(s.get('approved_text') for s in latest.content.get('sections') or []):
+        return latest
+    earlier = QuoteTechnicalProposalVersion.objects.filter(quote=quote, version__lt=latest.version).order_by('-version')
+    for version in earlier[:depth]:
+        if usable(version) and any(s.get('approved_text') for s in version.content.get('sections') or []):
+            return version
+    return latest
+
+
+def _tender_form_files(quote, actor, correction, cfg, workdir):
+    """{section key: [PDF]}: the client's own blank forms cut from the governing tender file at the
+    pages the reviewed correction records (submission-order tenders only). Printed until the
+    completed form is uploaded; publication stays blocked meanwhile."""
+    forms = (correction or {}).get('tender_forms') or []
+    if not forms or not cfg.get('submission_form'):
+        return {}
+    import pymupdf
+
+    from .models import OpportunityWorkspaceUpload
+    from .private_attachments import download_private_file
+    from .rft_structure import form_pages
+
+    upload = OpportunityWorkspaceUpload.objects.filter(
+        pk=str(correction['governing_source_key']).removeprefix('upload:'), workspace__opportunity=quote.deal,
+        provider='radai', status='ready').first()
+    if upload is None:
+        return {}
+    handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
+    with handle:
+        data = handle.read()
+    by_number = {str(section.get('number')): section['key'] for section in cfg['sections'] if section.get('number')}
+    result = {}
+    with pymupdf.open(stream=data, filetype='pdf') as binder:
+        for form in forms:
+            key = by_number.get(form['number'])
+            pages = [page for page in form_pages(form['pages']) if 1 <= page <= binder.page_count]
+            if not key or not pages:
+                continue
+            out = pymupdf.open()
+            for page in pages:
+                out.insert_pdf(binder, from_page=page - 1, to_page=page - 1)
+            path = Path(workdir) / f'tender-form-{key}.pdf'
+            out.save(str(path))
+            out.close()
+            result.setdefault(key, []).append(str(path))
+    return result
 
 
 def _rft_structure(quote, actor, sources, snapshot, correction=None):
@@ -248,7 +310,7 @@ def preview_plan(actor, quote_id):
                     if item['kind'] == 'tender':
                         names[item['source']] = names.get(item['source'], 0) + 1
             entry['documents'] = [name for name, _ in sorted(names.items(), key=lambda pair: -pair[1])][:5]
-            if not names:
+            if not names and not section.get('shared_from'):   # a shared section prints its owners' text
                 findings.append(finding('ERROR', 'SECTION_NO_SOURCE', f'{entry["label"]}: no tender text relates to this section'))
         if section['kind'] == 'evidence' and not evidence.get(section['key']):
             findings.append(finding('ERROR', 'EVIDENCE_REQUIRED',
@@ -258,7 +320,8 @@ def preview_plan(actor, quote_id):
     if 'rft_number' not in facts:
         findings.append(finding('WARN', 'META_MISSING', 'Required fact `rft_number` could not be extracted'))
     return {
-        'quote_id': str(quote.pk), 'quote_ref': quote.deal.deal_code, 'snapshot': report.snapshot,
+        'quote_id': str(quote.pk), 'quote_ref': (correction or {}).get('display_reference') or quote.deal.deal_code,
+        'snapshot': report.snapshot,
         'template_version': TEMPLATE_VERSION, 'plan': plan, 'facts': provenance, 'findings': findings,
         'rft_structure': structure, 'structure_sources': correction_sources(sources),
         'tender': {'documents': len(sources),
@@ -272,7 +335,8 @@ def _serialize_job(job):
     return {
         'id': str(job.pk), 'quote_id': str(job.quote_id), 'status': job.status,
         'section_key': job.section_key or None, 'attempts': job.attempts, 'error_code': job.error_code,
-        'summary': {key: value for key, value in (job.summary or {}).items() if key not in ('blocks', 'package_notes')},
+        'summary': {key: value for key, value in (job.summary or {}).items()
+                    if key not in ('blocks', 'package_notes', 'approved_reference', 'field_values')},
         'result_version': job.result_version.version if job.result_version_id else None,
         'created_at': job.created_at.isoformat(), 'updated_at': job.updated_at.isoformat(),
     }
@@ -409,7 +473,7 @@ def request_section_edit(actor, quote_id, section_key, payload):
     def prepare(latest):
         shown = with_generated_pages(latest.content, latest.version)
         section = next((s for s in shown.get('sections') or [] if s.get('key') == section_key), None)
-        if section is None or section.get('kind') not in EDITABLE_KINDS:
+        if section is None or (section.get('kind') not in EDITABLE_KINDS and not section.get('approved_text')):
             raise ValidationError({'section_key': 'This section cannot be edited here.'})
         generated = section['kind'] in GENERATED_KINDS
         change = {}
@@ -426,6 +490,110 @@ def request_section_edit(actor, quote_id, section_key, payload):
         return change
 
     return _queue_edit(actor, quote_id, payload, prepare, 'technical_proposal_section_edited', section_key)
+
+
+def _issue_meta(issue, rendered):
+    """The version's issue stage and its client-form state, as recorded in build_meta."""
+    return {'issue': issue or {'stage': 'draft'},
+            'open_forms': rendered.get('open_forms') or [],
+            'signed_forms': [name for name, _ in rendered.get('signed_forms') or []]}
+
+
+def finalize_blockers(content):
+    """What stops "Finalize": every open field except those Finalize fills itself (stamp, signing
+    date), every "Upload the …" page still printed, and every client form still open."""
+    from proposal_engine.submission_document import field_settings
+
+    meta = content.get('build_meta') or {}
+    cfg = version_config(content)
+    settings = field_settings(cfg)
+    filled_at_finalize = {settings['stamp'], settings['issue_date']} - {None}
+    blockers = [f"Field {f.get('number') or ''} {f.get('section')}: {f['field']}".replace('  ', ' ')
+                for f in meta.get('open_fields') or [] if f.get('field') not in filled_at_finalize]
+    blockers += [f"Upload {m.get('title')} (item {', '.join(m.get('items') or [m.get('number') or ''])})"
+                 for m in meta.get('missing_sections') or []]
+    blockers += [f"Client form {f['form']}: {f['reason']}" for f in meta.get('open_forms') or []]
+    if any(f.get('field') == settings['stamp'] for f in meta.get('open_fields') or []):
+        with tempfile.TemporaryDirectory() as workdir:
+            if not _signatory_artwork(cfg, workdir)[1]:
+                blockers.append(f"No company stamp is stored for {cfg['company'].get('signatory')}")
+    return blockers
+
+
+def request_finalize(actor, quote_id, payload):
+    """Finalize a submission-order proposal: re-render it as "Rev. N" with the issue date on the
+    cover, headers, letter and signing dates, and the stored company stamp. Refused while any
+    other field, upload or client form is open. Payload: expected_version, reason, optional
+    issue_date (YYYY-MM-DD, default today)."""
+    from datetime import date
+
+    if not isinstance(payload, dict) or not {'expected_version', 'reason'} <= set(payload) \
+            or set(payload) - {'expected_version', 'reason', 'issue_date'}:
+        raise ValidationError({'detail': 'Provide expected_version, reason and optionally issue_date.'})
+    try:
+        issue_date = date.fromisoformat(payload['issue_date']) if payload.get('issue_date') else date.today()
+    except (TypeError, ValueError):
+        raise ValidationError({'issue_date': 'Give the issue date as YYYY-MM-DD.'}) from None
+    if abs((issue_date - date.today()).days) > 30:
+        raise ValidationError({'issue_date': 'The issue date must be within 30 days of today.'})
+
+    def prepare(latest):
+        if not version_config(latest.content).get('submission_form'):
+            raise ValidationError({'detail': 'Finalize applies to submission-order proposals.'})
+        blockers = finalize_blockers(latest.content)
+        if blockers:
+            raise ValidationError({'detail': f'{len(blockers)} item(s) are still open; complete them before '
+                                             f'finalizing.', 'open_items': blockers[:200]})
+        previous = [value for value in QuoteTechnicalProposalVersion.objects.filter(
+            quote_id=latest.quote_id, content__build_meta__issue__stage='final').values_list(
+            'content__build_meta__issue__revision', flat=True) if isinstance(value, int)]
+        revision = max(previous) + 1 if previous else 0
+        return {'issue': {'stage': 'final', 'revision': revision, 'date': issue_date.isoformat(),
+                          'finalized_by': str(actor.pk), 'finalized_at': timezone.now().isoformat()}}
+
+    return _queue_edit(actor, quote_id, payload, prepare, 'technical_proposal_finalized')
+
+
+MAX_REFERENCE_BYTES = 30 * 1024 * 1024
+
+
+def request_approved_reference(actor, quote_id, payload, data, name):
+    """Queue the import of the bid team's approved draft (Word) as each section's approved text.
+
+    Submission-order tenders only. The draft is split at its item dividers and matched to the
+    current outline by number or title (proposal_engine.reference_import); every block is checked
+    before anything is queued. The text is stored on the new version per section, where reviewers
+    edit it; the layout (cover, contents, dividers, header, footer) stays the Rejlers template's.
+    No AI, no tender access. Payload: expected_version, reason."""
+    import hashlib
+
+    from proposal_engine.reference_import import ReferenceImportError, split_reference
+    from proposal_engine.rich_blocks import RichBlockError, validate_block
+
+    if not isinstance(payload, dict) or set(payload) != {'expected_version', 'reason'}:
+        raise ValidationError({'detail': 'Provide expected_version and reason.'})
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > MAX_REFERENCE_BYTES \
+            or not str(name or '').casefold().endswith('.docx'):
+        raise ValidationError({'file': 'Provide the approved draft as a Word (.docx) file of at most 30 MB.'})
+
+    def prepare(latest):
+        cfg = version_config(latest.content)
+        if not cfg.get('submission_form'):
+            raise ValidationError({'detail': 'Approved text is imported for submission-order tenders only.'})
+        with tempfile.NamedTemporaryFile(suffix='.docx') as handle:
+            handle.write(data)
+            handle.flush()
+            try:
+                found, report = split_reference(handle.name, cfg['sections'])
+                sections = {key: {'blocks': [validate_block(block) for block in value['blocks']],
+                                  'divider': value['divider']} for key, value in found.items()}
+            except (ReferenceImportError, RichBlockError, ValueError) as error:
+                raise ValidationError({'file': f'The approved draft cannot be read: {error}'}) from None
+        return {'approved_reference': {'sections': sections, 'source': {
+                    'name': Path(str(name)).name[:200], 'sha256': hashlib.sha256(data).hexdigest()}},
+                'import_report': [list(row) for row in report]}
+
+    return _queue_edit(actor, quote_id, payload, prepare, 'technical_proposal_text_imported')
 
 
 def request_layout_edit(actor, quote_id, payload):
@@ -537,8 +705,13 @@ def run_build_job(job_id):
             content, rendered = _generate(quote, actor, job, report, selection)
         _acceptance(content, rendered['pdf'])
         try:
+            version_cfg = version_config(content)
+            if version_cfg.get('submission_form'):
+                # Separate submission files first, then the combined binder becomes the internal copy.
+                content['build_meta']['sections_archive'] = _store_sections_archive(
+                    quote, actor, job, content, rendered, version_cfg)
             with open(rendered['pdf'], 'rb') as handle:
-                deliverable = _store_deliverable(quote, actor, job, handle)
+                deliverable = _store_deliverable(quote, actor, job, handle, content)
             content['build_meta']['deliverable'] = deliverable
             content['build_meta']['word'] = _store_word(quote, job, rendered['docx'])
         finally:
@@ -565,6 +738,7 @@ def run_build_job(job_id):
         _finish(job, 'failed', error_code=code)
         return {'processed': True, 'status': 'failed'}
     except Exception:
+        logger.exception('Technical proposal build %s failed; it will be retried', job.pk)
         # Leave the lease to expire; the dispatcher retries until MAX_ATTEMPTS.
         ProposalBuildJob.objects.filter(pk=job.pk, lease_token=job.lease_token).update(
             error_code='build_failed', lease_until=timezone.now(), updated_at=timezone.now())
@@ -623,7 +797,9 @@ ARTIFACT_CHECKS = {'LEGACY_REFERENCE', 'UNRESOLVED_PROPOSAL_FIELD', 'INTERNAL_CO
                    'PROPOSAL_DATE_MISMATCH', 'PROPOSAL_MASTER_PROTECTED', 'PROPOSAL_MASTER_NOT_EDITABLE',
                    'PROPOSAL_FIGURE_MISSING', 'AUTHORED_OBJECT_LOST', 'TOC_PAGE_REFERENCE_UNVERIFIED',
                    'UNAPPROVED_HISTORICAL_ANNEX', 'UNAPPROVED_SIGNATURE_OR_STAMP', 'DUPLICATE_SUBMISSION_LETTER',
-                   'PROPOSAL_IDENTITY_MISMATCH', 'PDF_ACCEPTANCE_FAILED'}
+                   'PROPOSAL_IDENTITY_MISMATCH', 'PDF_ACCEPTANCE_FAILED',
+                   # submission-order layout: re-reported by every render
+                   'EVIDENCE_NOT_PLACED', 'SIGNATURE_NOT_STORED', 'CLIENT_FORM_OPEN'}
 
 
 def _section_state(version, key):
@@ -734,6 +910,11 @@ def _render_edit(quote, job):
     content = copy.deepcopy(latest.content)
     cfg = version_config(content)
     kinds = {s['key']: s['kind'] for s in cfg['sections']}
+    # Filled "[Insert …]" fields (apps.sales.proposal_fields): the item text of each section touched.
+    filled = (job.summary.get('field_values') or {}).get('sections') or {}
+    for section in content['sections']:
+        if section['key'] in filled:
+            section['blocks'] = filled[section['key']]
     inputs = _reviewer_inputs(content)
     current = next((s for s in content['sections'] if s['key'] == key), {}) if key else {}
     edited = job.summary.get('blocks', current.get('blocks') or [])
@@ -748,9 +929,15 @@ def _render_edit(quote, job):
             entry.update(override=True, blocks=edited)
     layout = job.summary['layout'] if 'layout' in job.summary else content.get('layout_override')
     drafted = {s['key']: {'blocks': edited if s['key'] == key else s.get('blocks') or []} for s in content['sections']
-               if kinds.get(s['key']) in ('authored', 'evidence', 'not_applicable')}
+               if kinds.get(s['key']) in ('authored', 'evidence', 'not_applicable') or s.get('approved_text')}
     for name, entry in inputs.items():
         drafted.setdefault(name, {'blocks': []}).update(entry)
+    for section in content['sections']:
+        if section.get('approved_text') and section['key'] in drafted:
+            drafted[section['key']]['approved'] = {'divider': section['approved_text'].get('divider')}
+    imported = (job.summary.get('approved_reference') or {}).get('sections') or {}
+    for name, value in imported.items():   # the bid team's approved draft, split per section
+        drafted[name] = {'blocks': value['blocks'], 'approved': {'divider': value['divider']}}
 
     next_number = (QuoteTechnicalProposalVersion.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
     facts = {name: item.get('value') for name, item in (content['build_meta'].get('facts') or {}).items()}
@@ -795,9 +982,13 @@ def _render_edit(quote, job):
         attachments = {k: materialize(u, Path(workdir) / 'evidence' / k) for k, u in evidence.items() if u}
         from .proposal_company_templates import with_templates
         attachments = with_templates(cfg, evidence_manifest, attachments, workdir, facts)
+        tender_forms = _tender_form_files(quote, job.requested_by, content['build_meta'].get('rft_correction'),
+                                          cfg, workdir)
+        facts.update(_issue_facts(cfg, workdir, job.summary.get('issue')))
         try:
             rendered = render(cfg, facts, drafted, requirements, traceability, converter, workdir,
-                              attachments=attachments, layout=layout, evidence_manifest=evidence_manifest)
+                              attachments=attachments, layout=layout, evidence_manifest=evidence_manifest,
+                              tender_forms=tender_forms)
         finally:
             converter.close()
         keep = Path(tempfile.mkdtemp(prefix='proposal_out_'))
@@ -808,12 +999,25 @@ def _render_edit(quote, job):
     findings = [f for f in content.get('build_findings') or []
                 if not (f.get('section') == key and f.get('code') in EDIT_SETTLES)
                 and not (f.get('severity') == 'INFO' and not f.get('section'))
-                and f.get('code') != 'LETTER_FROM_EOI'
+                and f.get('code') not in ('LETTER_FROM_EOI', 'REQUIRED_SECTION_MISSING')   # re-reported below
                 and not (cfg.get('rft_driven') and f.get('code') in ARTIFACT_CHECKS)]
     findings.extend(finding(s, c, m) for s, c, m in rendered['findings'])
+    reference = (job.summary.get('approved_reference') or {}).get('source') or {}
     if key:
         label = dict(review_units(cfg)).get(key, key)
         findings.append(finding('INFO', 'SECTION_EDITED', f'{label}: {job.reason}') | {'section': key})
+    elif imported:
+        findings.append(finding('INFO', 'APPROVED_TEXT_IMPORTED',
+                                f"Approved text for {len(imported)} sections from {reference.get('name')}: {job.reason}"))
+    elif job.summary.get('issue'):
+        issue = job.summary['issue']
+        findings.append(finding('INFO', 'PROPOSAL_FINALIZED',
+                                f"Issued as Rev. {issue['revision']} dated {issue['date']}: {job.reason}"))
+    elif filled:
+        record = job.summary['field_values']
+        who = f" from {record['person']['name']} (Employee Master Data)" if record.get('person') else ''
+        findings.append(finding('INFO', 'FIELDS_FILLED',
+                                f"{len(record.get('filled') or [])} field(s) filled{who}: {job.reason}"))
     else:
         findings.append(finding('INFO', 'LAYOUT_EDITED', f'Header and footer: {job.reason}'))
     for section in content['sections']:
@@ -823,6 +1027,18 @@ def _render_edit(quote, job):
                for item in section.get('attachments') or []):
             section['approved'], section['status'] = False, 'draft'
             section['requirement_review_basis'] = None
+        if section['key'] in filled:
+            section['approved'], section['status'], section['requirement_review_basis'] = False, 'draft', None
+            section['paragraphs'] = section['items'] = paragraph_records(section['key'], section['blocks'],
+                                                                         requirement_ids)
+        if section['key'] in imported:
+            section['blocks'] = imported[section['key']]['blocks']
+            section['approved_text'] = {**reference, 'divider': imported[section['key']]['divider'],
+                                        'imported_by': job.requested_by_id and str(job.requested_by_id),
+                                        'imported_at': timezone.now().isoformat(), 'job_id': str(job.pk)}
+            section['approved'], section['status'], section['requirement_review_basis'] = False, 'draft', None
+            section['paragraphs'] = section['items'] = paragraph_records(section['key'], section['blocks'],
+                                                                         requirement_ids)
         if key and section['key'] == key:
             if 'blocks' in job.summary and not job.summary.get('reset'):
                 section['blocks'] = edited
@@ -858,12 +1074,18 @@ def _render_edit(quote, job):
         content['build_meta']['facts'].update({key: {'value': value, 'source': 'Proposal workspace revision'}
                                                for key, value in current_revision.items()})
         content['build_meta']['facts'].update(addressee_provenance)
-    content['build_meta'] = {**content['build_meta'], 'job_id': str(job.pk), 'edited_section': key or 'layout',
+    content['build_meta'] = {**content['build_meta'], 'job_id': str(job.pk),
+                             'edited_section': key or ('finalize' if job.summary.get('issue') else
+                                                       'fields' if filled else 'layout'),
                              'evidence_pages': rendered['evidence_pages'],
-                             'excluded_evidence': rendered['excluded_evidence']}
+                             'excluded_evidence': rendered['excluded_evidence'],
+                             'missing_sections': rendered.get('missing') or [],
+                             'open_fields': rendered.get('open_fields') or [],
+                             **_issue_meta(job.summary.get('issue'), rendered)}
     content['build_findings'] = findings
     content['publication_validation'] = {'ready': False, 'blockers': []}
-    return content, {'pdf': pdf, 'docx': docx}
+    return content, {'pdf': pdf, 'docx': docx, 'original_forms': rendered.get('original_forms') or [],
+                     'signed_forms': rendered.get('signed_forms') or [], 'word_pdf': 'open_fields' in rendered}
 
 
 def _mapping_records(traceability, links):
@@ -952,6 +1174,11 @@ def _generate(quote, actor, job, report, selection):
     if targets and not same_outline(structure, prior_meta.get('rft_structure')):
         raise RFTStructureError('The governing technical bid structure changed. Generate a full new version.')
     cfg = structure_config(config(), structure)
+    carried = _approved_text_version(quote, latest, structure) if cfg.get('submission_form') else None
+    if carried is not None:
+        from .rft_structure import with_upload_pages
+
+        cfg = with_upload_pages(cfg, carried.content)   # the approved text is carried (see below)
     if (job.summary or {}).get('author') == 'deterministic':
         import copy
         cfg = copy.deepcopy(cfg)
@@ -964,6 +1191,23 @@ def _generate(quote, actor, job, report, selection):
     requirement_ids = {item['id'] for item in requirements}
     next_number = (QuoteTechnicalProposalVersion.objects.filter(quote=quote).aggregate(value=Max('version'))['value'] or 0) + 1
     facts, provenance = proposal_facts(quote, pool, cfg, next_number)
+    if (correction or {}).get('display_reference'):
+        # The bid team's printed bid number (cover, letters, headers, file names); the RADAI
+        # opportunity code stays the internal identifier.
+        facts['quote_ref'] = correction['display_reference']
+        provenance['quote_ref'] = {'value': facts['quote_ref'],
+                                   'source': f'Reviewed RFT correction (internal RADAI code {quote.deal.deal_code})'}
+    if (correction or {}).get('tender_title'):
+        # The full title as the tender states it (cover, letter subject), recorded by the reviewer.
+        facts['tender_title'] = correction['tender_title']
+        provenance['tender_title'] = {'value': facts['tender_title'], 'source': 'Reviewed RFT correction (tender title)'}
+    if (correction or {}).get('tender_reference'):
+        facts['tender_reference'] = correction['tender_reference']
+        provenance['tender_reference'] = {'value': facts['tender_reference'],
+                                          'source': 'Reviewed RFT correction (printed tender reference)'}
+    # Cover logos: the ICV logo is printed for UAE tenders only.
+    facts['client_country'] = str(getattr(quote.client, 'country', '') or '')
+    facts['_submission_form'] = bool(cfg.get('submission_form'))
     facts['_requirements'] = requirements
     from .technical_proposal_authoring import ProviderStop
 
@@ -1234,6 +1478,24 @@ def _generate(quote, actor, job, report, selection):
     if 'rft_number' not in facts:
         findings.append(finding('WARN', 'META_MISSING', 'Required fact `rft_number` could not be extracted'))
 
+    # Approved text (imported from the bid team's approved draft, then reviewer-edited) is kept by
+    # every regeneration of the same outline; the drafts above are used only where there is none.
+    approved_text = {}
+    if carried is not None:
+        known = {s['key'] for s in cfg['sections']}
+        approved_text = {s['key']: s for s in carried.content.get('sections') or []
+                         if s.get('approved_text') and s['key'] in known}
+        if carried.version != latest.version:
+            findings.append(finding('INFO', 'APPROVED_TEXT_RESTORED',
+                                    f'Approved text carried from V{carried.version} (V{latest.version} held none for '
+                                    'this outline).'))
+    elif same_template and any(s.get('approved_text') for s in latest.content.get('sections') or []):
+        findings.append(finding('WARN', 'APPROVED_TEXT_NOT_CARRIED',
+                                'The tender outline changed since the approved text was imported; the sections were '
+                                'drafted again. Import the approved text again for the new outline.'))
+    for name, section in approved_text.items():
+        drafted[name] = {'blocks': section.get('blocks') or []}   # the quality checks read the printed text
+
     # Quality blockers from submitted-bid defects (DEC-TP-002): durations, start date, Appendix II, blank rows.
     planning_project, _ = connected_planning(quote, actor)
     drafted_sections = [{'key': s['key'], 'title': s['title'], 'blocks': drafted[s['key']]['blocks']}
@@ -1244,6 +1506,9 @@ def _generate(quote, actor, job, report, selection):
     render_input = {key: dict(value) for key, value in drafted.items()}
     for name, entry in inputs.items():
         render_input.setdefault(name, {'blocks': []}).update(entry)
+    for name, section in approved_text.items():
+        render_input[name] = {'blocks': section.get('blocks') or [],
+                              'approved': {'divider': section['approved_text'].get('divider')}}
     with tempfile.TemporaryDirectory(prefix='proposal_build_') as workdir:
         from .proposal_figures import figure_images, with_images
 
@@ -1254,9 +1519,12 @@ def _generate(quote, actor, job, report, selection):
         attachments = with_templates(cfg, evidence_manifest, attachments, workdir, facts)
         render_input = with_images(render_input, figure_images(
             quote.deal, [value.get('blocks') for value in render_input.values()], workdir))
+        tender_forms = _tender_form_files(quote, actor, correction, cfg, workdir)
+        facts.update(_issue_facts(cfg, workdir))
         try:
             rendered = render(cfg, facts, render_input, requirements, traceability, converter, workdir,
-                              attachments=attachments, layout=layout, evidence_manifest=evidence_manifest)
+                              attachments=attachments, layout=layout, evidence_manifest=evidence_manifest,
+                              tender_forms=tender_forms)
         finally:
             converter.close()
         findings.extend(finding(s, c, m) for s, c, m in rendered['findings'])
@@ -1280,8 +1548,10 @@ def _generate(quote, actor, job, report, selection):
         blocks = (((rendered.get('filled') or {}).get(key) or inputs[key]['blocks']) if override
                   else rendered['generated'].get(key)) if kind in (
             'cover', 'letter', 'compliance') else drafted.get(key, {}).get('blocks') or []
+        if key in approved_text:
+            blocks = approved_text[key].get('blocks') or []
         paragraphs = paragraph_records(key, blocks, requirement_ids) if kind not in (
-            'cover', 'letter', 'compliance') or override else []
+            'cover', 'letter', 'compliance') or override or key in approved_text else []
         if kind in ('cover', 'letter', 'compliance') and not paragraphs:
             paragraphs = [{'id': f'PAR-{key}', 'kind': 'generated', 'text': f'{title} (generated from the template)',
                            'requirement_ids': [], 'evidence_ids': []}]
@@ -1298,6 +1568,7 @@ def _generate(quote, actor, job, report, selection):
             'approved': approved, 'status': 'approved' if approved else 'draft',
             'parent': spec.get('parent'), 'depth': spec.get('depth', 1), 'rft': spec.get('rft'),
             'requirement_review_basis': previous.get('requirement_review_basis') if approved else None,
+            **({'approved_text': approved_text[key]['approved_text']} if key in approved_text else {}),
         })
     registry = {cid: {'kind': pool_by_id[cid]['kind'], 'source': pool_by_id[cid]['source'],
                       'location': pool_by_id[cid]['location'], 'excerpt': pool_by_id[cid]['text'][:600]}
@@ -1310,7 +1581,7 @@ def _generate(quote, actor, job, report, selection):
                                                 'location': f"page {block.get('page')}",
                                                 'excerpt': str(block.get('caption') or '')[:600]}
     content = {
-        'title': f"{quote.deal.deal_code} Technical Proposal", 'template_version': TEMPLATE_VERSION,
+        'title': f"{facts['quote_ref']} Technical Proposal", 'template_version': TEMPLATE_VERSION,
         'client_name': quote.client.company_name, 'opportunity_title': quote.deal.deal_name,
         'opportunity_reference': quote.deal.deal_code, 'proposal_number': quote.quote_number,
         'revision': next_number, 'issue_date': facts['date'],
@@ -1336,7 +1607,10 @@ def _generate(quote, actor, job, report, selection):
                        'facts': provenance, 'labels': labels, 'author_mode': cfg['author'].get('mode', 'ai'),
                        'rft_structure': structure, 'rft_correction': correction, 'evidence_pages': rendered['evidence_pages'],
                        'package_notes': package_notes or {}, 'excluded_evidence': rendered['excluded_evidence'],
-                       'code': facts.get('_build_identity') or {},
+                       'missing_sections': rendered.get('missing') or [],
+                       **({'open_fields': rendered['open_fields'], **_issue_meta(None, rendered)}
+                          if 'open_fields' in rendered else {}),
+                       'code':facts.get('_build_identity') or {},
                        # Every tender package in order, as the PDF acceptance check expects them.
                        'tender_basis': facts['_tender_basis'],
                        'packages': (facts['_tender_basis'] or {}).get('packages') or [
@@ -1355,10 +1629,74 @@ def _generate(quote, actor, job, report, selection):
     content['_tender_scope'] = build_scope(facts=facts, provenance=provenance, pool=pool, config=cfg,
                                            sections=drafted_sections, requirements=requirements,
                                            truncated=False, precedence=precedence)
-    return content, {'pdf': pdf, 'docx': docx}
+    return content, {'pdf': pdf, 'docx': docx, 'original_forms': rendered.get('original_forms') or [],
+                     'signed_forms': rendered.get('signed_forms') or [], 'word_pdf': 'open_fields' in rendered}
 
 
-def _store_deliverable(quote, actor, job, handle):
+def printed_reference(quote, content):
+    """The bid number printed on the proposal and its file names: the reviewed bid-folder number
+    when the version records one, else the opportunity code."""
+    fact = ((content or {}).get('build_meta') or {}).get('facts', {}).get('quote_ref') or {}
+    return fact.get('value') or quote.deal.deal_code
+
+
+def output_names(reference):
+    """File names of a submission-order build's outputs beside the proposal PDF."""
+    return {'word': f'{reference} Technical Proposal.docx',
+            'sections': f'{reference} Technical Proposal - Sections.zip',
+            'missing': f'{reference} Technical Proposal - Missing Items.txt',
+            'internal': f'{reference} Technical Proposal - INTERNAL REVIEW ONLY.pdf'}
+
+
+def _signatory_artwork(cfg, workdir):
+    """The signatory's stored signature and stamp (their RADAI profile) as image files, or None.
+
+    Used only when the profile belongs to the configured signatory. Nothing is copied from another
+    document; without a stored image the field stays open and blocks publication."""
+    from apps.procurement.services.purchase_order_approval_artwork import approval_image_stream
+    from apps.users.digital_stamps import digital_stamp_profile
+
+    profile = digital_stamp_profile()
+    if profile is None:
+        return None, None
+    user = profile.user
+    signatory = ' '.join(str(cfg['company'].get('signatory') or '').split()).casefold()
+    full = ' '.join(f'{user.first_name} {user.last_name}'.split()).casefold()
+    if not full or full not in signatory:
+        return None, None
+    paths = []
+    for name, value in (('signature', profile.signature_image), ('stamp', profile.stamp_image)):
+        stream = approval_image_stream(value)
+        if stream is None:
+            paths.append(None)
+            continue
+        path = Path(workdir) / f'signatory-{name}.png'
+        path.write_bytes(stream.read())
+        paths.append(str(path))
+    return paths[0], paths[1]
+
+
+def _issue_facts(cfg, workdir, issue=None):
+    """The one status/date setting of a submission-order build: a draft prints "Draft" and the build
+    date; a finalized version prints "Rev. N" and its issue date (cover, headers, letter and the
+    signing dates), with the stamp. Plus the stored signature for every build."""
+    if not cfg.get('submission_form'):
+        return {}
+    signature, stamp = _signatory_artwork(cfg, workdir)
+    facts = {'issue_stage': 'draft', 'status': 'Draft', 'signature_image': signature, 'stamp_image': stamp}
+    if (issue or {}).get('stage') == 'final':
+        from datetime import date
+
+        from .technical_proposal_authoring import _ordinal
+
+        day = date.fromisoformat(issue['date'])
+        revision = int(issue['revision'])
+        facts.update(issue_stage='final', status=f'Rev. {revision}', revision=revision, date=day.strftime('%d %B %Y'),
+                     revision_line=f'REV {revision}, {_ordinal(day.day)} {day.strftime("%B %Y").upper()}')
+    return facts
+
+
+def _store_deliverable(quote, actor, job, handle, content=None):
     """Store the PDF as the next version of the proposal's single deliverable document.
 
     It is filed in the bid's "2. Technical Proposal" folder (Sales Proposal Engineering structure),
@@ -1369,7 +1707,7 @@ def _store_deliverable(quote, actor, job, handle):
     from .private_attachments import upload_private_file
     from .proposal_folder_copy import ensure_bid_structure
 
-    name = config()['deliverable']['name'].format(quote_ref=quote.deal.deal_code)
+    name = config()['deliverable']['name'].format(quote_ref=printed_reference(quote, content))
     data = handle.read()
     handle.seek(0)
     digest = hashlib.sha256(data).hexdigest()
@@ -1379,6 +1717,56 @@ def _store_deliverable(quote, actor, job, handle):
                                   subfolder_id=folder)
     return {'file_id': item['id'], 'name': name, 'sha256': digest, 'size': len(data),
             'document_version': item.get('version')}
+
+
+def _store_output(quote, actor, job, name, data, purpose):
+    """File one more build output in the bid's "2. Technical Proposal" folder (idempotent per job)."""
+    from django.core.files.base import ContentFile
+    from proposal_engine.config import load_config
+
+    from .private_attachments import upload_private_file
+    from .proposal_folder_copy import ensure_bid_structure
+
+    digest = hashlib.sha256(data).hexdigest()
+    request_id = uuid.uuid5(uuid.NAMESPACE_URL, f'proposal_build:{job.pk}:{purpose}:{digest}')
+    folder = ensure_bid_structure(actor, quote.deal).get(load_config(None)['thomas_layout']['folder'])
+    item, _ = upload_private_file(quote.deal, actor, OUTPUT_FOLDER, ContentFile(data, name=name), request_id,
+                                  subfolder_id=folder)
+    return {'file_id': item['id'], 'name': name, 'sha256': digest, 'size': len(data),
+            'document_version': item.get('version')}
+
+
+def _store_sections_archive(quote, actor, job, content, rendered, cfg):
+    """Submission-order tender: one PDF per tender item in a zip, the missing-items report beside
+    it, and the combined binder stamped as the internal review copy."""
+    from .proposal_sections_archive import build_archive, missing_report, stamp_internal
+
+    reference = printed_reference(quote, content)
+    # The page range of every printed section, as recorded on the version (same as the binder).
+    section_pages = {section['key']: section['pages'] for section in content.get('sections') or []
+                     if section.get('pages')}
+    client = ((content.get('build_meta') or {}).get('facts', {}).get('client') or {}).get('value') or 'Client'
+    names = output_names(reference)
+    data, manifest = build_archive(cfg, rendered['pdf'], section_pages, originals=rendered.get('original_forms'),
+                                   originals_folder=f'{client} Original Forms for Signing',
+                                   signed=rendered.get('signed_forms'),
+                                   signed_folder=f'{client} Original Forms - Signed Copies')
+    archive = _store_output(quote, actor, job, names['sections'], data, 'sections')
+    missing = content['build_meta'].get('missing_sections') or []
+    report = missing_report(reference, quote.deal.deal_code, missing, content.get('build_findings') or [],
+                            open_fields=content['build_meta'].get('open_fields'))
+    stored_report = _store_output(quote, actor, job, names['missing'], report.encode('utf-8'), 'missing')
+    stored = {'archive': archive, 'files': manifest, 'missing_report': stored_report}
+    if rendered.get('word_pdf'):
+        # The submission files (proposal PDF, zip) stay clean, as converted from the Word file; the
+        # editable Word file and a separate combined copy marked for internal review go beside them.
+        stored['word'] = _store_output(quote, actor, job, names['word'], Path(rendered['docx']).read_bytes(), 'word')
+        internal = Path(rendered['pdf']).with_name('internal-review.pdf')
+        stored['internal_review'] = _store_output(quote, actor, job, names['internal'],
+                                                  stamp_internal(rendered['pdf'], internal), 'internal')
+    else:
+        stamp_internal(rendered['pdf'])   # a binder build is itself the internal review copy
+    return stored
 
 
 def acceptance_expectations(content):
@@ -1481,11 +1869,12 @@ def stored_output(actor, quote_id, version_row, kind):
         if not deliverable:
             raise ValidationError({'workspace': 'This version has no proposal PDF.'})
         stream, _ = download_workspace_file(quote.deal, actor, OUTPUT_FOLDER, deliverable['file_id'])
-        return stream, f"{quote.deal.deal_code} Technical Proposal V{version_row.version}.pdf"
+        return stream, f"{printed_reference(quote, version_row.content)} Technical Proposal V{version_row.version}.pdf"
     word = meta.get('word')
     if not word:
         raise ValidationError({'workspace': 'This version has no Word file.'})
     from .opportunity_workspace import require_access
     require_access(actor, quote.deal, 'export')
     storage, _ = _storage()
-    return storage.open(word['storage_name'], 'rb'), f"{quote.deal.deal_code} Technical Proposal V{version_row.version}.docx"
+    return (storage.open(word['storage_name'], 'rb'),
+            f"{printed_reference(quote, version_row.content)} Technical Proposal V{version_row.version}.docx")
