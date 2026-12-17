@@ -116,8 +116,10 @@ def ask_models(user):
 
 
 def ai_ready(user):
+    """True when ``ask_models`` would offer a model, without asking the providers for their model lists."""
+    from apps.core.ai_workspace_views import CHAT_ENGINES, chat_models
     try:
-        return bool(ask_models(user))
+        return any(not row.get('free') and row['provider'] in CHAT_ENGINES for row in chat_models(user))
     except Exception:
         return False
 
@@ -196,7 +198,10 @@ def ask_kpis(report, question, user):
     from apps.core.ai_workspace_views import CHAT_ENGINES, note_provider_failure
     from apps.hr_core.assistant import redact_external_prompt
     from apps.pid_checker_v2.services.radai_chat import answer_question
-    models = ask_models(user) if ai_ready(user) else []
+    try:
+        models = ask_models(user)
+    except Exception:
+        models = []
     if not models:
         raise AIUnavailable()
     ai_budget.gate(user, None)

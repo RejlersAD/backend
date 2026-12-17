@@ -8,8 +8,9 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db import IntegrityError, transaction
-from django.db.models import F, Max, OuterRef, Q, Subquery, Sum
+from django.db.models import F, Max, Q, Sum
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -32,6 +33,7 @@ TRAINING_DEADLINE = getattr(settings, 'AI_KPI_TRAINING_DEADLINE', date(2027, 6, 
 FTE_HOURS = getattr(settings, 'AI_KPI_FTE_HOURS_PER_MONTH', 160)
 ACTIVE_DAYS = 30
 TREND_MONTHS = 6
+PAST_MONTH_CACHE_SECONDS = 24 * 60 * 60
 STAFF_STATUSES = ['active', 'probation', 'notice_period']
 DELIVERY = Q(department__istartswith='delivery')
 MEASURED_NET = F('baseline_minutes') - F('ai_minutes') - F('review_minutes') - F('rework_minutes')
@@ -97,22 +99,41 @@ def staff_scope(organization_id=None, department='all', current=True):
     return rows.filter(DELIVERY) if department == 'delivery' else rows
 
 
-def _last_seen(rows, end):
-    """Latest signed-in request or recorded screen visit before ``end``."""
-    request = SystemActivity.objects.filter(user_id=OuterRef('user_id'), activity_type='api_request', timestamp__lt=end)
-    screen = ActivityEvent.objects.filter(user_id=OuterRef('user_id'), timestamp__lt=end)
-    return rows.annotate(seen_request=Subquery(request.order_by('-timestamp').values('timestamp')[:1]),
-                         seen_screen=Subquery(screen.order_by('-timestamp').values('timestamp')[:1]))
+def _active_user_ids(start, end):
+    """Accounts with a signed-in request or recorded screen visit from ``start`` up to ``end``.
+
+    One pass over the period for everyone: looking up each person separately takes minutes on a large activity log.
+    """
+    period = {'user_id__isnull': False, 'timestamp__gte': start, 'timestamp__lt': end}
+    requests = SystemActivity.objects.filter(activity_type='api_request', **period)
+    screens = ActivityEvent.objects.filter(**period)
+    return {pk for rows in (requests, screens) for pk in rows.order_by().values_list('user_id', flat=True).distinct()}
 
 
-def _active(rows, start):
-    return rows.filter(Q(seen_request__gte=start) | Q(seen_screen__gte=start))
+def _past_active_user_ids(start, end):
+    """The same for a finished month. Its activity no longer changes, so it is read once a day."""
+    key = f'ai-kpi-active-users:{end.date().isoformat()}:{ACTIVE_DAYS}'
+    found = cache.get(key)
+    if found is None:
+        found = _active_user_ids(start, end)
+        cache.set(key, found, PAST_MONTH_CACHE_SECONDS)
+    return found
+
+
+def _last_seen(user_ids, end):
+    """{account: latest activity before ``end``} for the people on one page."""
+    seen = {}
+    for rows in (SystemActivity.objects.filter(activity_type='api_request'), ActivityEvent.objects.all()):
+        latest = rows.filter(user_id__in=user_ids, timestamp__lt=end).order_by().values('user_id').annotate(last=Max('timestamp'))
+        for row in latest:
+            seen[row['user_id']] = max(filter(None, (seen.get(row['user_id']), row['last'])))
+    return seen
 
 
 def _active_kpi(staff, total, now):
     first = (SystemActivity.objects.filter(activity_type='api_request').order_by('timestamp')
              .values_list('timestamp', flat=True).first())
-    count = _active(_last_seen(staff, now), now - timedelta(days=ACTIVE_DAYS)).count()
+    count = staff.filter(user_id__in=_active_user_ids(now - timedelta(days=ACTIVE_DAYS), now)).count()
     trend = []
     for year, month in recent_months(now):
         end = month_bounds(year, month)[1]
@@ -123,7 +144,7 @@ def _active_kpi(staff, total, now):
         elif first and first <= start:
             # Dated staff history does not exist, so past months use today's staff who had joined by then.
             joined = staff.filter(join_date__lt=end.date())
-            used, size = _active(_last_seen(joined, end), start).count(), joined.count()
+            used, size = joined.filter(user_id__in=_past_active_user_ids(start, end)).count(), joined.count()
             row.update(numerator=used, denominator=size, value=_pct(used, size))
         trend.append(row)
     needed = -(-total * ACTIVE_TARGET // 100)
@@ -292,15 +313,16 @@ def _person(row):
 
 def _active_records(rows, state, window, now):
     since = now - timedelta(days=ACTIVE_DAYS)
-    rows = _last_seen(rows, now)
     if state == 'yes':
-        rows = _active(rows, since)
+        rows = rows.filter(user_id__in=_active_user_ids(since, now))
     elif state == 'no':
-        rows = rows.filter(Q(seen_request__isnull=True) | Q(seen_request__lt=since), Q(seen_screen__isnull=True) | Q(seen_screen__lt=since))
+        rows = rows.exclude(user_id__in=_active_user_ids(since, now))
+    people = list(rows.order_by('first_name', 'last_name', 'pk')[window])
+    last_seen = _last_seen([row.user_id for row in people], now)
     results = []
-    for row in rows.order_by('first_name', 'last_name', 'pk')[window]:
+    for row in people:
         # Last day only: pages, modules and times of day never leave this endpoint.
-        seen = max([t for t in (row.seen_request, row.seen_screen) if t], default=None)
+        seen = last_seen.get(row.user_id)
         results.append({**_person(row), 'active': bool(seen and seen >= since),
                         'last_active': seen.astimezone(DUBAI).date() if seen else None})
     return rows.count(), results

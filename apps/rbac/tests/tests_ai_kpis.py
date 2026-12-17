@@ -6,7 +6,10 @@ import json
 
 from django.apps import apps
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.db import connection
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.test import APIRequestFactory, force_authenticate
 
@@ -47,6 +50,7 @@ class PeriodTests(SimpleTestCase):
 
 class KpiTests(TestCase):
     def setUp(self):
+        cache.clear()  # finished months are kept for a day
         self.rad = Organization.objects.get_or_create(code='REJ_UAE', defaults={'name': 'Rejlers Abu Dhabi'})[0]
         self.rin = Organization.objects.get_or_create(code='REJ_RIN', defaults={'name': 'Rejlers India (RIN)'})[0]
         self.admin_role = Role.objects.get_or_create(code='admin', defaults={'name': 'Admin', 'level': 2})[0]
@@ -124,6 +128,25 @@ class KpiTests(TestCase):
         self.assertEqual(sum(r['active'] for r in rows), 2)
         # The list discloses a day only, never pages or times.
         self.assertEqual(set(rows[0]), {'id', 'name', 'department', 'active', 'last_active'})
+
+    def test_active_users_take_the_same_number_of_queries_for_any_number_of_staff(self):
+        def queries():
+            cache.clear()
+            with CaptureQueriesContext(connection) as seen:
+                kpi_report(self.root, now=NOW)
+                kpi_records(self.root, None, 'active', now=NOW)
+            # No search of the log may be repeated per person: that never finished on the live activity log.
+            self.assertFalse([q for q in seen.captured_queries if 'system_activity' in q['sql'] and q['sql'].count('SELECT') > 1])
+            return len(seen)
+        self.request_at(self.person(1), NOW - timedelta(days=200))
+        before = queries()
+        for number in range(2, 9):
+            self.request_at(self.person(number), NOW - timedelta(days=number))
+        self.assertEqual(queries(), before)
+
+    def test_the_figures_do_not_wait_for_ai_providers(self):
+        with patch('apps.rbac.ai_kpi_insights.ask_models', side_effect=AssertionError('must not be called')):
+            self.assertIn(self.call('get', self.root).data['ai_available'], (True, False))
 
     def test_active_trend_is_blank_before_recording_began(self):
         one, two = self.person(1), self.person(2, joined=date(2026, 11, 15))
