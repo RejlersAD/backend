@@ -17,6 +17,7 @@ from .pay_option_views import (
     company_cost_item, company_cost_list, company_costs, emiratisation, pay_option_proposal, pay_option_send,
     salary_advances,
 )
+from .roster_check_views import roster_check, roster_check_decide
 
 router = DefaultRouter()
 router.register(r'employees',    PayrollEmployeeViewSet,    basename='payroll-employee')
@@ -34,6 +35,8 @@ urlpatterns = [
     path('attendance-summary/', attendance_summary,     name='payroll-engine-attendance-summary'),
     path('valueframe/<int:import_id>/proposal/', valueframe_payroll_proposal, name='payroll-engine-vf-proposal'),
     path('valueframe/<int:import_id>/send/',     valueframe_payroll_send,     name='payroll-engine-vf-send'),
+    path('roster-check/',           roster_check,        name='payroll-engine-roster-check'),
+    path('roster-check/<uuid:pk>/', roster_check_decide, name='payroll-engine-roster-check-decide'),
     # These must stay above the general pay option address
     path('pay-options/salary-advance/', salary_advances, name='payroll-engine-salary-advances'),
     path('pay-options/company-costs/',  company_costs,   name='payroll-engine-company-costs'),
