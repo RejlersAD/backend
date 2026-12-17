@@ -239,6 +239,7 @@ class PayrollRunSerializer(serializers.ModelSerializer):
     can_hr_approve = serializers.SerializerMethodField()
     can_finance_approve = serializers.SerializerMethodField()
     can_release = serializers.SerializerMethodField()
+    can_prepare_payments = serializers.SerializerMethodField()
 
     def _can_transition(self, obj, target):
         from .services.workflow import can_transition
@@ -254,11 +255,17 @@ class PayrollRunSerializer(serializers.ModelSerializer):
     def get_can_release(self, obj):
         return self._can_transition(obj, catalog.Status.RELEASED)
 
+    def get_can_prepare_payments(self, obj):
+        from .services.payments import PAYABLE_STATUSES, can_prepare_payments
+        request = self.context.get('request')
+        return bool(request and obj.status in PAYABLE_STATUSES and can_prepare_payments(request.user))
+
     class Meta:
         model = PayrollRun
         fields = [
             'id', 'year', 'month', 'cycle_code',
             'status', 'status_label', 'can_hr_approve', 'can_finance_approve', 'can_release',
+            'can_prepare_payments',
             'source_type',
             'employee_count', 'total_gross', 'total_deductions', 'total_net',
             'total_hours', 'total_days',

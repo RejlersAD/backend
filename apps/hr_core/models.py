@@ -361,6 +361,14 @@ class EmployeeMaster(TimeStampedModel):
     payroll_effective_from = models.DateField(null=True, blank=True)
     payroll_effective_to = models.DateField(null=True, blank=True)
     payroll_notes = models.TextField(blank=True, default='')
+
+    # UAE professional level of the job (MOHRE). Levels 1 to 5 count as skilled.
+    SKILL_LEVEL_CHOICES = [
+        (1, 'Managers'), (2, 'Professionals'), (3, 'Technicians and associate professionals'), (4, 'Clerical support'),
+        (5, 'Service and sales'), (6, 'Skilled agriculture'), (7, 'Craft and trades'),
+        (8, 'Plant and machine operators'), (9, 'Elementary occupations'),
+    ]
+    skill_level = models.PositiveSmallIntegerField(null=True, blank=True, choices=SKILL_LEVEL_CHOICES)
     
     # ========================================
     # CONTACT INFORMATION

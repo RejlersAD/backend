@@ -762,3 +762,20 @@ class PayrollAccountingExport(models.Model):
     class Meta:
         db_table = 'payroll_engine_accounting_export'
         ordering = ['-created_at']
+
+
+class PayrollCompanyCost(models.Model):
+    """A cost the company pays for a person. Used only in the company costs report, never on a payslip."""
+    TYPE_CHOICES = [('medical', 'Medical insurance'), ('visa', 'Visa'), ('permit', 'Work permit')]
+    employee = models.ForeignKey('hr_core.EmployeeMaster', on_delete=models.CASCADE, related_name='payroll_company_costs')
+    cost_type = models.CharField(max_length=16, choices=TYPE_CHOICES)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        db_table = 'payroll_engine_company_cost'
+        ordering = ['-start_date', '-pk']
+        indexes = [models.Index(fields=['start_date', 'end_date'], name='ix_payroll_cost_period')]

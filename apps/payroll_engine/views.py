@@ -39,8 +39,9 @@ from .serializers import (
     PayrollAccountingExportSerializer, PayrollComplianceCheckSerializer,
     PayrollPaymentBatchSerializer,
 )
-from .services import excel_export, excel_import, run_generator, workflow
-from .services import bulk_deduction, comparison as comparison_service
+from .services import sif
+from .services import excel_export, excel_import, pay_items, run_generator, workflow
+from .services import bulk_deduction, comparison as comparison_service, payments
 from .services.calculator import recompute_payslip_totals, recompute_run_totals
 
 
@@ -160,6 +161,7 @@ def catalog_view(request):
         .distinct()
         .order_by('designation')
     )
+    from .services import pay_options
     payload = {
         'currency': CURRENCY,
         'workflow_statuses': catalog.WORKFLOW_STATUSES,
@@ -177,7 +179,9 @@ def catalog_view(request):
         'departments': _depts,
         'designations': _desigs,
     }
-    return Response(CatalogSerializer(payload).data)
+    uae_options = [{'key': key, 'title': pay_options.TITLES[key]}  # the ones switched on
+                   for key in pay_options.uae_pay_options(pay_options.TITLES)]
+    return Response({**CatalogSerializer(payload).data, 'uae_pay_options': uae_options})
 
 
 # ── Dashboard summary ───────────────────────────────────────────────
@@ -430,7 +434,7 @@ class PayrollEmployeeViewSet(viewsets.ModelViewSet):
             return
         try:
             (Payslip.objects
-             .filter(employee=employee, run__status=catalog.Status.DRAFT)
+             .filter(employee_id=employee.pk, run__status=catalog.Status.DRAFT)
              .update(**snap_updates))
         except Exception:
             # Updating the employee is the primary operation. A legacy draft
@@ -568,7 +572,7 @@ class PayrollEmployeeViewSet(viewsets.ModelViewSet):
 
 # ── PayrollRun CRUD + workflow + Excel ──────────────────────────────
 class PayrollRunViewSet(viewsets.ModelViewSet):
-    business_approval_actions = {'hr_approve', 'finance_approve', 'release'}
+    business_approval_actions = {'hr_approve', 'finance_approve', 'release', 'payment_batch'}
     # PayrollRunSerializer exposes hr_approved_by/finance_approved_by/
     # released_by/created_by as plain FK fields — without select_related each
     # one fires its own query per row (N+1) whenever non-null.
@@ -604,14 +608,13 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
             return Response({'error': 'year and month (1-12) required.'}, status=400)
         overwrite = str(request.data.get('overwrite') or '').lower() in ('true', '1', 'yes')
         note = request.data.get('note') or ''
-        # working_days: HR-supplied, defaults to catalog constant
-        from .catalog import DEFAULT_WORKING_DAYS_PER_MONTH
+        # working_days: HR-supplied. When missing, the generator keeps the draft's value.
         try:
-            working_days = int(request.data.get('working_days') or DEFAULT_WORKING_DAYS_PER_MONTH)
-            if not (1 <= working_days <= 31):
-                return Response({'error': 'working_days must be between 1 and 31.'}, status=400)
+            working_days = int(request.data.get('working_days') or 0) or None
         except (ValueError, TypeError):
-            working_days = DEFAULT_WORKING_DAYS_PER_MONTH
+            working_days = None
+        if working_days is not None and not (1 <= working_days <= 31):
+            return Response({'error': 'working_days must be between 1 and 31.'}, status=400)
 
         try:
             from .services.attendance import get_attendance_summary
@@ -633,8 +636,13 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
             return Response({'error': str(exc)}, status=409)
         return Response(self.get_serializer(run).data, status=201)
 
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
-        """Delete a payroll run.
+        """Delete a payroll run. Its adjustments go back to the waiting list.
+
+        Lines that exist only on the payslips cannot be kept, so the request is
+        refused with ``code=manual_items`` until it is repeated with
+        ``?discard_manual=true``.
 
         Standard rule: only Draft runs are deletable. Super-admins (or any
         role listed in ``PAYROLL_RUN_FORCE_OVERRIDE_ROLES``) may pass
@@ -665,6 +673,32 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
                     )},
                     status=403,
                 )
+
+        # These records are protected in the database, so the delete could never succeed.
+        kept = [label for label, records in (
+            ('archived payslips kept as evidence', run.consolidation_archives),
+            ('payment files', run.payment_batches),
+            ('accounting exports', run.accounting_exports),
+        ) if records.exists()]
+        if kept:
+            advice = (' To refresh it, tick "Rebuild if a draft exists" and generate the month again.'
+                      if run.is_editable else '')
+            return Response(
+                {'code': 'protected_records',
+                 'error': f"Run {run.cycle_code} cannot be deleted because it holds {' and '.join(kept)}.{advice}"},
+                status=409,
+            )
+
+        manual_count = pay_items.hand_entered_lines(payslip__run=run).count()
+        if manual_count and str(request.query_params.get('discard_manual') or '').lower() not in ('true', '1', 'yes'):
+            return Response(
+                {'code': 'manual_items', 'count': manual_count,
+                 'error': (f'Run {run.cycle_code} has {manual_count} line(s) entered directly on payslips '
+                           '(manual lines or bulk deductions). Deleting the run loses them.')},
+                status=409,
+            )
+
+        if not run.is_editable:
             # Stamp an audit log row *before* the cascade wipes the run.
             note = (
                 request.data.get('note')
@@ -681,6 +715,7 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
 
         cycle = run.cycle_code
         was_status = run.status
+        pay_items.release_adjustments(run.payslips.all())
         super().destroy(request, *args, **kwargs)
         return Response(
             {'deleted': True, 'cycle_code': cycle, 'previous_status': was_status, 'forced': force_flag},
@@ -825,8 +860,7 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
             **result,
         })
 
-    @action(detail=True, methods=['post'], url_path='upload-external',
-            parser_classes=None)
+    @action(detail=True, methods=['post'], url_path='upload-external')
     def upload_external(self, request, pk=None):
         """
         POST /api/v1/payroll-engine/runs/{id}/upload-external/
@@ -841,7 +875,6 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         Run must be in DRAFT status.
         Returns upload summary: rows_matched, rows_updated, unmatched, updated_fields, s3_key.
         """
-        from rest_framework.parsers import MultiPartParser
         run = self.get_object()
         if run.status != catalog.Status.DRAFT:
             return Response(
@@ -907,7 +940,11 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='release')
     def release(self, request, pk=None):
-        return self._transition_action(request, pk, workflow.release)
+        response = self._transition_action(request, pk, workflow.release)
+        if response.status_code == 200:
+            from .services.release_notice import send_release_notice
+            send_release_notice(self.get_object())
+        return response
 
     @action(detail=True, methods=['post'], url_path='revert')
     def revert(self, request, pk=None):
@@ -947,13 +984,15 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         if upload.size > EXCEL_MAX_UPLOAD_MB * 1024 * 1024:
             return Response({'error': f'File exceeds {EXCEL_MAX_UPLOAD_MB} MB.'}, status=400)
         try:
-            summary = excel_import.import_adjustments(upload, run.year, run.month)
-        except excel_import.PayrollIdentityConflict as exc:
+            with transaction.atomic():
+                summary = excel_import.import_adjustments(upload, run.year, run.month)
+                # Re-generate so the adjustments materialise into line items
+                run = run_generator.generate_monthly_run(
+                    run.year, run.month, user=request.user, overwrite=True, note=run.notes,
+                )
+        except (excel_import.PayrollIdentityConflict, excel_import.PayrollImportConflict,
+                run_generator.GenerationError) as exc:
             return Response({'error': str(exc)}, status=http_status.HTTP_409_CONFLICT)
-        # Re-generate so the adjustments materialise into line items
-        run = run_generator.generate_monthly_run(
-            run.year, run.month, user=request.user, overwrite=True, note=run.notes,
-        )
         payload = summary.as_dict()
         payload['run'] = self.get_serializer(run).data
         return Response(payload)
@@ -969,15 +1008,15 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         if upload.size > EXCEL_MAX_UPLOAD_MB * 1024 * 1024:
             return Response({'error': f'File exceeds {EXCEL_MAX_UPLOAD_MB} MB.'}, status=400)
         try:
-            summary = excel_import.import_full_payroll(upload, year, month)
-        except excel_import.PayrollIdentityConflict as exc:
+            # One transaction: if the run cannot be built, no salary or item is changed.
+            with transaction.atomic():
+                summary = excel_import.import_full_payroll(upload, year, month)
+                run = run_generator.generate_monthly_run(
+                    year, month, user=request.user, overwrite=True, note='Imported from Excel',
+                )
+        except (excel_import.PayrollIdentityConflict, excel_import.PayrollImportConflict,
+                run_generator.GenerationError) as exc:
             return Response({'error': str(exc)}, status=http_status.HTTP_409_CONFLICT)
-        try:
-            run = run_generator.generate_monthly_run(
-                year, month, user=request.user, overwrite=True, note='Imported from Excel',
-            )
-        except run_generator.GenerationError as exc:
-            return Response({'error': str(exc), 'import_summary': summary.as_dict()}, status=409)
         return Response({'run': self.get_serializer(run).data, 'import_summary': summary.as_dict()})
 
     @action(detail=True, methods=['get'], url_path='workflow-log')
@@ -1041,23 +1080,7 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
     def compliance_check(self, request, pk=None):
         self._require_payroll_admin(request)
         run = self.get_object()
-        findings = []
-        payslips = run.payslips.select_related('employee').all()
-        for slip in payslips:
-            employee = slip.employee
-            for field, label in [('iban', 'IBAN'), ('emirates_id', 'Emirates ID'), ('mol_no', 'MOL number')]:
-                if not getattr(employee, field, ''):
-                    findings.append({'severity': 'error', 'code': f'missing_{field}', 'employee_no': employee.employee_no, 'message': f'{label} is required for UAE payroll processing.'})
-            if slip.net_payable < 0:
-                findings.append({'severity': 'error', 'code': 'negative_net_pay', 'employee_no': employee.employee_no, 'message': 'Net pay cannot be negative.'})
-            if slip.net_payable == 0:
-                findings.append({'severity': 'warning', 'code': 'zero_net_pay', 'employee_no': employee.employee_no, 'message': 'Net pay is zero; confirm exclusion or unpaid status.'})
-        duplicate_ibans = PayrollEmployee.objects.exclude(iban='').values('iban').annotate(count=Count('id')).filter(count__gt=1)
-        for item in duplicate_ibans:
-            findings.append({'severity': 'warning', 'code': 'duplicate_iban', 'message': f"IBAN is shared by {item['count']} payroll employees."})
-        slip_total = payslips.aggregate(total=Sum('net_payable'))['total'] or Decimal('0')
-        if slip_total != run.total_net:
-            findings.append({'severity': 'error', 'code': 'run_total_mismatch', 'message': f'Run net total {run.total_net} does not reconcile to payslips {slip_total}.'})
+        findings = payments.compliance_findings(run)
         errors = sum(1 for f in findings if f['severity'] == 'error')
         warnings = sum(1 for f in findings if f['severity'] == 'warning')
         check = PayrollComplianceCheck.objects.create(
@@ -1066,64 +1089,58 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         )
         return Response(PayrollComplianceCheckSerializer(check).data, status=201)
 
-    def _payment_records(self, run):
-        from apps.hr_core.organization import require_payroll_eligible_run
-        require_payroll_eligible_run(run)
-        return [{
-            'employee_no': slip.employee.employee_no,
-            'employee_name': slip.snapshot_full_name,
-            'emirates_id': slip.employee.emirates_id,
-            'mol_no': slip.employee.mol_no,
-            'iban': slip.snapshot_iban or slip.employee.iban,
-            'routing_code': slip.employee.routing_code,
-            'amount': str(slip.net_payable),
-            'currency': CURRENCY,
-            'period': run.cycle_code,
-        } for slip in run.payslips.select_related('employee').all() if slip.net_payable > 0]
+    def _require_payment_access(self, request):
+        if not payments.can_prepare_payments(request.user):
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('Only people who can approve payroll for Finance can use payment files.')
+
+    @staticmethod
+    def _payment_batch_type(value):
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        if value not in payments.FILE_LABELS:
+            raise DRFValidationError({'error': 'batch_type must be wps or bank.'})
+        return value
 
     @action(detail=True, methods=['post'], url_path='payment-batch')
+    @transaction.atomic
     def payment_batch(self, request, pk=None):
-        self._require_payroll_admin(request)
-        run = self.get_object()
-        batch_type = request.data.get('batch_type', 'wps')
-        if batch_type not in {'wps', 'bank'}:
-            return Response({'error': 'batch_type must be wps or bank.'}, status=400)
-        if run.status not in {catalog.Status.FINANCE_APPROVED, catalog.Status.RELEASED}:
-            return Response({'error': 'Finance approval is required before payment file generation.'}, status=409)
-        latest_check = run.compliance_checks.first()
-        if not latest_check or latest_check.status == 'failed':
-            return Response({'error': 'A passing payroll compliance check is required.'}, status=409)
-        records = self._payment_records(run)
-        errors = []
-        for row in records:
-            if not row['iban']:
-                errors.append({'employee_no': row['employee_no'], 'field': 'iban'})
-            if batch_type == 'wps' and (not row['emirates_id'] or not row['mol_no']):
-                errors.append({'employee_no': row['employee_no'], 'field': 'wps_identity'})
-        reference = f'{batch_type.upper()}-{run.cycle_code}-{run.id}'[:50]
-        batch, _ = PayrollPaymentBatch.objects.update_or_create(
-            run=run, batch_type=batch_type,
-            defaults={'reference': reference, 'records': records, 'record_count': len(records),
-                      'total_amount': sum((Decimal(r['amount']) for r in records), Decimal('0')),
-                      'validation_errors': errors, 'status': 'draft' if errors else 'validated', 'created_by': request.user},
-        )
-        return Response(PayrollPaymentBatchSerializer(batch).data, status=201)
+        self._require_payment_access(request)
+        batch_type = self._payment_batch_type(request.data.get('batch_type', 'wps'))
+        run = PayrollRun.objects.select_for_update().get(pk=self.get_object().pk)
+        from apps.hr_core.organization import require_payroll_eligible_run
+        require_payroll_eligible_run(run)
+        try:
+            batch = payments.prepare_batch(run, batch_type, user=request.user,
+                                           replace_downloaded=request.data.get('replace_downloaded') is True)
+        except payments.PaymentFileError as exc:
+            return Response({'error': str(exc), 'code': exc.code}, status=409)
+        return Response({**PayrollPaymentBatchSerializer(batch).data, 'coverage': payments.coverage(run),
+                         'file_format': 'SIF' if batch_type == 'wps' and sif.is_configured() else 'CSV'}, status=201)
 
     @action(detail=True, methods=['get'], url_path='payment-file')
+    @transaction.atomic
     def payment_file(self, request, pk=None):
-        self._require_payroll_admin(request)
-        run = self.get_object()
-        batch = run.payment_batches.filter(batch_type=request.query_params.get('batch_type', 'wps')).first()
-        if not batch or batch.status == 'draft':
-            return Response({'error': 'A validated payment batch is required.'}, status=409)
+        self._require_payment_access(request)
+        batch_type = self._payment_batch_type(request.query_params.get('batch_type', 'wps'))
+        run = PayrollRun.objects.select_for_update().get(pk=self.get_object().pk)
+        try:
+            batch = payments.require_current_batch(run, batch_type)
+            as_sif = batch_type == 'wps' and sif.is_configured()
+            file_name, content = sif.build_sif(run, batch.reference) if as_sif else (f'{batch.reference}.csv', None)
+        except payments.PaymentFileError as exc:
+            return Response({'error': str(exc), 'code': exc.code}, status=409)
+        except sif.SifError as exc:
+            return Response({'error': str(exc), 'code': 'payment_refused'}, status=409)
         stream = io.StringIO()
-        writer = csv.DictWriter(stream, fieldnames=['employee_no', 'employee_name', 'emirates_id', 'mol_no', 'iban', 'routing_code', 'amount', 'currency', 'period'])
+        writer = csv.DictWriter(stream, fieldnames=['employee_no', 'employee_name', 'emirates_id', 'mol_no', 'iban', 'routing_code', 'amount', 'currency', 'period', 'payment_method'])
         writer.writeheader(); writer.writerows(batch.records)
-        content = stream.getvalue().encode('utf-8-sig')
-        batch.file_hash = hashlib.sha256(content).hexdigest(); batch.status = 'exported'
+        content = content or stream.getvalue().encode('utf-8-sig')
+        batch.file_hash = hashlib.sha256(content).hexdigest()
+        if batch.status == 'validated':  # a later status must not go back to exported
+            batch.status = 'exported'
         batch.save(update_fields=['file_hash', 'status'])
-        response = HttpResponse(content, content_type='text/csv; charset=utf-8')
-        response['Content-Disposition'] = f'attachment; filename="{batch.reference}.csv"'
+        response = HttpResponse(content, content_type='application/octet-stream' if as_sif else 'text/csv; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="{file_name}"'
         return response
 
     @action(detail=True, methods=['post'], url_path='accounting-export')
@@ -1168,7 +1185,7 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='payment-batch-status')
     def payment_batch_status(self, request, pk=None):
-        self._require_payroll_admin(request)
+        self._require_payment_access(request)
         batch = self.get_object().payment_batches.filter(reference=request.data.get('reference')).first()
         new_status = request.data.get('status')
         transitions = {'validated': {'exported', 'submitted'}, 'exported': {'submitted'}, 'submitted': {'accepted', 'rejected'}}
@@ -1272,14 +1289,16 @@ class PayslipViewSet(viewsets.ModelViewSet):
         slip.run.save()
         # ── Two-way sync: snapshot changes → update the source PayrollEmployee ──
         emp_updates = {
-            emp_field: request.data[snap_field]
+            emp_field: getattr(slip, snap_field)
             for snap_field, emp_field in _PAYSLIP_SNAPSHOT_SYNC.items()
-            if snap_field in request.data
+            # A joining date cleared on the payslip does not erase the employee's own.
+            if snap_field in request.data and getattr(slip, snap_field) is not None
         }
         if emp_updates and slip.employee_id:
-            PayrollEmployee.objects.filter(id=slip.employee_id).update(**emp_updates)
+            PayrollEmployee.objects.filter(pk=slip.employee_id).update(**emp_updates)
         return Response(self.get_serializer(slip).data)
 
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         slip = self.get_object()
         if not slip.run.is_editable:
@@ -1289,6 +1308,7 @@ class PayslipViewSet(viewsets.ModelViewSet):
             )
         run = slip.run
         emp_label = slip.snapshot_full_name or (slip.employee.full_name if slip.employee_id else f'payslip #{slip.pk}')
+        pay_items.release_adjustments([slip])
         super().destroy(request, *args, **kwargs)
         recompute_run_totals(run)
         run.save()
@@ -1323,6 +1343,8 @@ class PayslipViewSet(viewsets.ModelViewSet):
         slip = self._my_released_payslips(request).filter(pk=pk).first()
         if slip is None:
             return Response({'detail': 'Payslip not found.'}, status=404)
+        if request.query_params.get('file') == 'pdf':
+            return _payslip_pdf_response(slip)
         blob = excel_export.export_single_payslip(slip)
         resp = HttpResponse(
             blob,
@@ -1336,6 +1358,8 @@ class PayslipViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], url_path='download-xlsx')
     def download_xlsx(self, request, pk=None):
         slip = self.get_object()
+        if request.query_params.get('file') == 'pdf':
+            return _payslip_pdf_response(slip)
         blob = excel_export.export_single_payslip(slip)
         resp = HttpResponse(
             blob,
@@ -1379,6 +1403,15 @@ class PayslipViewSet(viewsets.ModelViewSet):
             'total_changes': logs.count(),
             'changes': serializer.data,
         })
+
+
+def _payslip_pdf_response(slip):
+    from .services.payslip_pdf import export_payslip_pdf
+    response = HttpResponse(export_payslip_pdf(slip), content_type='application/pdf')
+    response['Content-Disposition'] = (
+        f'attachment; filename="payslip_{slip.employee.employee_no}_{slip.run.cycle_code}.pdf"')
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 # ── Line Item Change Logging Helper ────────────────────────────────
