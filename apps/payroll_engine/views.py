@@ -406,7 +406,7 @@ class PayrollEmployeeViewSet(viewsets.ModelViewSet):
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['employee_no', 'full_name', 'department', 'designation', 'iban']
     ordering_fields = ['full_name', 'employee_no', 'department', 'basic']
-    ordering = ['full_name']
+    ordering = ['full_name', 'pk']  # pk: namesakes keep one place across pages
 
     def create(self, request, *args, **kwargs):
         return Response({
@@ -1249,7 +1249,7 @@ class PayslipViewSet(viewsets.ModelViewSet):
                 | Q(employee__employee_number__icontains=q)
                 | Q(snapshot_department__icontains=q)
             )
-        return qs.order_by('snapshot_full_name')
+        return qs.order_by('snapshot_full_name', 'pk')
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
@@ -1605,7 +1605,7 @@ class PayrollAdjustmentViewSet(viewsets.ModelViewSet):
                 | Q(description__icontains=search)
                 | Q(component_code__icontains=search)
             )
-        return qs
+        return qs.order_by('-target_year', '-target_month', 'employee', 'pk')
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user if self.request.user.is_authenticated else None)
