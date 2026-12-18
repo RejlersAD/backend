@@ -222,7 +222,7 @@ def toc_lines(number, title):
 
 
 def build_frontmatter(template_path, toc_entries, dividers, out_path, *, exact_case=False,
-                      toc_pages=None, include_toc=True):
+                      toc_pages=None, include_toc=True, notes=None):
     """Write a DOCX whose page 1 is the TOC and each following page one divider.
 
     The divider template's own layout is reused: its first page (up to the first page break)
@@ -313,6 +313,22 @@ def build_frontmatter(template_path, toc_entries, dividers, out_path, *, exact_c
         _set_runs(title, [label], exact_case=exact_case)
         for element in block if include_toc else block[1:]:
             sect.addprevious(element)
+        if note := (notes or {}).get(label):
+            # A short answer printed under the divider title: plain 11 pt, not the title's style.
+            line = deepcopy(title)
+            _set_runs(line, [note], exact_case=True)
+            for props in line.iter(qn('w:rPr')):
+                for tag in ('w:b', 'w:bCs', 'w:caps', 'w:sz', 'w:szCs'):
+                    for node in props.findall(qn(tag)):
+                        props.remove(node)
+                for tag in ('w:sz', 'w:szCs'):
+                    size = OxmlElement(tag)
+                    size.set(qn('w:val'), '22')
+                    props.append(size)
+            spacing = line.find(f"{qn('w:pPr')}/{qn('w:spacing')}")
+            if spacing is not None:
+                spacing.set(qn('w:before'), '360')
+            sect.addprevious(line)
     document.save(str(out_path))
     return out_path
 

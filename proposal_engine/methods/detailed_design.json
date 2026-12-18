@@ -1,0 +1,116 @@
+{
+  "work_type": "detailed_design",
+  "title": "Detailed engineering and design",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal detailed engineering practice for oil, gas, petrochemical and utility facilities, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Develop the approved basic design for {client} into checked, approved for construction deliverables that the construction contractor can build from without rework.",
+  "understanding": [
+    "{client} needs the design developed to construction level: drawings, calculations, specifications and requisitions that are checked between disciplines and approved before construction.",
+    "Rejlers starts from the approved basic design and the {client} standards, confirms the tie-ins and site conditions, and issues the deliverables in a planned sequence so that procurement and construction can start on time."
+  ],
+  "objectives": [
+    "Confirm the design basis, tie-ins and site conditions before detailed design starts",
+    "Issue checked, inter-discipline reviewed deliverables for {client} approval",
+    "Support procurement with specifications, requisitions and vendor document reviews",
+    "Issue the deliverables approved for construction and close all comments"
+  ],
+  "scope_of_services": [
+    ["Design basis review", "Review the basic design and confirm the data, standards and interfaces that apply."],
+    ["Discipline design", "Prepare the detailed drawings, calculations and specifications of every discipline in the scope."],
+    ["3D model and reviews", "Develop the 3D model where the scope requires it and hold model reviews with {client}."],
+    ["Procurement support", "Prepare material requisitions, review bids technically and review vendor documents."],
+    ["Construction issue", "Issue the deliverables approved for construction and answer site queries."]
+  ],
+  "disciplines": [
+    ["Process", "Updated P&IDs, line list and process data sheets"],
+    ["Piping", "Layouts, isometrics, stress analysis and material take-off"],
+    ["Mechanical", "Equipment specifications and vendor document review"],
+    ["Civil and structural", "Foundation and structural design and drawings"],
+    ["Electrical", "Single-line diagrams, cable schedules, layouts and studies"],
+    ["Instrumentation and control", "Instrument index, data sheets, loop and hook-up drawings, control system interfaces"]
+  ],
+  "steps": [
+    ["Kick-off and data review", "Hold the kick-off with {client}; review the basic design and the data; list the gaps.", "Kick-off minutes and data gap register"],
+    ["Site verification", "Verify the tie-ins and existing conditions on site under the {client} permit rules.", "Site verification report"],
+    ["Detailed design", "Prepare the discipline drawings, calculations and specifications.", "Deliverables issued for review"],
+    ["Model and design reviews", "Hold the model and design reviews with {client}; close the actions.", "Review records and closed actions"],
+    ["Procurement support", "Issue requisitions, review bids and vendor documents.", "Requisitions and technical bid evaluations"],
+    ["Approved for construction", "Answer {client} comments and issue the deliverables approved for construction.", "AFC deliverables"]
+  ],
+  "durations": [5, 10, 45, 15, 20, 15],
+  "inputs": [
+    "The approved basic or FEED design of the facilities",
+    "As-built drawings and data of the existing facilities at the tie-ins",
+    "{client} standards and specifications",
+    "Access to the sites for verification"
+  ],
+  "roles": [
+    ["Project manager", "Single point of contact for {client}; plans and controls the work"],
+    ["Project engineer", "Coordinates the disciplines and the interfaces"],
+    ["Lead engineers", "Lead and approve the discipline design"],
+    ["Designers", "Prepare the drawings and the 3D model"],
+    ["Document controller", "Registers, transmittals and the deliverables list"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the project manager and the lead engineers", 3],
+    ["Kick-off meeting", "Agree contacts, standards, numbering and the issue sequence with {client}", 10],
+    ["Project procedures", "Issue the project quality plan, HSE plan and document control procedure", 15]
+  ],
+  "deliverables": [
+    "Detailed design drawings and calculations of each discipline in the scope",
+    "Specifications and data sheets",
+    "Material requisitions and technical bid evaluations",
+    "Material take-off",
+    "Deliverables approved for construction",
+    "Monthly progress reports and the deliverables register"
+  ],
+  "review_process": [
+    "Each deliverable is checked in the discipline and reviewed by the other disciplines before issue.",
+    "Deliverables are issued to {client} for review in planned batches with a transmittal.",
+    "{client} comments ({review_period}) are answered and the deliverables re-issued until approved for construction."
+  ],
+  "qa": [
+    "A project quality plan based on the Rejlers quality management system",
+    "Discipline check and inter-discipline review before every issue",
+    "Model reviews and clash checks at the planned stages"
+  ],
+  "checks": [
+    "The approved basic design and the {client} standards are applied",
+    "Calculations are independently checked",
+    "Drawings are checked between disciplines and against the model",
+    "Every {client} comment is closed before approval for construction"
+  ],
+  "hse": [
+    ["HSE plan", "A project HSE plan for the engineering and site work"],
+    ["Safety in design", "Safety and constructability reviews of the design"],
+    ["Site visits", "Permits, inductions and PPE for every site visit; work under the {client} site rules"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Numbering, title blocks and revisions follow the {client} document control procedure.",
+    "A deliverables register tracks every deliverable through each issue."
+  ],
+  "communication": [
+    ["Kick-off meeting", "At the start", "Scope, data, standards and the issue sequence"],
+    ["Progress meeting", "Weekly or as agreed", "Progress, queries and interfaces"],
+    ["Progress report", "Monthly", "Progress, deliverables status and risks"]
+  ],
+  "risks": [
+    ["Differences between the basic design and the site", "Site verification before the design is developed"],
+    ["Late vendor data", "Vendor document schedule tracked; design holds recorded and closed"],
+    ["Interfaces with operating plant", "Tie-in list and shutdown windows agreed with {client} early"]
+  ],
+  "assumptions": [
+    "{client} provides the approved basic design and the as-built data at kick-off.",
+    "{client} review time ({review_period}) is outside the Rejlers engineering time."
+  ],
+  "exclusions": [
+    "Procurement and construction, unless the tender includes them"
+  ],
+  "differentiators": [
+    "Site verification before design, so that the construction issue matches the plant.",
+    "Inter-discipline review of every deliverable before it reaches {client}."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}

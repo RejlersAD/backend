@@ -1,0 +1,161 @@
+{
+  "work_type": "feed",
+  "title": "Front-End Engineering Design (FEED) and engineering studies",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal FEED and study practice for oil, gas and petrochemical facilities, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Define each {client} project to the level needed for a reliable EPC tender and cost estimate: a frozen design basis, a safe and operable process and layout, discipline deliverables that the EPC contractor can build from, and a cost estimate and schedule that {client} can sanction.",
+  "understanding": [
+    "{client} needs an engineering partner to develop the projects listed in the tender from concept or study level to a defined FEED, so that each project can be tendered for EPC with known scope, risks and cost.",
+    "The work is released as {work_order}. Each package has its own design basis, site conditions and interfaces with operating facilities, so the design is developed per package and checked against the {client} engineering standards and specifications enclosed in the tender.",
+    "The key outcomes for {client} are a design basis agreed at an early stage, design reviews and HAZOP closed before the design is frozen, an EPC package that needs no re-engineering, and an estimate and schedule at the accuracy the tender requires."
+  ],
+  "objectives": [
+    "Confirm the design basis, site data and interfaces with {client} before detailed FEED work starts",
+    "Select and optimise the technical solution against safety, operability, maintainability, cost and schedule",
+    "Produce discipline deliverables to the FEED level of definition defined by the {client} standards",
+    "Close all design review, HAZOP, HAZID and SIL actions before the FEED is issued as final",
+    "Issue a complete EPC tender package with the cost estimate, schedule and material requisitions"
+  ],
+  "scope_of_services": [
+    ["Site data and survey review", "Collect and review existing drawings, survey data, soil data and as-built information; identify gaps and plan site surveys with {client}."],
+    ["Design basis", "Prepare the design basis memorandum: capacities, design conditions, utilities, codes and standards, and the {client} specifications that apply."],
+    ["Process engineering", "Heat and mass balances, process flow diagrams, P&IDs, line and equipment sizing, relief and flare studies, cause and effect diagrams."],
+    ["Safety studies", "HAZID, HAZOP, SIL assessment, fire and gas mapping and safety philosophy, run with {client} and action-tracked to closure."],
+    ["Mechanical and piping", "Equipment data sheets, plot plans and layouts, piping material specifications, stress-critical line list, 3D model to FEED level."],
+    ["Civil and structural", "Foundation and structure design basis, plot development, roads and drainage, preliminary sizing of foundations and pipe racks."],
+    ["Electrical", "Load lists, single-line diagrams, power system studies, cable sizing philosophy, hazardous area classification."],
+    ["Instrumentation and control", "Instrument index, control philosophy, instrument data sheets, interface with the existing control and safety systems."],
+    ["Estimate and planning", "Material take-off, cost estimate at the class the tender requires, EPC schedule and execution strategy."],
+    ["EPC tender package", "Scope of work, specifications, data sheets, material requisitions and the deliverables list for EPC bidders."]
+  ],
+  "disciplines": [
+    ["Process", "Design basis, simulation, PFDs, P&IDs, heat and material balance, line and equipment sizing, relief and flare load studies, operating and control philosophy"],
+    ["HSE and process safety", "HAZID, HAZOP and SIL workshops, safety philosophy, hazardous area and fire zone layouts, escape and evacuation routes, environmental aspects"],
+    ["Mechanical (static and rotating)", "Equipment data sheets and specifications, vendor enquiries for long-lead items, equipment layout input"],
+    ["Piping and layout", "Plot plans, equipment layouts, piping material classes, line list, stress-critical lines, 3D model reviews at 30% and 60% FEED"],
+    ["Civil and structural", "Site preparation, foundations, pipe racks, shelters and buildings, roads and drainage, structural design basis"],
+    ["Electrical", "Load list, single-line diagram, load flow and short-circuit studies, cable routing, earthing, lighting and lightning protection"],
+    ["Instrumentation and control", "Instrument index, control narratives, DCS and ESD interfaces, instrument data sheets, fire and gas detection layout"],
+    ["Cost and planning", "Material take-off, cost estimate, EPC schedule, constructability and tie-in strategy"]
+  ],
+  "steps": [
+    ["Kick-off and data review", "Hold the kick-off with {client}; collect existing drawings, survey data and specifications; list information gaps and site visits needed.", "Kick-off minutes and data gap register"],
+    ["Site visits and surveys", "Visit the sites with {client} operations under the site permit rules; confirm tie-in points, routing and existing conditions.", "Site visit report and tie-in list"],
+    ["Design basis", "Prepare the design basis and philosophies; agree them with {client} before the design is developed.", "Approved design basis memorandum"],
+    ["Option selection (where required)", "Compare the technical options against safety, cost, schedule and operability; recommend one for {client} approval.", "Option study report"],
+    ["Process design", "Develop simulations, PFDs, heat and material balances and P&IDs; size lines, equipment and relief systems.", "PFDs, H&MB, P&IDs"],
+    ["Safety reviews", "Run HAZID and HAZOP with {client}; record actions and close them in the design; carry out SIL assessment where required.", "HAZID/HAZOP reports and closed action register"],
+    ["Discipline design", "Develop layouts, 3D model, civil, electrical and instrument design to FEED level; hold model reviews with {client}.", "Discipline deliverables to FEED level"],
+    ["Estimate and schedule", "Take off quantities, prepare the cost estimate and EPC schedule at the class the tender requires.", "Cost estimate and EPC schedule"],
+    ["EPC package and final issue", "Prepare specifications, data sheets, requisitions and the EPC scope; incorporate {client} comments and issue the final FEED.", "Final FEED and EPC tender package"]
+  ],
+  "durations": [5, 10, 15, 15, 30, 15, 45, 15, 20],
+  "inputs": [
+    "Existing as-built drawings, survey and soil data for the sites",
+    "{client} engineering standards, specifications and design general data",
+    "Process data, operating envelopes and future capacity requirements",
+    "Access to {client} operations, maintenance and safety staff for reviews and workshops",
+    "Site access and work permits for the survey and verification visits"
+  ],
+  "roles": [
+    ["Project manager", "Single point of contact for {client}; plans, controls cost, schedule and interfaces; reports progress"],
+    ["Project engineer", "Coordinates the disciplines, technical queries and design interfaces; owns the design basis"],
+    ["Lead engineers (process, mechanical, piping, civil, electrical, instrumentation)", "Lead the discipline design, check and approve the discipline deliverables"],
+    ["Process safety engineer", "Runs HAZID, HAZOP and SIL work and tracks actions to closure"],
+    ["Designers and 3D modellers", "Prepare drawings and the 3D model"],
+    ["Cost estimator and planner", "Prepare the estimate and the EPC schedule"],
+    ["Document controller", "Registers, transmittals, deliverables list and document numbering"],
+    ["QA/QC and HSE coordinators", "Project quality plan, audits, HSE plan and site visit permits"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the project manager and the lead engineers for the contract", 3],
+    ["Kick-off meeting", "Agree contacts, standards, reporting, document numbering and the first packages with {client}", 10],
+    ["Project procedures", "Issue the project quality plan, HSE plan, document control procedure and deliverables list", 15],
+    ["Site access", "Apply for gate passes, permits and inductions for the staff who will visit the sites", 15],
+    ["Software and file exchange", "Set up {software}, the 3D model environment and the file exchange with {client}", 10],
+    ["First package", "Start the first package on receipt of the work order and the site data", 15]
+  ],
+  "deliverables": [
+    "Design basis memorandum and design philosophies",
+    "Process flow diagrams, heat and material balances and P&IDs",
+    "HAZID, HAZOP and SIL reports with closed action registers",
+    "Plot plans, equipment layouts and the FEED 3D model",
+    "Equipment, instrument and electrical data sheets and specifications",
+    "Single-line diagrams, load lists and electrical studies",
+    "Civil and structural design basis and preliminary sizing",
+    "Material take-off, cost estimate and EPC schedule",
+    "EPC scope of work, material requisitions and the EPC tender package",
+    "Monthly progress reports and the master deliverables register"
+  ],
+  "review_process": [
+    "Each deliverable is checked by a second engineer of the discipline and approved by the lead engineer before issue.",
+    "Inter-discipline checks are done before a deliverable is issued, so that every discipline that depends on it has reviewed it.",
+    "Deliverables are issued to {client} for review (IFR) in planned batches, with a transmittal and the comment sheet.",
+    "{client} comments ({review_period}) are answered on the comment sheet; the design is updated and re-issued for approval (IFA).",
+    "Model reviews at 30%, 60% and 90% of FEED are held with {client} operations and maintenance staff.",
+    "The FEED is issued as final once all comments and HAZOP actions are closed."
+  ],
+  "qa": [
+    "A project quality plan for the contract, issued within the mobilisation period, based on the Rejlers quality management system",
+    "Discipline check and approval before every issue, recorded on the check print and in the deliverables register",
+    "Inter-discipline checks for every deliverable that other disciplines use",
+    "Design reviews and model reviews with {client} at the planned stages",
+    "Internal quality audit of the project at least once during the contract, with corrective actions tracked",
+    "Lessons learned recorded at the end of each package and applied to the next"
+  ],
+  "checks": [
+    "Design basis and {client} standards applied in every deliverable",
+    "Calculations independently checked before results are used by other disciplines",
+    "P&IDs checked against the HAZOP actions and the line list",
+    "Model checked for clashes before each model review",
+    "Every {client} comment answered and closed before final issue"
+  ],
+  "hse": [
+    ["HSE plan", "A project HSE plan for the engineering and site work, issued within the mobilisation period"],
+    ["Safety in design", "HAZID, HAZOP, SIL and layout reviews; inherent safety and ALARP decisions recorded"],
+    ["Site visits", "Permits, inductions, PPE and job safety analysis before each site visit; work under the {client} site rules"],
+    ["Incident reporting", "Every incident and near miss reported to {client} and investigated under the Rejlers incident reporting procedure"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Document numbering, title blocks and revision codes follow the {client} document control procedure.",
+    "A master deliverables register lists every deliverable with its status, revision and planned and actual dates.",
+    "Every issue to {client} goes with a transmittal; every comment sheet is logged and tracked to closure.",
+    "Native files and PDFs are kept in the project document system with controlled access and backup.",
+    "Superseded revisions are marked and archived; only current revisions are used for design."
+  ],
+  "communication": [
+    ["Kick-off meeting", "Once per package", "Scope, data, standards, schedule and contacts"],
+    ["Progress meeting", "Weekly or as agreed", "Progress, look-ahead, technical queries and interfaces"],
+    ["Progress report", "Monthly", "Progress against plan, deliverables status, risks and actions"],
+    ["Design and model reviews", "At 30%, 60% and 90% of FEED", "Design development with {client} operations and maintenance"],
+    ["Technical queries", "As needed", "Logged, answered and tracked in the query register"]
+  ],
+  "risks": [
+    ["Incomplete or outdated site data", "Data gap register at kick-off; early site visits and surveys; assumptions recorded and confirmed"],
+    ["Late design basis approval", "Issue the design basis early; hold a review meeting to agree it with {client}"],
+    ["HAZOP actions changing the design late", "Hold HAZOP at the right maturity; track actions in a register; close before freeze"],
+    ["Interfaces with operating plant", "Tie-in list and shutdown windows agreed with {client} operations early"],
+    ["Estimate accuracy", "Quantities from the model and data sheets; vendor quotes for major equipment; estimate reviewed with {client}"]
+  ],
+  "assumptions": [
+    "{client} provides the existing drawings, site data and specifications listed in the tender at kick-off.",
+    "{client} review time ({review_period}) is outside the Rejlers engineering time for each issue.",
+    "Site visits take place under {client} permits and site rules.",
+    "Survey and soil investigation work by others is outside this scope unless the work order states otherwise.",
+    "Software versions and file formats are agreed at kick-off."
+  ],
+  "exclusions": [
+    "Detailed engineering, procurement and construction, unless a work order includes them",
+    "Field surveys and soil investigations by specialist contractors, unless the work order includes them",
+    "Permits and authority fees"
+  ],
+  "differentiators": [
+    "One team for the whole contract: the same project manager and lead engineers work across all packages, so lessons learned carry from one package to the next.",
+    "Safety in design from the start: HAZID and layout reviews before the design is developed, not after.",
+    "Early agreement of the design basis with {client} operations, which avoids late changes.",
+    "A deliverables register and progress report that show {client} the status of every deliverable at any time."
+  ],
+  "tender_values": ["client", "work_order", "software", "review_period", "sites", "duration", "client_standards", "packages"]
+}

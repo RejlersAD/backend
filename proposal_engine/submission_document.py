@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from docx.oxml.ns import qn
 from lxml import etree
 
 from .rich_blocks import (W_NS, block_elements, element_blocks, fill_blocks, is_rich, paragraph_element,
-                          plain_to_rich, w)
+                          plain_to_rich, upload_titles as _upload_titles, w)
 
 ANCHOR = 'RADAIPG'
 TOKEN = re.compile(r'\{\{(\w+)\}\}')
@@ -39,7 +40,12 @@ INSERT_FIELD = re.compile(r'\[Insert[^\]]*\]')
 PROTOTYPES = ('contents', 'divider', 'upload')
 EMU_PER_TWIP = 635
 IMAGE_DPI = 150
+# Characters per contents line (the title column, from the title tab to the page-number column);
+# lines one contents frame holds.
+TOC_CHARS, TOC_LINES = 68, 32
+TOC_TRAIL = re.compile(r'[\s.…]*…[\s.…]*$|\s*\.{2,}\s*$')   # a title's own trailing "…" before the dot leader
 ENCLOSED = '__enclosed__'   # an assigned document that names no "Upload the …" page, enclosed after the text
+ENCLOSED_INLINE = '__enclosed__inline:'   # tailored: enclosed directly under a heading-only section
 SECTION_UPLOAD = '__section__'
 
 
@@ -56,17 +62,92 @@ def field_settings(config):
 
 
 def build_fills(config, facts):
-    """(text fills, picture fields, field pictures) for this build's stage."""
+    """(text fills, picture fields, field pictures) for this build (user, 17 Dec 2026): the signature
+    and company stamp stored in RADAI in every build, never another document's; a date field the
+    tender leaves open takes the proposal's date: the generation date of a draft, the issue date of
+    a finalized version. A field without a stored value stays open."""
     settings = field_settings(config)
     texts, field_pictures = {}, {}
-    if settings['signature'] and facts.get('signature_image'):
-        field_pictures[settings['signature']] = (facts['signature_image'], settings['signature_cm'])
-    if facts.get('issue_stage') == 'final':
-        if settings['stamp'] and facts.get('stamp_image'):
-            field_pictures[settings['stamp']] = (facts['stamp_image'], settings['stamp_cm'])
-        if settings['issue_date'] and facts.get('date'):
-            texts[settings['issue_date']] = facts['date']
+    if 'signature_image' in facts or 'stamp_image' in facts:   # the build's signature and stamp switch
+        for name, height in (('signature', SIGNATURE_BOX_HEIGHT), ('stamp', None)):
+            if settings[name]:
+                width = settings[f'{name}_cm']
+                field_pictures[settings[name]] = (signing_box(facts.get(f'{name}_image'), width, height or width),
+                                                  width)
+    if settings['issue_date'] and facts.get('date'):
+        texts[settings['issue_date']] = facts['date']
     return texts, tuple(field_pictures), field_pictures
+
+
+SIGNATURE_BOX_HEIGHT = 1.6   # cm; the stamp's box is square
+
+
+def signing_box(image, width_cm, height_cm):
+    """A signing place as one fixed box (RADAI_PROPOSAL_RULES section 10): the stored picture fitted
+    and centred in it when the switch is ON, a transparent box of the same size when it is OFF or
+    nothing is stored. Either way the page keeps the same layout and prints no instruction."""
+    import tempfile
+
+    from PIL import Image
+
+    size = (int(width_cm * 100), int(height_cm * 100))   # 1 px per 0.1 mm
+    source = Path(image) if image else None
+    target = (source.with_name(f'{source.stem}-box-{size[0]}x{size[1]}.png') if source
+              else Path(tempfile.gettempdir()) / f'radai-signing-blank-{size[0]}x{size[1]}.png')
+    if target.exists():
+        return str(target)
+    canvas = Image.new('RGBA', size, (255, 255, 255, 0))
+    if source:
+        with Image.open(source) as picture:
+            picture = picture.convert('RGBA')
+            picture.thumbnail(size, Image.LANCZOS)
+            canvas.paste(picture, ((size[0] - picture.width) // 2, (size[1] - picture.height) // 2), picture)
+    canvas.save(target)
+    return str(target)
+
+
+def signing_places(config, sections, generated=None, extra=None):
+    """{document title: stored text} of every section, for `signing_findings`."""
+    places = {}
+    for section in config['sections']:
+        key = section['key']
+        text = json.dumps([(sections.get(key) or {}).get('blocks'), (generated or {}).get(key)])
+        title = f"{section.get('number') or ''} {section['title']}".strip()
+        places[title] = places.get(title, '') + text + (extra or {}).get(key, '')
+    return places
+
+
+def signing_findings(config, facts, places):
+    """Signature and company stamp findings of one render, for the review screen only. `places`:
+    {document title: its stored text}; the text keeps its signing places whatever the switch.
+    The documents that want a signature or stamp are always listed. With the switch OFF their
+    spaces stay empty; with it ON a signature or stamp not stored in RADAI is flagged (its space
+    stays empty, nothing is ever substituted)."""
+    settings = field_settings(config)
+    wanted = {}
+    for title, text in places.items():
+        kinds = [label for name, label in (('signature', 'signature'), ('stamp', 'company stamp'))
+                 if settings[name] and settings[name] in (text or '')]
+        if kinds:
+            wanted[title] = kinds
+    if not wanted:
+        return []
+    listed = '; '.join(f"{title} ({' and '.join(kinds)})" for title, kinds in wanted.items())
+    findings = [('WARN', 'SIGNING_REQUIRED', f'Documents to be signed or stamped: {listed}.')]
+    kinds = {kind for value in wanted.values() for kind in value}
+    if facts.get('signing_off'):
+        findings.append(('WARN', 'SIGNING_OFF', 'The signature and stamp switch is OFF: the signing spaces are '
+                                                'left empty for signing by hand.'))
+        return findings
+    if 'signature' in kinds and not facts.get('signature_image'):
+        findings.append(('ERROR', 'SIGNATURE_NOT_STORED',
+                         f"No signature is stored in RADAI for {config['company'].get('signatory') or 'the signatory'}: "
+                         f"the signature spaces are empty; store it or switch OFF; blocks publication."))
+    if 'company stamp' in kinds and not facts.get('stamp_image'):
+        findings.append(('ERROR', 'STAMP_NOT_STORED',
+                         'No company stamp is stored in RADAI: the stamp spaces are empty; store it or switch OFF; '
+                         'blocks publication.'))
+    return findings
 
 
 class SubmissionLayoutError(ValueError):
@@ -222,17 +303,19 @@ class _Images:
     def __init__(self, document, text_width, text_height):
         self.document, self.width, self.height = document, text_width, text_height
 
-    def elements(self, pictures, break_first=False):
+    def elements(self, pictures, break_first=False, first_scale=1.0):
+        """`first_scale` < 1: the first page shares its page with the heading above it (tailored builds)."""
         out = []
         for index, path in enumerate(pictures):
             import pymupdf
 
             with pymupdf.open(str(path)) as image:
                 ratio = image[0].rect.height / image[0].rect.width
+            limit = int(self.height * (first_scale if index == 0 else 1.0))
             width = self.width
             height = int(width * ratio)
-            if height > self.height:
-                height, width = self.height, int(self.height / ratio)
+            if height > limit:
+                height, width = limit, int(limit / ratio)
             inline = self.document.part.new_pic_inline(str(path), width, height)
             p = etree.Element(w('p'))
             ppr = etree.SubElement(p, w('pPr'))
@@ -267,7 +350,11 @@ def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, 
 
     def upload_writer(block):
         found = pictures.get(_norm(block['title']))
-        return images.elements(found, break_first=block['title'].startswith(ENCLOSED)) if found else None
+        if not found:
+            return None
+        if block['title'].startswith(ENCLOSED_INLINE):   # right under its heading, on the same page
+            return images.elements(found, first_scale=0.86)
+        return images.elements(found, break_first=block['title'].startswith(ENCLOSED))
 
     def picture_writer(field):
         found = (field_pictures or {}).get(field)
@@ -286,23 +373,60 @@ def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, 
     for entry in entries:
         group = []
         if entry['kind'] == 'contents':
-            group = [copy.deepcopy(e) for e in protos['contents']]
-            cell = group[1].findall(w('tr'))[1].find(w('tc'))
-            model = next(p for p in cell.findall(w('p')) if '{{toc_title}}' in _text(p))
-            for number, title, page in entry['rows']:
-                row = copy.deepcopy(model)
-                _fill(row, {'toc_number': number, 'toc_title': title, 'toc_page': page})
-                if not number:   # an entry without a number (the covering letter) starts at the tab
-                    first = row.find(f'{w("r")}/{w("t")}')
-                    first.getparent().remove(first)
-                model.addprevious(row)
-            cell.remove(model)
+            # The frame has a fixed height: a long contents list continues in a second frame.
+            chunks, current, used = [], [], 0
+            for row in entry['rows']:
+                lines = max(1, -(-len(str(row[1])) // TOC_CHARS))
+                if current and used + lines > TOC_LINES:
+                    chunks.append(current)
+                    current, used = [], 0
+                current.append(row)
+                used += lines
+            chunks.append(current)
+            for chunk in chunks:
+                part = [copy.deepcopy(e) for e in protos['contents']]
+                cell = part[1].findall(w('tr'))[1].find(w('tc'))
+                model = next(p for p in cell.findall(w('p')) if '{{toc_title}}' in _text(p))
+                for number, title, page in chunk:
+                    row = copy.deepcopy(model)
+                    _fill(row, {'toc_number': number, 'toc_title': TOC_TRAIL.sub('', str(title)), 'toc_page': page})
+                    if not number:   # an entry without a number (the covering letter) starts at the tab
+                        first = row.find(f'{w("r")}/{w("t")}')
+                        first.getparent().remove(first)
+                    model.addprevious(row)
+                cell.remove(model)
+                group += part
             target = _first_paragraph([group[1]])
         else:
             if entry.get('divider'):
                 group = [copy.deepcopy(e) for e in protos['divider']]
                 _fill(group[1], {'divider_title': entry['divider']})
+                if entry.get('divider_note'):   # an item answered elsewhere: the pointer sits on its divider
+                    title_p = next(p for p in group[1].iter(w('p')) if _text(p).strip())
+                    note = copy.deepcopy(title_p)
+                    for run in note.findall(w('r'))[1:]:
+                        note.remove(run)
+                    run = note.find(w('r'))
+                    run.find(w('t')).text = entry['divider_note']
+                    rpr = run.find(w('rPr'))
+                    if rpr is not None:
+                        for tag in ('b', 'sz', 'szCs'):
+                            for old in rpr.findall(w(tag)):
+                                rpr.remove(old)
+                        etree.SubElement(rpr, w('sz')).set(w('val'), '22')
+                    title_p.addnext(note)
             content = block_elements(entry['blocks'], upload_writer, picture_writer)
+            if entry.get('divider') and content:   # the text starts on the page after its divider
+                first = content[0]
+                if first.tag != w('p'):
+                    first = etree.Element(w('p'))
+                    content.insert(0, first)
+                ppr = first.find(w('pPr'))
+                if ppr is None:
+                    ppr = etree.Element(w('pPr'))
+                    first.insert(0, ppr)
+                if ppr.find(w('pageBreakBefore')) is None:
+                    ppr.insert(1 if ppr.find(w('pStyle')) is not None else 0, etree.Element(w('pageBreakBefore')))
             target = (next(p for p in group[1].iter(w('p')) if _text(p).strip()) if entry.get('divider')
                       else _first_paragraph(content))
             group += content
@@ -359,14 +483,23 @@ def verify_layout(config):
         raise TemplateChanged(f'The Rejlers submission layout ({path.name}) differs from the approved template.')
 
 
-def _upload_titles(blocks):
-    for block in blocks:
-        if block['type'] == 'upload':
-            yield block['title']
-        elif block['type'] == 'table':
-            for row in block['rich']['rows']:
-                for cell in row['cells']:
-                    yield from _upload_titles(cell['blocks'])
+SHORT_ANSWER = 500
+
+
+def _short_answer(blocks):
+    """The text of a few short paragraphs (no table, upload or picture), else None."""
+    blocks = [b for b in blocks or [] if b['type'] not in ('heading', 'part')]   # the divider carries the title
+    if not blocks or any(b['type'] != 'paragraph' for b in blocks):
+        return None
+    if any(b.get('pictures') or '<w:drawing' in str(b.get('rich') or '') for b in blocks):
+        return None
+    texts = [str(b.get('text') or '').strip() for b in blocks
+             if 'Heading' not in str((b.get('rich') or {}).get('ppr'))
+             and str(b.get('text') or '').strip() != 'Draft: Engineer Approval Required']   # pointer, not narrative
+    if any(str(b.get('text') or '').strip().lower().startswith(('upload the', 'upload document:')) for b in blocks):
+        return None   # an upload page stays a page
+    text = ' '.join(t for t in texts if t)
+    return text if text and len(text) <= SHORT_ANSWER else None
 
 
 def _block_texts(blocks):
@@ -407,7 +540,13 @@ def _words(value):
 def _same_document(title, name):
     """An uploaded file named after the document it provides ("Tax Card 2026.pdf" → "Tax Card")."""
     wanted, have = _words(title), _words(Path(str(name)).stem)
-    return bool(wanted) and len(wanted & have) / len(wanted) >= 0.6
+    identifiers = {word for word in wanted if word.isdigit()}
+    return bool(wanted) and identifiers <= have and len(wanted & have) / len(wanted) >= 0.6
+
+
+def matching_request(titles, label):
+    matches = [title for title in titles if _same_document(title, label)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _upload_only(blocks):
@@ -450,6 +589,49 @@ def tokens(config, facts, status):
             'document_title': f"{facts.get('quote_ref') or ''} Technical Proposal".strip()}
 
 
+UPLOAD_LINE = re.compile(r'^Upload the (.+)$')
+
+
+def _see_owner(block, owner):
+    """In a copy of a shared item, an "Upload the …" line points to the owning item instead, so one
+    missing document prints one upload request."""
+    match = UPLOAD_LINE.match(str(block.get('text') or '')) if block.get('type') == 'paragraph' else None
+    if not match:
+        return block
+    text = f"See item {owner.get('number') or owner['title']} ({match[1]})."
+    rich = block.get('rich')
+    runs = (rich or {}).get('runs') or []
+    return {**block, 'text': text,
+            **({'rich': {**rich, 'runs': [{**(runs[0] if runs else {}), 't': text}]}} if isinstance(rich, dict) else {})}
+
+
+def _unanswered_tables(blocks):
+    """Recount current answers after edits. Do not treat merged header padding as a question."""
+    for block in blocks:
+        if block.get('type') != 'table' or block.get('source') != 'client_form':
+            continue
+        rows = block.get('rows') or []
+        parents = {str(row[0]).rsplit('.', 1)[0] for row in rows if row and re.fullmatch(r'\d+(?:\.\d+)+', str(row[0]))}
+        for row in rows:
+            if not row:
+                continue
+            if any(re.fullmatch(r'(?:\s*☐\s*)+', str(cell)) for cell in row):
+                yield 'choice'
+            elif block.get('open_cells') and str(row[0]) not in parents:
+                columns = block.get('columns') or []
+                if len(row) == 1 and not str(row[0]).strip():
+                    yield 'blank row'
+                elif not str(row[0]).strip():
+                    continue
+                elif any(re.search(r'\byear\b', str(c), re.I) for c in columns[1:]):
+                    if any(not str(c).strip() for c in row[1:]):
+                        yield 'incomplete series'
+                else:
+                    answers = row[2:] if re.fullmatch(r'\d+(?:\.\d+)*', str(row[0])) else row[1:]
+                    if answers and not any(str(cell).strip() for cell in answers):
+                        yield 'blank row'
+
+
 def render_submission(config, facts, sections, converter, workdir, attachments=None, evidence_manifest=None,
                       tender_forms=None, findings=None):
     """The submission proposal: Word file, PDF from it, page ranges, missing documents and open
@@ -468,29 +650,70 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
     fill_texts, fill_pictures, field_pictures = build_fills(config, facts)
     field_pattern = field_settings(config)['pattern']
 
+    tailored = bool(facts.get('_tailored'))
+
+    def shared_note(section):
+        """Tailored builds write each subject once: an item the tender asks for again points to it."""
+        owners = [by_key[o] for o in section.get('shared_from') or [] if o in by_key]
+        if not (tailored and owners):
+            return None
+        names = '; '.join(f"item {o.get('number') or ''} ({o['title']})" for o in owners)
+        return f'This item is answered under {names}.'
+
+    def numbered(section, blocks):
+        """Tailored sub-items print without a divider: their first heading carries the item number."""
+        if not (tailored and section.get('parent') and section.get('number')):
+            return blocks
+        label = f"{section['number']} "
+        if blocks and blocks[0].get('type') in ('part', 'heading'):
+            text = str(blocks[0].get('text') or '')
+            return [{**blocks[0], 'text': text if text.startswith(label) else label + text}, *blocks[1:]]
+        return [{'type': 'part', 'text': label + section['title'], 'keep_case': True}, *blocks]
+
     def blocks_of(section):
         content = sections.get(section['key']) or {}
         blocks = content.get('blocks') or []
+        if (section['kind'] == 'evidence' and any(b['type'] == 'placeholder' for b in blocks)
+                and all(b['type'] in ('part', 'placeholder') for b in blocks)):
+            blocks = []  # Older drafts store a generic marker; use the section's actual upload pages.
         if content.get('approved') is not None and not blocks:
             return []   # approved text prints this sub-item inside its parent's text
         if blocks and is_rich(blocks):
             return blocks
+        note = shared_note(section)
+        if note and not blocks:
+            return [] if not section.get('parent') else plain_to_rich(numbered(section, [{'type': 'paragraph', 'text': note}]))
+        blocks = numbered(section, blocks) if blocks else blocks
         if section['kind'] == 'letter' and not blocks:
-            from .authored import letter_blocks
+            from .authored import letter_blocks, template_letter_blocks
 
+            # A tailored build fills the Rejlers letter template, keeping its layout.
+            rich = template_letter_blocks(config, facts) if facts.get('_tailored') else None
+            if rich:
+                generated[section['key']] = rich
+                return rich
             blocks = generated[section['key']] = letter_blocks(config, facts)
         if blocks:
             return plain_to_rich(blocks)
         if section['kind'] in ('divider', 'toc', 'cover') or (section.get('rft') or {}).get('applicability'):
             return []
+        if tailored and section['kind'] == 'evidence' and (attachments or {}).get(section['key']) and any(
+                item.get('library') for item in (evidence_manifest or {}).get(section['key'], [])):
+            return []
         owners = [o for o in section.get('shared_from') or [] if (sections.get(o) or {}).get('blocks')]
-        if owners:   # printed in full at both items
-            return [b for owner in owners for b in blocks_of(by_key[owner])]
+        if owners:   # printed in full at both items; a missing document is asked for once, at its owner
+            return [_see_owner(b, by_key[owner]) for owner in owners for b in blocks_of(by_key[owner])]
         documents = section.get('evidence') or [section['title']]
         heading = section_label(section)
         out = []
         for index, document in enumerate(documents):
             page = upload_page(layout, heading, re.sub(r'^(?:[A-Z]\.|Signed copy:|Evidence:)\s*', '', document))
+            if tailored:
+                for block in page:
+                    if block['type'] == 'upload':
+                        block['text'] = f"Upload Document: {block['title']}"
+                        runs = block['rich']['runs']
+                        runs[:] = [{**runs[0], 't': block['text']}]
             out += page if index == 0 else page[1:]
         return out
 
@@ -508,13 +731,19 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
         blocks = blocks_of(section)
         approved = (sections.get(key) or {}).get('approved') or {}
         divider = approved['divider'] if 'divider' in approved else (
-            section_label(section) if section.get('number') and kind != 'letter' else None)
-        if not blocks and not divider:
+            section_label(section) if section.get('number') and kind != 'letter'
+            and not (tailored and section.get('parent')) else None)   # tailored: main items only
+        if not blocks and not divider and not (attachments or {}).get(key):
             continue
         blocks = fill_blocks(list(blocks), fill_texts, fill_pictures)   # a copy: stored text keeps its fields
-        printed[key] = blocks
+        note = shared_note(section) if divider and not blocks else None
+        short = _short_answer(blocks) if tailored and divider and not section.get('parent') \
+            and not (attachments or {}).get(key) and kind != 'letter' else None
+        if short:
+            note, blocks = short, []
+        printed[key] = [{'type': 'paragraph', 'text': short}] if short else blocks
         entries.append({'key': key, 'kind': 'letter' if kind == 'letter' else 'section', 'divider': divider,
-                        'blocks': blocks})
+                        'blocks': blocks, 'divider_note': note})
 
     # Uploads replace their "Upload the …" line wherever the same document is asked for.
     pictures, replaced_sections = {}, set()
@@ -533,14 +762,19 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
         for index, path in enumerate(files):
             record = records[index] if index < len(records) else {}
             label = record.get('name') or Path(path).name
-            if _already_printed(path, approved_text, converter):
+            library = tailored and record.get('library')
+            if not library and _already_printed(path, approved_text, converter):
                 findings.append(('INFO', 'EVIDENCE_PRINTED_AS_TEXT',
                                  f"{section.get('number') or ''} {section.get('title', key)}: {label} is already printed "
                                  f"in the approved text; it does not replace an \"Upload the …\" page."))
                 continue
-            open_titles = [t for t in titles if _norm(t) not in pictures]
-            title = next((t for t in open_titles if _same_document(t, label)), None)
-            if title is None and len(titles) == 1 and open_titles and _upload_only(printed.get(key) or []):
+            # Library requests were resolved individually before drafting. Remaining uploads are
+            # different documents, even if only one request is left in this section.
+            open_titles = [] if library else [t for t in titles if _norm(t) not in pictures]
+            title = matching_request(titles, label) if open_titles else None
+            if title not in open_titles:
+                title = None
+            if not tailored and title is None and len(titles) == 1 and open_titles and _upload_only(printed.get(key) or []):
                 title = open_titles[0]   # the section is one heading and one "Upload the …" page
             if title is None:
                 if key not in printed:
@@ -550,7 +784,11 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
                     continue
                 # Assigned to this section but naming none of its "Upload the …" pages: enclosed
                 # after the section's text; the "Upload the …" pages stay until their documents come.
-                title = f'{ENCLOSED}{key}:{index}'
+                headings_only = all(not str(b.get('text') or '').strip() or (b.get('rich') or {}).get('ppr') and
+                                    'Heading' in str((b.get('rich') or {}).get('ppr')) for b in printed[key]
+                                    if b['type'] != 'upload') and not any(b['type'] == 'table' for b in printed[key])
+                title = (f'{ENCLOSED_INLINE}{key}:{index}' if tailored and headings_only and not index
+                         else f'{ENCLOSED}{key}:{index}')
                 printed[key].append({'type': 'upload', 'title': title, 'text': '', 'rich': {'ppr': None, 'runs': []}})
                 findings.append(('INFO', 'EVIDENCE_ENCLOSED',
                                  f"{section.get('number') or ''} {section.get('title', key)}: {label} is enclosed "
@@ -580,16 +818,47 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
         contents_rows = pages
     else:
         raise SubmissionLayoutError('The contents page numbers did not settle.')
-    compose(layout, values, entries, docx_path, anchors=False, pictures=pictures, field_pictures=field_pictures)
-    pdf_path.write_bytes(Path(converter.to_pdf(docx_path)).read_bytes())
-
     import pymupdf
+
+    for attempt in range(3):
+        compose(layout, values, entries, docx_path, anchors=False, pictures=pictures, field_pictures=field_pictures)
+        pdf_path.write_bytes(Path(converter.to_pdf(docx_path)).read_bytes())
+        # The invisible anchors can move a page break by a line: the contents numbers are checked
+        # against the dividers of the delivered PDF itself and corrected there.
+        with pymupdf.open(str(pdf_path)) as pdf:
+            texts = [_norm(page.get_text()) for page in pdf]
+        moved, cursor = {}, 0
+        for entry in entries:
+            if not entry.get('divider') or entry['key'] not in pages:
+                continue
+            title = _norm(entry['divider'])
+            expected = pages[entry['key']] - 1   # near its measured page: the contents list names it too
+            # The contents page also names every divider: of the pages near it that carry the title, the
+            # divider is the one with the least other text.
+            candidates = [n for n in range(max(cursor, expected - 3), min(len(texts), expected + 4)) if title in texts[n]]
+            if not candidates:
+                continue
+            found = min(candidates, key=lambda n: (len(texts[n]), abs(n - expected)))
+            cursor = found + 1
+            if found + 1 != pages[entry['key']]:
+                moved[entry['key']] = found + 1
+        if not moved:
+            break
+        pages.update(moved)
+        for entry in entries:
+            if entry['kind'] == 'contents':
+                entry['rows'] = [(str(by_key[e['key']].get('number') or ''), by_key[e['key']]['title'],
+                                  str(pages.get(e['key'], 0)))
+                                 for e in entries if e['kind'] == 'letter' or (
+                                     e['kind'] == 'section' and by_key[e['key']].get('number')
+                                     and not by_key[e['key']].get('parent'))]
 
     with pymupdf.open(str(pdf_path)) as pdf:
         count = len(pdf)
         for entry in entries:
             page = pages.get(entry['key'])
-            if entry.get('divider') and page and _norm(entry['divider']) not in _norm(pdf[page - 1].get_text()):
+            if entry.get('divider') and page and (page > count or
+                                                  _norm(entry['divider']) not in _norm(pdf[page - 1].get_text())):
                 findings.append(('ERROR', 'TOC_PAGE_REFERENCE_UNVERIFIED',
                                  f"{entry['divider']}: expected its divider on page {page}."))
     ordered = list(pages.items())   # document order
@@ -614,7 +883,8 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
             if entry is None:
                 entry = seen[_norm(title)] = {
                     'key': key, 'number': str(section.get('number') or ''), 'title': title,
-                    'reason': 'an "Upload the …" page is printed in its place', 'evidence': [title],
+                    'reason': 'Upload Document' if tailored else 'an "Upload the …" page is printed in its place',
+                    'evidence': [title],
                     'enclosed': [], 'interview': bool(section.get('interview')), 'items': [],
                     'blocking': section.get('blocking') or 'Mandatory tender submission (all items are mandatory).'}
                 missing.append(entry)
@@ -635,16 +905,19 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
     for field in open_fields:
         findings.append(('ERROR', 'UNRESOLVED_PROPOSAL_FIELD',
                          f"{field['number']} {field['section']}: {field['field']} is still open; blocks publication."))
-    settings = field_settings(config)
-    if settings['signature'] and not facts.get('signature_image') and any(
-            f['field'] == settings['signature'] for f in open_fields):
-        findings.append(('ERROR', 'SIGNATURE_NOT_STORED',
-                         f"No signature is stored for {config['company'].get('signatory') or 'the signatory'}: the "
-                         f"{settings['signature']} fields stay open; blocks publication."))
+    findings.extend(signing_findings(config, facts, signing_places(config, sections, generated)))
     validate_outputs(pdf_path, docx_path, page_map, config, facts, findings)
     originals = [(f"{by_key[key].get('number') or ''} {by_key[key]['title']}".strip(), Path(path).read_bytes())
                  for key, paths in (tender_forms or {}).items() if key in by_key for path in paths]
     signed, open_forms = sign_original_forms(config, facts, originals)
+    for key in printed:
+        if key in replaced_sections:
+            continue
+        unanswered = list(_unanswered_tables((sections.get(key) or {}).get('blocks') or []))
+        if unanswered:
+            section = by_key[key]
+            open_forms.append((f"{section.get('number') or ''} {section['title']}".strip(),
+                               f"{len(unanswered)} unanswered table row(s); complete the entries or choices."))
     for name, reason in open_forms:
         findings.append(('ERROR', 'CLIENT_FORM_OPEN', f'{name}: {reason}; blocks publication.'))
     return {'pdf': pdf_path, 'docx': docx_path, 'section_pages': section_pages, 'findings': findings,
@@ -669,9 +942,10 @@ def sign_original_forms(config, facts, originals):
     company = config.get('company') or {}
     title = company.get('signatory_title') or []
     position = ', '.join(title) if isinstance(title, list) else str(title)
-    final = facts.get('issue_stage') == 'final'
     signed, open_forms = [], []
     for name, data in originals:
+        if facts.get('signing_off'):
+            continue   # placement OFF: the original forms are signed by hand (SIGNING_REQUIRED flags them)
         if not facts.get('signature_image'):
             # Without the stored signature nothing is placed; a form with a signature line stays open.
             _, report = sign_copy(data, signature=None, clients=_client_names(facts), dry_run=True)
@@ -681,7 +955,8 @@ def sign_original_forms(config, facts, originals):
         copy_bytes, report = sign_copy(
             data, signature=facts['signature_image'], clients=_client_names(facts),
             name=company.get('signatory') or '', position=position,
-            stamp=facts.get('stamp_image') if final else None, date=facts.get('date') if final else None)
+            # the stored stamp and the proposal's date (build_fills) in every build
+            stamp=facts.get('stamp_image'), date=facts.get('date'))
         if report['unassigned']:
             open_forms.append((name, f"{report['unassigned']} signature line(s) could not be assigned to a party"))
         if report['signed']:

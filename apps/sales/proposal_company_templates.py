@@ -7,10 +7,8 @@ uploaded for this bid is used instead and the template is then left out.
 - Project Organization Chart (Resources): header filled with the bid reference and revision when
   printed. Nominated persons read "To be assigned" until they can be assigned from the Employee
   master (not yet connected); a Check finding lists them and does not block publication.
-- HSE Bid Technical Evaluation Questionnaire (Specific HSE Requirements): the company's signed
-  response, enclosed as it is except for the Contract Title on page 1, which reads the current
-  tender title. The signed and sealed copy is approved for use, so the archived-seal check does
-  not apply to it.
+- HSE Bid Technical Evaluation Questionnaire: retired 17 December 2026 (a response made for
+  another bid; RADAI_PROPOSAL_RULES.md §6). Kept only so earlier versions re-render unchanged.
 """
 import hashlib
 import re
@@ -52,8 +50,11 @@ HSE_QUESTIONNAIRE_TEMPLATE = CompanyTemplate(
     own_name=HSE_QUESTIONNAIRE, own_folder=HSE_QUESTIONNAIRE, approved_signature=True,
     title_box=(458, 214.5, 770, 234.5),
     title_sha256='db1f1b3b0e2cf3ebe7a1b2bdb0140d93a976e4b2f7621badfe43d93824ddd0c3')
-TEMPLATES = (ORG_CHART_TEMPLATE, HSE_QUESTIONNAIRE_TEMPLATE)
-TEMPLATE_IDS = {template.id: template for template in TEMPLATES}
+# The HSE questionnaire is a response made for another bid: RADAI_PROPOSAL_RULES.md §6 skips it, and
+# company documents are never altered. New builds enclose it no more (the tender's questionnaire is a
+# client form or an upload); it stays resolvable for versions that already pinned it.
+TEMPLATES = (ORG_CHART_TEMPLATE,)
+TEMPLATE_IDS = {template.id: template for template in (ORG_CHART_TEMPLATE, HSE_QUESTIONNAIRE_TEMPLATE)}
 
 
 def _own_file(template, record, upload):

@@ -30,9 +30,25 @@ XML_NS = 'http://www.w3.org/XML/1998/namespace'
 PROPERTY_TAGS = {'ppr': 'pPr', 'rpr': 'rPr', 'tblpr': 'tblPr', 'trpr': 'trPr', 'tcpr': 'tcPr'}
 # Change tracking, section breaks and numbering-free revisions never enter stored content.
 DROPPED_PROPERTIES = {'sectPr', 'pPrChange', 'rPrChange', 'tblPrChange', 'trPrChange', 'tcPrChange', 'ins', 'del'}
-UPLOAD = re.compile(r'Upload the (.+)')
+UPLOAD = re.compile(r'Upload (?:the |Document: )(.+)')
 MAX_DEPTH = 3
 MAX_TEXT = 20_000
+
+
+def upload_titles(blocks):
+    titles = []
+    for block in blocks:
+        if block.get('type') == 'upload' and block.get('title'):
+            titles.append(block['title'])
+        elif block.get('type') == 'paragraph' and block.get('source') == 'generated':
+            match = UPLOAD.fullmatch(str(block.get('text') or '').strip())
+            if match:
+                titles.append(match[1].strip())
+        elif block.get('type') == 'table':
+            for row in (block.get('rich') or {}).get('rows') or []:
+                for cell in row['cells']:
+                    titles.extend(upload_titles(cell['blocks']))
+    return titles
 
 
 class RichBlockError(ValueError):
@@ -420,35 +436,126 @@ def block_elements(blocks, upload_writer=None, picture_writer=None):
     return out
 
 
+# Rejlers layout guide (RADAI_LAYOUT_GUIDE.md), from the 57 pt page margin, in twips: body text justified
+# with one clear 12 pt gap between paragraphs and list items (about 25 pt from one bullet to the next); a
+# bullet at 25 pt with its text at 43 pt (82 / 100 pt on the page), wrapped lines under the text. Word adds
+# a paragraph's space after to the next one's space before, LibreOffice (the PDF) keeps the larger: 12 pt
+# after and none before gives the same gap in both; text after a heading or a table keeps 6 pt before.
+SPLIT_SOURCES = ('generated', 'ai', 'client_form')   # written text: its line breaks are paragraph ends
+BODY_BEFORE, BODY_AFTER = 120, 240
+BULLET_IND = (862, 360)
+
+
 def plain_to_rich(blocks):
     """Ordinary drafted blocks (heading, paragraph, bullets, table) in the same rich form, so a
     section without approved text still prints in the layout's own styles."""
-    out = []
+    out, flowing = [], set()   # flowing: ids of the body paragraphs printed so far
 
-    def para(text, style=None, bold=False):
-        ppr = f'<w:pPr xmlns:w="{W_NS}"><w:pStyle w:val="{style}"/></w:pPr>' if style else None
-        rpr = f'<w:rPr xmlns:w="{W_NS}"><w:b/></w:rPr>' if bold else None
-        return {'type': 'paragraph', 'text': text, 'rich': {'ppr': ppr, 'runs': [{'t': text, 'rpr': rpr}] if text else []}}
+    def para(text, style=None, bold=False, keep_case=False, keep_next=False, center=False, underline=False,
+             body=False, indent=None):
+        # keep_next (tailored client forms): a signing block stays on one page with what follows.
+        # body (RADAI_LAYOUT_GUIDE.md): justified, the guide's gap between all paragraphs and list items;
+        # `indent` (twips: left, hanging) puts a list or clause on its hanging indent.
+        inner = (f'<w:pStyle w:val="{style}"/>' if style else '') + ('<w:keepNext/>' if keep_next else '')
+        if body:
+            before = 0 if out and id(out[-1]) in flowing else BODY_BEFORE
+            inner += f'<w:spacing w:before="{before}" w:after="{BODY_AFTER}"/>'
+        if indent:
+            inner += f'<w:ind w:left="{indent[0]}" w:hanging="{indent[1]}"/>'
+        if body and style:
+            inner += '<w:contextualSpacing w:val="0"/>'   # the list style's own spacing is replaced
+        inner += '<w:jc w:val="center"/>' if center else '<w:jc w:val="both"/>' if body else ''
+        ppr = f'<w:pPr xmlns:w="{W_NS}">{inner}</w:pPr>' if inner else None
+        # keep_case: the heading prints as written, not in the style's capitals (tailored builds).
+        props = (('<w:b/>' if bold else '') + ('<w:caps w:val="0"/>' if keep_case else '')
+                 + ('<w:u w:val="single"/>' if underline else ''))
+        rpr = f'<w:rPr xmlns:w="{W_NS}">{props}</w:rPr>' if props else None
+        made = {'type': 'paragraph', 'text': text, 'rich': {'ppr': ppr, 'runs': [{'t': text, 'rpr': rpr}] if text else []}}
+        if body:
+            flowing.add(id(made))
+        return made
 
     for block in blocks or []:
         kind = block.get('type')
-        if kind in ('part', 'heading'):
-            out.append(para(block.get('text') or '', f"Heading{min(int(block.get('level') or 1), 3)}"))
+        if kind == 'heading' and block.get('align') == 'center':
+            # A client form's own title, centred (and underlined) as the client prints it.
+            out.append(para(block.get('text') or '', bold=True, keep_case=True, keep_next=True, center=True,
+                            underline=bool(block.get('underline'))))
+        elif kind in ('part', 'heading'):
+            out.append(para(block.get('text') or '', f"Heading{min(int(block.get('level') or 1), 3)}",
+                            keep_case=bool(block.get('keep_case'))))
         elif kind == 'paragraph':
-            out.append(para(block.get('text') or ''))
+            text = block.get('text') or ''
+            if text == '\f' or not text.strip():
+                out.append(para(text, keep_next=bool(block.get('keep_next'))))
+                continue
+            # Generated text and client forms: each printed line is a paragraph of its own (a line break
+            # inside a justified paragraph stretches the line, and its lines lose their spacing).
+            margin = block.get('indent') or {}
+            indent = ((round(float(margin.get('left') or 0) * 20), round(-float(margin.get('first') or 0) * 20))
+                      if margin else None)
+            lines = ([line for line in text.split('\n') if line.strip()]
+                     if block.get('source') in SPLIT_SOURCES else [text])   # a reviewer's "\n" stays
+            for line in lines:   # one at a time: each paragraph's space before depends on the one above
+                match = UPLOAD.fullmatch(line.strip()) if block.get('source') == 'generated' else None
+                if match:
+                    line = f'Upload Document: {match[1].strip()}'
+                paragraph = para(line, keep_next=bool(block.get('keep_next')), body=True, indent=indent)
+                if match:
+                    paragraph.update(type='upload', title=match[1].strip())
+                out.append(paragraph)
         elif kind == 'bullets':
             if block.get('text'):
-                out.append(para(block['text']))
-            out.extend(para(item, 'ListBullet') for item in block.get('items') or [])
+                out.append(para(block['text'], body=True))
+            for item in block.get('items') or []:
+                out.append(para(item, 'ListBullet', body=True, indent=BULLET_IND))
         elif kind == 'table':
             columns, rows = block.get('columns') or [], block.get('rows') or []
+            if block.get('header') is False and not any(str(c).strip() for c in columns):
+                # A label/value table (the letter's From/To lines): no empty header row; labels in bold.
+                count = max(len(r) for r in rows) if rows else 1
+                runs = block.get('cell_runs') or {}
+                tblpr = (f'<w:tblPr xmlns:w="{W_NS}"><w:tblStyle w:val="TableGrid"/><w:tblW w:w="9638" w:type="dxa"/>'
+                         f'<w:tblLayout w:type="fixed"/></w:tblPr>')
+                # keep_rows (client forms): rows never split and the table stays on one page.
+                keep = bool(block.get('keep_rows'))
+                row_pr = f'<w:trPr xmlns:w="{W_NS}"><w:cantSplit/></w:trPr>' if keep else None
+                rich_rows = [{'trpr': row_pr, 'cells': [
+                    {'tcpr': None, 'blocks': [para(str(v), bold=any(r.get('bold') for r in runs.get(f'{i}:{j}') or []),
+                                                   keep_next=keep and i < len(rows) - 1)]}
+                    for j, v in enumerate((row + [''] * count)[:count])]} for i, row in enumerate(rows)]
+                widths = [2400, 9638 - 2400] if count == 2 else [9638 // count] * count
+                out.append(_project_table({'type': 'table', 'rich': {'tblpr': tblpr, 'grid': widths, 'rows': rich_rows}}))
+                continue
             count = max([len(columns)] + [len(r) for r in rows]) or 1
-            width = 9638 // count
+            # column_shares (percent): fixed widths, as authored.py prints them (a client form's own columns)
+            shares = block.get('column_shares') or []
+            if len(shares) == count and all(isinstance(v, (int, float)) and v > 0 for v in shares):
+                grid = [round(9638 * value / sum(shares)) for value in shares]
+            else:
+                grid = [9638 // count] * count
             tblpr = (f'<w:tblPr xmlns:w="{W_NS}"><w:tblStyle w:val="TableGrid"/><w:tblW w:w="9638" w:type="dxa"/>'
                      f'<w:tblLayout w:type="fixed"/></w:tblPr>')
-            rich_rows = [{'trpr': None, 'cells': [{'tcpr': None, 'blocks': [para(str(v), bold=index == 0)]}
-                                                  for v in (row + [''] * count)[:count]]}
+            # keep_rows (tailored builds): a row never splits across pages and the header row repeats.
+            keep = bool(block.get('keep_rows'))
+            header_pr = f'<w:trPr xmlns:w="{W_NS}"><w:cantSplit/><w:tblHeader/></w:trPr>' if keep else None
+            row_pr = f'<w:trPr xmlns:w="{W_NS}"><w:cantSplit/></w:trPr>' if keep else None
+            runs = block.get('cell_runs') or {}
+            first = 1 if columns else 0
+
+            def bold_cell(index, column):
+                # the header row is bold; a data cell is bold when all its stored formatting is bold
+                if index < first:
+                    return True
+                cell = runs.get(f'{index - first}:{column}') or []
+                return bool(cell) and all(isinstance(r, dict) and r.get('bold') for r in cell)
+            # Narrow client response columns need their full width for short labels and row numbers.
+            compact = (f'<w:tcPr xmlns:w="{W_NS}"><w:tcMar><w:left w:w="20" w:type="dxa"/>'
+                       '<w:right w:w="20" w:type="dxa"/></w:tcMar></w:tcPr>')
+            rich_rows = [{'trpr': header_pr if index == 0 and columns else row_pr,
+                          'cells': [{'tcpr': compact if block.get('source') == 'client_form' and grid[column] < 900 else None,
+                                     'blocks': [para(str(v), bold=bold_cell(index, column))]}
+                                    for column, v in enumerate((row + [''] * count)[:count])]}
                          for index, row in enumerate(([columns] if columns else []) + rows)]
-            out.append(_project_table({'type': 'table', 'rich': {'tblpr': tblpr, 'grid': [width] * count,
-                                                                  'rows': rich_rows}}))
+            out.append(_project_table({'type': 'table', 'rich': {'tblpr': tblpr, 'grid': grid, 'rows': rich_rows}}))
     return out

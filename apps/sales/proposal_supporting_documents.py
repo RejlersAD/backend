@@ -98,6 +98,11 @@ def set_inclusion(deal, actor, file_id, payload):
 
 def catalog(storage):
     """Read immutable imports, retaining earlier slots when the next ZIP omits them."""
+    from proposal_engine.inputs import refuse
+
+    # The ZIP-imported defaults were taken from past bid folders; the tailored engine uses the
+    # approved Company Evidence Library (company_evidence.catalog_entries) only.
+    refuse('Default supporting documents imported from past bids')
     folder = f'{PREFIX}catalog'
     try:
         _, manifests = storage.listdir(folder)
@@ -117,8 +122,9 @@ def catalog(storage):
     return entries
 
 
-def ensure_defaults(deal, actor):
-    """Provision references on first use, reusing the canonical bid folder initializer."""
+def ensure_defaults(deal, actor, library_only=False):
+    """Provision references on first use, reusing the canonical bid folder initializer. With
+    `library_only` (tailored builds, DEC-TP-004) only the approved Company Evidence Library is used."""
     from .document_versions import head_token, materialize_document, publish_version, reserve_version
     from .private_attachments import _release_name, _storage
     from .proposal_folder_copy import ensure_bid_structure
@@ -130,7 +136,7 @@ def ensure_defaults(deal, actor):
     require_access(actor, deal)
     storage, fingerprint = _storage()
     # The ZIP-imported default collection plus the approved Company Evidence Library (DEC-TP-003).
-    entries = {**catalog(storage), **catalog_entries()}
+    entries = {**({} if library_only else catalog(storage)), **catalog_entries()}
     if not entries:
         return
     layout = load_config(None)['thomas_layout']
@@ -195,6 +201,33 @@ def _library_entry(upload):
     return entry if entry.get('kind') == 'library' and is_shared_default(upload) else None
 
 
+OTHER_BID_CODE = re.compile(r'\bQ-\d{5,7}\b', re.I)
+
+
+def made_for_another_bid(upload, deal):
+    """Whether a file in this bid's folders was made for another bid (RADAI_PROPOSAL_RULES §6), whatever
+    its type: pages taken from an archived proposal, any default document imported from past bid
+    folders (schedules, project references, charts, questionnaires, extracted company pages), or a file
+    named with another opportunity's quote number. Approved Company Evidence Library documents and the
+    bid team's own uploads are not."""
+    from .proposal_evidence import archived_evidence
+
+    if archived_evidence(upload):
+        return True
+    entry = (upload.result or {}).get('proposal_default') or (_root(upload).result or {}).get('proposal_default')
+    if entry and entry.get('kind') != 'library':
+        if is_shared_default(upload):
+            return True
+        # The same bytes as an imported default are still the other bid's document; a new version
+        # the bid team uploaded is this bid's own.
+        if upload.document_id and any(is_shared_default(row) for row in
+                                      upload.document.revisions.filter(sha256=upload.sha256)):
+            return True
+    codes = {code.upper() for code in OTHER_BID_CODE.findall(upload.name or '')}
+    codes.discard(str(deal.deal_code or '').upper())
+    return bool(codes) and Deal.objects.filter(deal_code__in=codes).exclude(pk=deal.pk).exists()
+
+
 def _library_findings(entry, state, document, key, sections):
     """(include, finding or None) for one provisioned library document."""
     title = entry['library']['title']
@@ -215,7 +248,7 @@ def _library_findings(entry, state, document, key, sections):
     return True, None
 
 
-def selected_supporting_documents(deal, config, issues=None):
+def selected_supporting_documents(deal, config, issues=None, *, tailored_state=None):
     """({section key: [uploads]}, governed hashes). `issues`, when a list, receives library findings
     (dicts with severity, code, section, message) for expired, expiring, retired or unplaced documents."""
     from .company_evidence import library_status
@@ -229,7 +262,7 @@ def selected_supporting_documents(deal, config, issues=None):
         subfolder__parent__name='2. Technical Proposal', subfolder__parent__parent__isnull=True,
     )).select_related('subfolder__parent', 'document__root_upload').order_by('created_at', 'pk'))
     library = library_status([entry for upload in uploads if (entry := _library_entry(upload))])
-    mapped, governed_hashes = {}, set()
+    mapped, governed_hashes, candidates = {}, set(), []
     for upload in uploads:
         entry = _information(upload)
         if (_root(upload).result or {}).get('proposal_default'):
@@ -243,6 +276,11 @@ def selected_supporting_documents(deal, config, issues=None):
         current = _library_entry(upload)
         if current:
             state, document = library[current['library']['id']]
+            if tailored_state is not None:
+                if (document and document.sha256 == upload.sha256 and state in ('valid', 'expiring')
+                        and not made_for_another_bid(upload, deal)):
+                    candidates.append((upload, current, state))
+                continue
             if key is None:
                 if issues is not None and state != 'retired':
                     issues.append({'severity': 'INFO', 'code': 'STATIC_ASSET_NOT_PLACED', 'section': None,
@@ -260,6 +298,18 @@ def selected_supporting_documents(deal, config, issues=None):
                         and re.search(role, row['title'], re.I)), None)
         if key:
             mapped.setdefault(key, []).append(upload)
+    if tailored_state is not None:
+        from .tailored_authoring import place_company_documents
+
+        placed = place_company_documents(config, candidates, tailored_state, issues)
+        for key, rows in placed.items():
+            mapped.setdefault(key, []).extend(rows)
+            for upload in rows:
+                entry = _library_entry(upload)
+                state, document = library[entry['library']['id']]
+                _, issue = _library_findings(entry, state, document, key, sections)
+                if issue and issues is not None:
+                    issues.append(issue)
     return mapped, governed_hashes
 
 

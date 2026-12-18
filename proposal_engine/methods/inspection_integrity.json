@@ -1,0 +1,104 @@
+{
+  "work_type": "inspection",
+  "title": "Inspection and integrity assessment services",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal inspection and integrity assessment practice for oil, gas and process facilities, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Give {client} a reliable, documented view of the condition and integrity of the equipment in scope, with the findings ranked by risk and the actions needed to keep it safe in operation.",
+  "understanding": [
+    "{client} needs the equipment in scope inspected or assessed against the applicable codes and the {client} requirements, with every finding recorded, assessed and followed by a clear recommendation.",
+    "Rejlers plans the work with {client} operations so that it fits the operating and shutdown windows, and reports findings as they arise so that urgent issues are acted on at once."
+  ],
+  "objectives": [
+    "Agree the equipment list, the inspection and assessment basis and the acceptance criteria with {client}",
+    "Carry out the inspections and assessments safely and within the agreed windows",
+    "Assess every finding against the codes and rank it by risk",
+    "Recommend the actions and the next inspection dates"
+  ],
+  "scope_of_services": [
+    ["Planning", "Agree the equipment list, the basis, the criteria and the schedule with {client}."],
+    ["Data review", "Review design data, previous inspection records and operating history."],
+    ["Inspection and assessment", "Carry out the inspections and the integrity or fitness-for-service assessments in scope."],
+    ["Findings and recommendations", "Record and rank the findings; recommend repairs, monitoring and next inspection dates."],
+    ["Reporting", "Issue the inspection and assessment reports and the findings register."]
+  ],
+  "steps": [
+    ["Kick-off and planning", "Agree the equipment list, basis, criteria and schedule with {client}.", "Inspection and assessment plan"],
+    ["Data review", "Review design data, inspection history and operating data.", "Data review record"],
+    ["Inspection or assessment", "Carry out the work in the agreed windows under the {client} permit rules.", "Field records and calculations"],
+    ["Evaluation", "Evaluate each finding against the codes and rank it by risk.", "Findings register"],
+    ["Reporting", "Issue the draft report; answer {client} comments; issue the final report.", "Final report and recommendations"]
+  ],
+  "durations": [5, 5, 20, 10, 10],
+  "inputs": [
+    "The list of equipment in scope with its design data",
+    "Previous inspection and maintenance records",
+    "Operating data and history",
+    "Access, permits and isolation of the equipment where needed"
+  ],
+  "roles": [
+    ["Project manager", "Single point of contact for {client}; plans and controls the work"],
+    ["Lead integrity engineer", "Owns the assessment basis and approves the findings and recommendations"],
+    ["Inspectors and engineers", "Carry out the inspections and assessments"],
+    ["Document controller", "Records, reports and transmittals"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the project manager and the lead integrity engineer", 3],
+    ["Kick-off meeting", "Agree the equipment list, windows and reporting with {client}", 7],
+    ["Site access", "Gate passes, inductions and permits for the field team", 10]
+  ],
+  "deliverables": [
+    "Inspection and assessment plan",
+    "Field inspection records",
+    "Integrity and fitness-for-service assessment reports",
+    "Findings register ranked by risk",
+    "Recommendations and next inspection dates"
+  ],
+  "review_process": [
+    "Every finding is reviewed by the lead integrity engineer before it is reported.",
+    "Urgent findings are reported to {client} immediately, not only in the report.",
+    "{client} comments ({review_period}) are answered before the final report is issued."
+  ],
+  "qa": [
+    "A project quality plan based on the Rejlers quality management system",
+    "Qualified inspectors and calibrated equipment for every inspection",
+    "Independent check of every assessment calculation"
+  ],
+  "checks": [
+    "The agreed codes and acceptance criteria are applied",
+    "Field records are complete and traceable to the equipment",
+    "Assessment calculations are independently checked"
+  ],
+  "hse": [
+    ["Permit to work", "All field work under the {client} permit to work, isolation and confined space rules"],
+    ["Job safety analysis", "A job safety analysis before each inspection task"],
+    ["Incident reporting", "Every incident and near miss reported to {client} and investigated"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Reports and records are numbered and revised under the {client} document control procedure.",
+    "The findings register is kept current and shared with {client}."
+  ],
+  "communication": [
+    ["Kick-off meeting", "At the start", "Equipment list, windows, criteria and contacts"],
+    ["Daily or weekly update", "During field work", "Work done, findings and the next tasks"],
+    ["Urgent finding notice", "Immediately", "Findings that need action before the report"]
+  ],
+  "risks": [
+    ["Equipment not available in the planned window", "Schedule agreed with {client} operations; alternative equipment ready"],
+    ["Incomplete inspection history", "Data gaps recorded; assessment assumptions stated and agreed"],
+    ["Safety of the field work", "Permit to work, job safety analysis and supervision of every task"]
+  ],
+  "assumptions": [
+    "{client} provides access, permits, isolation and scaffolding where the work needs them, unless the tender states otherwise.",
+    "{client} review time ({review_period}) is outside the Rejlers time."
+  ],
+  "exclusions": [
+    "Repairs and replacement of equipment, unless the tender includes them"
+  ],
+  "differentiators": [
+    "Findings ranked by risk with a clear recommendation for each, so that {client} can act on the urgent ones first.",
+    "Urgent findings reported immediately, not only in the final report."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}

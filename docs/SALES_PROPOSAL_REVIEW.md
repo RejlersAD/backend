@@ -167,10 +167,11 @@ Subcontractors) take company evidence inline from Evidence review:
   the PDF instead of the placeholder, records `attachments` on the section, and reports
   `EVIDENCE_ATTACHED` (INFO) instead of `EVIDENCE_REQUIRED` (ERROR).
 
-Rendering follows the approved Execution Plan of Q-101505 Rev 0: Arial, justified body text with
+Rendering follows the company template (RADAI_PROPOSAL_RULES.md): Arial, justified body text with
 6 pt spacing, round bullets on a hanging indent, blue bold uppercase headings with Arial numbers,
-tables sized to their content with a shaded repeating header row, and the company stamp on the
-covering letter. Compliance-matrix rows exclude requirement fragments (fewer than six words or not
+tables sized to their content with a shaded repeating header row. The signature and company
+stamp are placed only when the proposal's signature and stamp switch is ON (default OFF); OFF
+leaves the same spaces empty. A missing template font stops the build. Compliance-matrix rows exclude requirement fragments (fewer than six words or not
 starting a sentence) and duplicates from documents uploaded twice.
 
 For RFT-driven drafts, the methodology opens with the current bid's five definitions in the
@@ -341,6 +342,9 @@ instead. Nominated persons read "To be assigned" until the Employee master is co
 reports `ORG_CHART_NOMINATIONS_PENDING` (WARN, not blocking, by user decision) and
 `ORG_CHART_TEMPLATE_USED` (INFO). The section evidence list shows it as "Company template".
 
+Retired 17 December 2026 (RADAI_PROPOSAL_RULES.md §6: documents made for another bid are skipped,
+company documents are inserted unchanged): the questionnaire below is no longer enclosed; the
+tender's questionnaire is built as a client form or asked for as an upload. Previous behaviour:
 HSE Bid Technical Evaluation Questionnaire template (15 December 2026, local): RFT-driven builds
 enclose `proposal_engine/templates/rejlers/hse_bid_technical_evaluation_questionnaire.pdf` (the
 company's signed response, 178 pages) first in Specific HSE Requirements (2.6), in place of another
@@ -393,6 +397,9 @@ and technical bid validity come from the current workspace and its governing ten
 Known internal notes, draft fields and foreign-bid references are withheld with review findings.
 
 ## Q-101505 Rev 0 reference reproduction
+
+A historical measurement tool only: per RADAI_PROPOSAL_RULES.md its output and components are
+never a source of structure or text for a new proposal.
 
 The standard assembly command has an explicit historical mode. From `backend/`, supply
 the archived Technical Proposal component folder and the issued reference PDF:

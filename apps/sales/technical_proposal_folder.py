@@ -166,6 +166,20 @@ def _grab(text, pattern, flags=re.I):
     return match.group(1).strip() if match else ''
 
 
+def _configured_client(text):
+    """The client the cover names, found with the configured client settings (never a fixed name)."""
+    from proposal_engine.authored import load_authored_config
+
+    config = load_authored_config()
+    named = ((config.get('facts') or {}).get('company_name') or {}).get('pattern')
+    if named and (match := re.search(named, text)):
+        return match.group(1)
+    for profile in config.get('clients') or []:
+        if match := re.search(profile['match'], text, re.I):
+            return match.group(0)
+    return ''
+
+
 def extract_facts(rows):
     cover_text = '\n'.join(
         _text(row) + '\n' + str(row.get('header_text') or '')
@@ -189,7 +203,7 @@ def extract_facts(rows):
         'revision': _grab(cover_text, r'Rev\.?\s*(\d+)'),
         'validity_days': _grab(cover_text, r'valid for .*?\((\d+)\)\s*days'),
         'framework': _grab(cover_text, r'Framework Agreement\s*(\d+)'),
-        'client': 'ADNOC Onshore' if re.search(r'ADNOC Onshore', cover_text, re.I) else '',
+        'client': _configured_client(cover_text),
         'client_contact': _grab(cover_text, r'To:\s*\|\s*([^|\n]+)').split('  ')[0],
         'bid_contact': _grab(cover_text, r'Bid Focal Contact:\s*\|\s*([^|]+)'),
     }

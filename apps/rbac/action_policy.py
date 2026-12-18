@@ -319,12 +319,16 @@ def operation_action(request, view):
                              'technical_proposal_workspace_evidence_include': 'update',
                              'technical_proposal_workspace_section_content': 'update',
                              'technical_proposal_workspace_layout': 'update',
+                             # signature and stamp placement ON/OFF re-renders the proposal
+                             'technical_proposal_workspace_signing': 'update',
                              # The people picker serves only those who fill fields (Employee
                              # Master Data, work contacts); Finalize re-renders the proposal.
                              'technical_proposal_workspace_field_people': 'update',
                              'technical_proposal_workspace_finalize': 'update'}
         if operation in ('technical_proposal_workspace_evidence', 'technical_proposal_workspace_folder_update',
-                         'technical_proposal_workspace_folder_source', 'technical_proposal_workspace_fields'):
+                         'technical_proposal_workspace_folder_source', 'technical_proposal_workspace_fields',
+                         # DEC-TP-004: reading the tender analysis reads the proposal; queuing one changes it.
+                         'technical_proposal_workspace_tender_analysis'):
             # Listing evidence / previewing the folder update reads the proposal; uploading or
             # storing updated template files changes it (and the opportunity documents).
             return 'read' if method in ('GET', 'HEAD') else 'update'

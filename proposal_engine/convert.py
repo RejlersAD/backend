@@ -7,18 +7,75 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 WORD_FORMATS = {'docx', 'doc', 'dotx', 'rtf'}
 SLIDE_FORMATS = {'pptx', 'ppt'}
 SHEET_FORMATS = {'xlsx', 'xls'}
-RENDER_VERSION = b'3'  # bump when conversion settings change so cached renders are not reused
+RENDER_VERSION = b'4'  # bump when conversion settings change so cached renders are not reused
 
 
 class ConversionError(RuntimeError):
     pass
+
+
+class FontNotInstalledError(ConversionError):
+    """A Word document asks for a font the renderer does not have; the layout is never substituted."""
+
+
+def _font_key(name):
+    name = re.sub(r'^[A-Z]{6}\+', '', name or '')
+    return re.sub(r'[^a-z0-9]', '', re.split(r'[-,]', name)[0].casefold())
+
+
+def requested_fonts(source):
+    """Every font family a Word document names: run, style, numbering and theme fonts."""
+    names = set()
+    with zipfile.ZipFile(source) as archive:
+        for part in archive.namelist():
+            if re.match(r'word/(document|styles|numbering|header\d*|footer\d*|footnotes|endnotes|theme/theme\d*)\.xml$',
+                        part):
+                xml = archive.read(part).decode('utf-8', 'ignore')
+                for fonts in re.findall(r'<w:rFonts\b[^>]*>', xml):
+                    names.update(re.findall(r'w:(?:ascii|hAnsi|cs|eastAsia)="([^"]+)"', fonts))
+                names.update(re.findall(r'<a:latin typeface="([^"]+)"', xml))
+    return {name for name in names if name.strip()}
+
+
+def substituted_fonts(source, pdf):
+    """Fonts in the rendered PDF that the source document never asked for (renderer substitutes)."""
+    import pymupdf
+
+    wanted = {_font_key(name) for name in requested_fonts(source)}
+
+    def requested(name):
+        key = _font_key(name)
+        return any(want and (key.startswith(want) or want.startswith(key)) for want in wanted)
+
+    found = set()
+    with pymupdf.open(str(pdf)) as document:
+        for page in document:
+            others = {font[3] for font in page.get_fonts() if not requested(font[3])}
+            if not others:
+                continue
+            # A symbol the requested font lacks (an arrow or box) falls back per character, as in
+            # Word; text printed in another font is a substitution.
+            for block in page.get_text('rawdict')['blocks']:
+                for line in block.get('lines', []):
+                    for span in line['spans']:
+                        if not requested(span['font']) and any(_is_text(char['c']) for char in span['chars']):
+                            found.add(re.sub(r'^[A-Z]{6}\+', '', span['font']))
+    return sorted(found)
+
+
+def _is_text(char):
+    code = ord(char) if char else 0
+    return not (code < 0x21 or 0x2000 <= code <= 0x2BFF or 0xE000 <= code <= 0xF8FF or code >= 0x1F000
+                or 0x25A0 <= code <= 0x25FF)
 
 
 def _soffice():
@@ -46,8 +103,12 @@ class Converter:
                     return None
         return 'libreoffice' if _soffice() else None
 
-    def to_pdf(self, source, update_fields=False):
-        """Render `source`; `update_fields` refreshes TOC/page fields (generated documents only)."""
+    def to_pdf(self, source, update_fields=False, check_fonts=True):
+        """Render `source`; `update_fields` refreshes TOC/page fields (generated documents only).
+
+        Word layouts must render in their own fonts: when the renderer would substitute one, the
+        render stops with FontNotInstalledError. `check_fonts=False` is only for reading text.
+        """
         source = Path(source)
         ext = source.suffix.lower().lstrip('.')
         if ext == 'pdf':
@@ -61,7 +122,17 @@ class Converter:
         if backend == 'office':
             self._office(source, target, ext, update_fields)
         elif backend == 'libreoffice':
-            self._libreoffice(source, target)
+            outdir = self.cache_dir / 'lo'
+            self._libreoffice(source, outdir / f'{digest}.pdf')
+            if check_fonts and ext in {'docx', 'dotx'}:
+                missing = substituted_fonts(source, outdir / f'{digest}.pdf')
+                if missing:
+                    wanted = ', '.join(sorted(requested_fonts(source)))
+                    raise FontNotInstalledError(
+                        f'{source.name}: the layout needs fonts that are not installed on the render server '
+                        f'(it would print in {", ".join(missing)} instead of {wanted}). Install the fonts; '
+                        'RADAI never substitutes them.')
+            os.replace(outdir / f'{digest}.pdf', target)
         else:
             raise ConversionError('No PDF converter available (install Microsoft Office or LibreOffice)')
         if not target.exists():

@@ -38,11 +38,13 @@ class QualificationStatementTests(unittest.TestCase):
         self.assertIn('Signed by:', texts)
         self.assertIn(f"Name: {self.config['company']['signatory']}", texts)
 
-    def test_no_items_keeps_tables_and_never_leaves_a_blank_numbered_row(self):
+    def test_no_items_leaves_open_fields_and_never_states_full_compliance(self):
+        # RADAI_PROPOSAL_RULES §7: never "None" or full compliance automatically.
         blocks = qualification_blocks(FACTS, self.config)
-        self.assertFalse(blocks[3]['text'].endswith(':'))
+        self.assertTrue(blocks[3]['text'].endswith('except for the following qualifications:'))
         for table in (block for block in blocks if block['type'] == 'table'):
-            self.assertEqual(table['rows'], [['-', '-', 'None', '-']])
+            self.assertEqual(table['rows'], [['1.', '[Insert reference]', '[Insert qualification]',
+                                              '[Insert justification]']])
 
     def test_items_need_a_supplied_citation_and_lose_inline_tags(self):
         items, dropped = normalise_items([

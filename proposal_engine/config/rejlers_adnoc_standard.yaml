@@ -137,12 +137,30 @@ thomas_layout:
   # approved version needs a validity end date. Project-specific evidence (project HSE plan, project
   # organization chart, nominated CVs, schedule, declarations) is never a library category.
   company_evidence_categories:
-    company_profile: {label: Company profile, topic: Company Profile, roles: [resources, execution]}
+    company_profile: {label: Company profile, topic: Company Profile, roles: [resources, execution],
+                      matches: ['company\s+profile', 'corporate\s+profile']}
     capability: {label: Company capability statement, topic: Company Profile, roles: [resources, execution]}
-    quality_certificate: {label: Quality certificate (e.g. ISO 9001), topic: Company Profile, roles: [quality, execution], expires: true}
-    hse_certificate: {label: HSE certificate (e.g. ISO 14001 / ISO 45001), topic: Company Profile, roles: [hse], expires: true}
-    hse_policy: {label: HSE policy, topic: Project Execution Plan, roles: [hse]}
+    quality_certificate: {label: Quality certificate (e.g. ISO 9001), topic: Company Profile, roles: [quality, execution], expires: true,
+                          matches: ['ISO\s*9001', 'quality\s+(?:management\s+)?(?:system\s+)?certificat']}
+    hse_certificate: {label: HSE certificate (e.g. ISO 14001 / ISO 45001), topic: Company Profile, roles: [hse], expires: true,
+                      matches: ['ISO\s*(?:14001|45001)', 'OHSAS']}
+    hse_policy: {label: HSE policy, topic: Project Execution Plan, roles: [hse], matches: ['\bHSE\s+policy', 'safety\s+policy']}
     quality_procedure: {label: Quality management procedure, topic: Project Execution Plan, roles: [quality, execution]}
+    # DEC-TP-004: company documents the tailored engine places in the tender item that asks for them
+    # (`matches`: wording of a tender request; otherwise two or more words of the document title).
+    reference_list: {label: Company reference list, topic: Relevant Project References, roles: [experience],
+                     matches: ['reference\s+list', 'list\s+of\s+(?:\w+\s+)?(?:experience|references|projects)',
+                               'experience\s+list', 'project\s+references', 'track\s+record', 'similar\s+experience']}
+    experience_list: {label: Service experience list (e.g. FEED), topic: Relevant Project References, roles: [experience],
+                      matches: ['\bFEED\b.*(?:experience|references)', '(?:experience|references).*\bFEED\b']}
+    hse_procedure: {label: HSE procedure, topic: Project Execution Plan, roles: [hse]}
+    management_procedure: {label: Management system procedure, topic: Project Execution Plan, roles: [quality, execution]}
+    organization_chart: {label: Company organization chart, topic: Project Organization Chart, roles: [resources],
+                         matches: ['organi[sz]ation(?:al)?\s+chart', '\borg\.?\s+chart']}
+    company_licence: {label: Trade licence or registration, topic: Company Profile, roles: [resources], expires: true,
+                      matches: ['trade\s+licen[cs]e', 'commercial\s+regist', 'certificate\s+of\s+incorporation']}
+    software_list: {label: Approved software list, topic: Company Profile, roles: [execution],
+                    matches: ['software\s+list']}
   folder: '2. Technical Proposal'
   proposal_folders: ['1. Budgetary Proposal', '2. Technical Proposal', '4. Bid Review']
   internal_folders: ['1. Discipline Inputs', '2. KOM Presentation', '3. Sub-Contractor Quotes', '4. Costing Sheet', "5. TQ's"]

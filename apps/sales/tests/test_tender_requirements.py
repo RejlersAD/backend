@@ -24,6 +24,27 @@ def source(source_id, name, folder, text, location='Page 1, part 1', document_ve
 
 
 class TenderRequirementExtractionTests(SimpleTestCase):
+    def test_answer_column_is_authoritative_even_without_a_modal_verb(self):
+        import pymupdf
+        from proposal_engine.precedence import clarification_chunks
+
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            for x in (20, 70, 320, 565):
+                page.draw_line((x, 20), (x, 120))
+            for y in (20, 55, 120):
+                page.draw_line((20, y), (565, y))
+            for x, header, body in [(25, 'Item', '7'), (75, 'Bidder question', 'Supplier shall install two pumps?'),
+                                    (325, 'Owner reply', 'One pump only, on request.')]:
+                page.insert_text((x, 40), header)
+                page.insert_text((x, 82), body)
+            chunks = clarification_chunks(pdf)
+        rows, _, _ = extract_tender_requirements([dict(folder='tender', source_id=1, source_identity='a',
+                                                       source_name='Bulletin 2.pdf', chunks=chunks)], intelligence=True)
+        self.assertEqual([(row['requirement_text'], row['source_location']) for row in rows],
+                         [('One pump only, on request.', 'Page 1, response 7')])
+        self.assertTrue(rows[0]['client_answer'])
+
     def test_extracts_individual_source_linked_classified_requirements(self):
         tender = source(
             'rft-1', 'Tender RFT.docx', 'tender',

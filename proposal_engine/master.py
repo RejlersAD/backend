@@ -51,7 +51,7 @@ def build_authored_master(plan, config, out_docx, findings, toc_pages=None):
             build_frontmatter(config['templates']['divider'], toc, [], path, exact_case=True, toc_pages=toc_pages)
         elif component == 'generated:divider':
             build_frontmatter(config['templates']['divider'], [], [entry['label']], path, exact_case=True,
-                              include_toc=False)
+                              include_toc=False, notes={entry['label']: entry.get('divider_note')})
         elif row['ext'] == 'docx':
             path = row['path']
         else:
