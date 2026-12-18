@@ -1,0 +1,95 @@
+{
+  "work_type": "manpower",
+  "title": "Engineering manpower and secondment services",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal practice for engineering manpower supply and secondment, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Provide {client} with qualified engineers and specialists for the positions the tender lists, mobilised on time, managed by Rejlers and replaced without delay when needed.",
+  "understanding": [
+    "{client} needs qualified people in the positions listed in the tender, available when each call-off starts and working to the {client} procedures under {client} direction.",
+    "Rejlers selects each candidate against the position requirements, presents the CV for {client} approval, mobilises the approved person and remains responsible for their administration and performance."
+  ],
+  "objectives": [
+    "Present candidates who meet the position requirements of the tender",
+    "Mobilise each approved person within the agreed time",
+    "Manage the administration, performance and welfare of the seconded staff",
+    "Replace any person quickly and without a gap in the service"
+  ],
+  "scope_of_services": [
+    ["Recruitment and selection", "Search, screen and interview candidates against the position requirements."],
+    ["CV submission and approval", "Present the CVs to {client} and arrange interviews where {client} asks."],
+    ["Mobilisation", "Visas, permits, medicals, inductions and site access for each approved person."],
+    ["Administration and performance", "Timesheets, leave, performance reviews and welfare of the seconded staff."],
+    ["Replacement", "Replace a person who leaves or does not perform, with {client} approval."]
+  ],
+  "steps": [
+    ["Position confirmation", "Confirm each position, its requirements and the start date with {client}.", "Agreed position list"],
+    ["Candidate search", "Search and screen candidates against the requirements.", "Short list of candidates"],
+    ["CV submission", "Submit the CVs and arrange interviews.", "CVs and interview results"],
+    ["Mobilisation", "Complete visas, medicals, inductions and access for each approved person.", "Mobilised staff"],
+    ["Service and reporting", "Administer the staff, collect timesheets and review performance.", "Monthly timesheets and reports"]
+  ],
+  "durations": [3, 10, 5, 20, 0],
+  "inputs": [
+    "The positions, requirements and start dates for each call-off",
+    "The {client} procedures the seconded staff work to",
+    "Approval of each candidate by {client}"
+  ],
+  "roles": [
+    ["Contract manager", "Single point of contact for {client} on the manpower contract"],
+    ["Recruitment lead", "Search, screening and CV quality"],
+    ["HR and administration", "Mobilisation, timesheets, leave and welfare"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the contract manager and the first positions", 3],
+    ["Candidate submission", "Submit candidates for the first positions", 10],
+    ["Mobilisation of approved staff", "Mobilise the approved staff", 30]
+  ],
+  "deliverables": [
+    "Candidate CVs for each position",
+    "Mobilisation records of each approved person",
+    "Monthly timesheets and manpower reports",
+    "Performance review records"
+  ],
+  "review_process": [
+    "Each CV is checked against the position requirements before it is sent to {client}.",
+    "{client} approves each candidate before mobilisation."
+  ],
+  "qa": [
+    "Candidate checks of qualifications, experience and references before submission",
+    "Performance reviews of the seconded staff with {client}"
+  ],
+  "checks": [
+    "Each candidate meets the position requirements of the tender",
+    "Certificates and qualifications are verified before submission"
+  ],
+  "hse": [
+    ["Induction", "Every seconded person completes the {client} HSE induction before starting"],
+    ["Medical fitness", "Medical fitness confirmed before mobilisation"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "CVs, approvals and mobilisation records are kept for each position.",
+    "Timesheets are approved by {client} each month."
+  ],
+  "communication": [
+    ["Position request", "Per call-off", "Positions, requirements and dates"],
+    ["Monthly review", "Monthly", "Timesheets, performance and upcoming needs"]
+  ],
+  "risks": [
+    ["Candidates not available on time", "Early search and a pool of pre-screened candidates"],
+    ["A person leaves during the contract", "Replacement candidate presented promptly with {client} approval"]
+  ],
+  "assumptions": [
+    "{client} approves each candidate before mobilisation.",
+    "The seconded staff work under {client} direction and procedures."
+  ],
+  "exclusions": [
+    "Deliverables under Rejlers' own engineering responsibility, unless the tender includes them"
+  ],
+  "differentiators": [
+    "Candidates checked against the position requirements before {client} sees them.",
+    "A named contract manager responsible for every seconded person."
+  ],
+  "tender_values": ["client", "work_order", "duration", "sites"]
+}

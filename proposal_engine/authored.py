@@ -54,18 +54,27 @@ def review_units(config):
 
 # --- section documents ----------------------------------------------------------------------
 
-# Rejlers house style (approved Execution Plan, Q-101505 Rev 0): Arial, justified body text with
+# Rejlers house style (company template): Arial, justified body text with
 # 6 pt spacing, round bullets on a hanging indent, blue bold uppercase headings, compact tables.
 BODY_SPACING = Pt(6)
-BULLET_INDENT, BULLET_HANG = Pt(36), Pt(18)
+# RADAI_LAYOUT_GUIDE.md: one clear 12 pt gap between body paragraphs and list items (about 25 pt from one
+# bullet to the next). Word adds a paragraph's space after to the next one's space before, LibreOffice
+# (the PDF) keeps the larger: 12 pt after and none before gives the same gap in both; text that follows a
+# heading or a table keeps 6 pt before.
+BODY_AFTER = Pt(12)
+# RADAI_LAYOUT_GUIDE.md, from the 57 pt page margin: a bullet at 25 pt with its text at 43 pt (82 / 100 pt
+# on the page), level 2 at 36 / 54 pt; a numbered list's number at 18 pt with its text at 36 pt.
+BULLET_INDENT, BULLET_HANG = Pt(43), Pt(18)
+NUMBER_INDENT = Pt(36)
 TABLE_HEADER_FILL = 'DCE6F1'
 TABLE_FONT = Pt(10)
 MIN_COLUMN_WIDTH = Emu(int(0.45 * 914400))   # about 0.45 inch
-LIST_STEP = Pt(18)
+LIST_STEP = Pt(11)
 ALIGNMENT = {'left': WD_ALIGN_PARAGRAPH.LEFT, 'center': WD_ALIGN_PARAGRAPH.CENTER,
              'right': WD_ALIGN_PARAGRAPH.RIGHT, 'justify': WD_ALIGN_PARAGRAPH.JUSTIFY}
-LIST_MARKS = ('\u2022', '\u2013', '\u25aa')
+LIST_MARKS = ('\u2022', 'o', '\u25aa')   # \u2022 round bullet, o open circle (guide), \u25aa third level
 GENERATED_KINDS = ('cover', 'letter', 'compliance')
+SPLIT_SOURCES = ('generated', 'ai', 'client_form')   # written text: its line breaks are paragraph ends
 
 
 # --- reviewer formatting ----------------------------------------------------------------------
@@ -177,8 +186,8 @@ def _spacing(paragraph, before=BODY_SPACING, after=BODY_SPACING):
     return paragraph
 
 
-def _body(document, text, block=None):
-    paragraph = _spacing(document.add_paragraph())
+def _body(document, text, block=None, before=BODY_SPACING, after=BODY_SPACING):
+    paragraph = _spacing(document.add_paragraph(), before, after)
     paragraph.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     _write_runs(paragraph, text, (block or {}).get('runs'))
     return _format(paragraph, block)
@@ -205,7 +214,7 @@ def _heading(document, text, level, numbered, block=None):
     return _plain_heading(document, text, 13 if level == 1 else 11, block)
 
 
-def _bullets(document, items, block=None):
+def _bullets(document, items, block=None, before=BODY_SPACING):
     block = block or {}
     markers, levels, item_runs = block.get('markers') or [], block.get('levels') or [], block.get('item_runs') or []
     counters = [0, 0, 0]
@@ -219,10 +228,10 @@ def _bullets(document, items, block=None):
         paragraph = document.add_paragraph()
         paragraph.alignment = ALIGNMENT.get(block.get('align'), WD_ALIGN_PARAGRAPH.JUSTIFY)
         layout = paragraph.paragraph_format
-        indent = BULLET_INDENT + LIST_STEP * level
+        indent = (NUMBER_INDENT if numbered else BULLET_INDENT) + LIST_STEP * level
         layout.left_indent, layout.first_line_indent = indent, -BULLET_HANG
         layout.tab_stops.add_tab_stop(indent)
-        _spacing(paragraph, Pt(2) if index else Pt(4), Pt(4))
+        _spacing(paragraph, before if index == 0 else Pt(0), BODY_AFTER)   # the guide's gap, as between paragraphs
         paragraph.add_run(mark + '\t')
         _write_runs(paragraph, item, item_runs[index] if index < len(item_runs) else None)
 
@@ -333,9 +342,9 @@ def _definition_table(table):
 def _table(document, columns, rows, block=None):
     """`banner` ([[label, value]…]) adds full-width rows above the header (the qualification
     tables' RFT No / RFT Title); `widths` are column shares in percent; `header_shade: False`
-    keeps the header row white and centred, as in Q-101505 Rev 0."""
+    keeps the header row white and centred, as the company form does."""
     block = block or {}
-    header = block.get('header', True) is not False
+    header = block.get('header', True) is not False and bool(columns)   # no titles: no (blank) header row
     banner = [line for line in block.get('banner') or [] if isinstance(line, (list, tuple)) and len(line) == 2]
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
     width = max([len(columns)] + [len(row) for row in rows]) or 1
@@ -383,8 +392,10 @@ def _table(document, columns, rows, block=None):
 
 
 def write_blocks(document, blocks, *, numbered):
+    flowing = False   # the last block printed body text: the next needs no space before (BODY_AFTER)
     for block in blocks:
         kind = block.get('type')
+        before = Pt(0) if flowing else BODY_SPACING
         # Older saved qualification workspaces anchored the complete signatory block to the
         # page bottom. Render that legacy metadata in normal flow: the prompt follows the table,
         # and the writable signing space belongs between the prompt and printed signatory.
@@ -398,17 +409,24 @@ def write_blocks(document, blocks, *, numbered):
             _heading(document, block['text'], 1, numbered, block if block.get('runs') or block.get('align') else None)
         elif kind == 'heading':
             _heading(document, block['text'], int(block.get('level') or 2), numbered, block)
+        elif kind == 'paragraph' and block.get('text') == '\f':
+            document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)   # the tailored writer's page break
+        elif kind == 'paragraph' and block.get('text') and block.get('source') in SPLIT_SOURCES:
+            # Generated text and client forms: each printed line is a paragraph of its own (a line break
+            # inside a justified paragraph stretches the line, and the lines lose the guide's spacing).
+            for index, line in enumerate(line for line in block['text'].split('\n') if line.strip()):
+                _body(document, line, block, before if index == 0 else Pt(0), BODY_AFTER)
         elif kind == 'paragraph' and block.get('text'):
-            _body(document, block['text'], block)   # a "\n" in the text is written as a line break
+            _body(document, block['text'], block, before, BODY_AFTER)   # a reviewer's own "\n" is a line break
         elif kind == 'paragraph':
             _format(_spacing(document.add_paragraph()), block)   # a blank line the reviewer added
         elif kind == 'bullets' and block.get('items'):
             if block.get('text'):
-                _body(document, block['text'], intro)
-            _bullets(document, block['items'], block)
+                _body(document, block['text'], intro, before, BODY_AFTER)
+            _bullets(document, block['items'], block, Pt(0) if block.get('text') else before)
         elif kind == 'table' and block.get('rows'):
             if block.get('text'):
-                _body(document, block['text'], intro)
+                _body(document, block['text'], intro, before, BODY_AFTER)
             _table(document, list(block.get('columns') or []), block['rows'], block)
         elif kind == 'figure':
             _figure(document, block)
@@ -416,6 +434,8 @@ def write_blocks(document, blocks, *, numbered):
             paragraph = _spacing(document.add_paragraph())
             run = paragraph.add_run(block['text'])
             run.italic = True
+        flowing = ((kind == 'paragraph' and str(block.get('text') or '').strip() not in ('', '\f')
+                    and not block.get('anchor')) or (kind == 'bullets' and bool(block.get('items'))))
 
 
 def _figure(document, block):
@@ -441,18 +461,13 @@ def _figure(document, block):
     else:
         paragraph = _spacing(document.add_paragraph(), Pt(6), Pt(2))
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        note = paragraph.add_run('[Tender figure not available: re-select the tender document to include it]')
+        note = paragraph.add_run('[Insert the tender figure]')
         note.italic = True
-    caption = _spacing(document.add_paragraph(), Pt(2), Pt(0))
+    # The caption only: file names and source references are never printed (RADAI_PROPOSAL_RULES §8);
+    # the figure's source stays on the block for the review screen.
+    caption = _spacing(document.add_paragraph(), Pt(2), Pt(8))
     caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    caption.paragraph_format.keep_with_next = True
     caption.add_run(str(block.get('text') or '')).bold = True
-    source = _spacing(document.add_paragraph(), Pt(0), Pt(8))
-    source.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    page = f", page {block['page']}" if block.get('page') else ''
-    note = source.add_run(f"Source: {Path(str(block.get('source') or 'tender document')).name}{page} (as issued in the tender)")
-    note.italic = True
-    note.font.size = Pt(8)
 
 
 def contents_entries(blocks):
@@ -474,8 +489,13 @@ def contents_entries(blocks):
     return entries
 
 
+CONTENTS_CHAPTER_BEFORE = Pt(8)   # space above a chapter line (1, 2, 3 ...)
+CONTENTS_LINE_AFTER = Pt(4)       # space below every line, so the list stays readable
+
+
 def _contents(document, title, entries, pages):
-    """A section's own table of contents (as in the baseline method statement), then a page break."""
+    """A section's own table of contents (as in the baseline method statement), then a page break.
+    Lines are spaced for reading; a long list continues on the next page (never squeezed onto one)."""
     for index, text in enumerate((title, 'TABLE OF CONTENTS')):
         paragraph = _spacing(document.add_paragraph(), Pt(0 if not index else 14), Pt(0 if not index else 13))
         paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -484,7 +504,8 @@ def _contents(document, title, entries, pages):
         run.font.color.rgb = _heading_color(document) or RGBColor(0x00, 0x00, 0xFF)
     width = _usable_width(document)
     for index, (number, text, level) in enumerate(entries):
-        paragraph = _spacing(document.add_paragraph(), Pt(3 if level == 1 else 0), Pt(1))
+        paragraph = _spacing(document.add_paragraph(), CONTENTS_CHAPTER_BEFORE if level == 1 and index else Pt(0),
+                             CONTENTS_LINE_AFTER)
         layout = paragraph.paragraph_format
         layout.left_indent = Pt(12 * (level - 1))
         layout.tab_stops.add_tab_stop(Pt(12 * (level - 1) + 36))
@@ -542,8 +563,10 @@ def _paged_section_document(config, section, content, quote_ref, path, converter
     path = section_document(config, section, content, quote_ref, path)
     if not _has_contents(section, content):
         return path
+    entries = contents_entries(content.get('blocks'))
     try:
-        pages = heading_pages(converter.to_pdf(path), contents_entries(content.get('blocks')))
+        # A long contents list continues on the next page; the numbers are found after it.
+        pages = heading_pages(converter.to_pdf(path), entries)
     except Exception:   # a converter problem must not stop the build; the contents keep no numbers
         return path
     return section_document(config, section, content, quote_ref, path, pages=pages)
@@ -587,11 +610,11 @@ def verify_template(config):
                               f"approved template is restored or the change is approved.")
 
 
-def uae_tender(facts):
-    """The ICV (UAE In-Country Value) logo belongs to UAE tenders only: an ADNOC tender, or a
-    client whose country is the UAE. An unknown country keeps the template as it is."""
-    country = str(facts.get('client_country') or '').strip()
-    return adnoc_tender(facts) or not country or bool(
+def uae_tender(facts, config=None):
+    """The ICV (UAE In-Country Value) logo belongs to UAE tenders only: the client's country (its
+    settings, else the CRM record) is the UAE. An unknown country keeps the template as it is."""
+    country = str(client_profile(facts, config).get('country') or facts.get('client_country') or '').strip()
+    return not country or bool(
         re.fullmatch(r'(?:the\s+)?(?:UAE|U\.A\.E\.?|United\s+Arab\s+Emirates)', country, re.I))
 
 
@@ -599,7 +622,7 @@ def cover_logos(config, facts, path):
     """Remove the template's ICV logo from the cover of a non-UAE tender; the rest of the Rejlers
     cover design is unchanged."""
     name = config['templates'].get('cover_icv_picture')
-    if not name or uae_tender(facts):
+    if not name or uae_tender(facts, config):
         return
     from docx import Document
 
@@ -652,10 +675,271 @@ def _set_greeting(document, greeting):
             return
 
 
-def adnoc_tender(facts):
-    """An ADNOC (group) tender: the client the tender names, or the CRM client, is ADNOC."""
+def _letter_line_breaks(document):
+    """A filled value with several lines (the addressee) prints them as line breaks."""
+    from copy import deepcopy
+
+    for node in list(document.element.body.iter(qn('w:t'))):
+        if '\n' not in (node.text or ''):
+            continue
+        run = node.getparent()
+        lines = node.text.split('\n')
+        node.text = lines[0]
+        anchor = run
+        for line in lines[1:]:
+            new = deepcopy(run)
+            for child in list(new):
+                if child.tag != qn('w:rPr'):
+                    new.remove(child)
+            new.append(new.makeelement(qn('w:br'), {}))
+            text = new.makeelement(qn('w:t'), {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'})
+            text.text = line
+            new.append(text)
+            anchor.addnext(new)
+            anchor = new
+
+
+def _signing_fields(document, config, pictures=False):
+    """The covering letter's signing gap (between "Yours sincerely," and the signatory's name) holds
+    the signature and company stamp fields, as the Rejlers letters do. With `pictures` the build
+    puts a fixed signing box there (the stored picture when switched ON, empty when OFF), which
+    fills the gap itself (no empty lines around it), so the signatory block stays on the page."""
+    settings = config.get('submission_fields') or {}
+    fields = '   '.join(value for value in (settings.get('signature'), settings.get('stamp')) if value)
+    name = str(config['company'].get('signatory') or '').strip()
+    if not fields or not name:
+        return
+    for paragraph in document.paragraphs:
+        text = paragraph.text
+        if not re.match(r'\s*yours\s+(?:sincerely|faithfully)', text, re.I) or name not in text:
+            continue
+        node = next((t for t in paragraph._p.iter(qn('w:t')) if name in (t.text or '')), None)
+        if node is None:
+            return
+        gap, lead, inside = [], [], False
+        for element in paragraph._p.iter():   # the empty lines between the closing and the name
+            if element is node:
+                break
+            if element.tag == qn('w:t') and re.match(r'\s*yours', element.text or '', re.I):
+                inside = True
+            elif element.tag == qn('w:br'):
+                (gap if inside else lead).append(element)
+        for item in gap + (lead if pictures else []):   # with pictures: the empty paragraph above is the gap
+            item.getparent().remove(item)
+        text = node.makeelement(qn('w:t'), {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'})
+        text.text = fields
+        # in the name's own run (its formatting): empty line(s), the fields, then the name
+        for element in [node.makeelement(qn('w:br'), {}) for _ in range(1 if pictures else 2 if gap else 1)] + [
+                text, node.makeelement(qn('w:br'), {})]:
+            node.addprevious(element)
+        return
+
+
+PICTURE_MARK = '{}'   # a picture field's place in printed text (private-use characters)
+
+
+def fill_plain_blocks(blocks, texts, pictures):
+    """Copies of drafted blocks with the fields the build fills itself: `texts` (field → value) and
+    picture fields (signature, stamp) marked for `place_field_pictures`. Stored blocks keep their
+    fields. Returns (blocks, {marker: field})."""
+    marks = {PICTURE_MARK.format(index): field for index, field in enumerate(pictures)}
+    if not texts and not marks:
+        return blocks, marks
+
+    def fix(value):
+        if not isinstance(value, str):
+            return value
+        for field, filled in texts.items():
+            value = value.replace(field, filled)
+        for mark, field in marks.items():
+            value = value.replace(field, mark)
+        return value
+
+    out = []
+    for block in blocks or []:
+        block = dict(block)
+        if 'text' in block:
+            block['text'] = fix(block['text'])
+        if block.get('items'):
+            block['items'] = [fix(item) for item in block['items']]
+        if block.get('rows'):
+            block['rows'] = [[fix(cell) for cell in row] for row in block['rows']]
+        if block.get('columns'):
+            block['columns'] = [fix(cell) for cell in block['columns']]
+        if block.get('runs'):
+            block['runs'] = [{**run, 'text': fix(run.get('text'))} for run in block['runs']]
+        if block.get('cell_runs'):
+            block['cell_runs'] = {key: [{**run, 'text': fix(run.get('text'))} for run in runs]
+                                  for key, runs in block['cell_runs'].items()}
+        out.append(block)
+    return out, marks
+
+
+def place_field_pictures(path, pictures, marks=None, texts=None):
+    """A generated Word file with its picture fields (the field text or its marker) replaced by the
+    stored picture ({field: (image path, width cm)}) and text fields by their values."""
+    from docx import Document
+    from PIL import Image
+
+    keys = {field: field for field in pictures}
+    keys.update({mark: field for mark, field in (marks or {}).items() if field in pictures})
+    texts = texts or {}
+    if not keys and not texts:
+        return
+    document = Document(str(path))
+    changed = False
+    split = re.compile('(' + '|'.join(re.escape(key) for key in keys) + ')') if keys else None
+    for node in list(document.element.body.iter(qn('w:t'))):
+        text = node.text or ''
+        for field, value in texts.items():
+            if field in text:
+                text, changed = text.replace(field, value), True
+        node.text = text
+        if not split or not split.search(text):
+            continue
+        changed = True
+        anchor = node
+        for index, piece in enumerate(split.split(text)):
+            if piece in keys:
+                image, width_cm = pictures[keys[piece]]
+                with Image.open(image) as picture:
+                    ratio = picture.height / picture.width
+                width = int(float(width_cm) * 360000)
+                element = node.makeelement(qn('w:drawing'), {})
+                element.append(document.part.new_pic_inline(str(image), width, int(width * ratio)))
+            elif piece:
+                element = node.makeelement(qn('w:t'), {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'})
+                element.text = piece
+            else:
+                continue
+            anchor.addnext(element)
+            anchor = element
+        node.getparent().remove(node)
+    if changed:
+        document.save(str(path))
+
+
+def _single_blank_lines(document, pictures=False):
+    """Body lines left empty (a shorter letter body) never stack up: one empty line between paragraphs.
+    With stored signing `pictures` an empty paragraph also drops its line breaks (one line each), so
+    the signed letter keeps to one page."""
+    previous_blank = False
+    for paragraph in list(document.paragraphs):
+        blank = not paragraph.text.strip() and not list(paragraph._p.iter(qn('w:drawing')))
+        if blank and previous_blank:
+            paragraph._p.getparent().remove(paragraph._p)
+            continue
+        if blank and pictures:
+            for item in list(paragraph._p.iter(qn('w:br'))):
+                item.getparent().remove(item)
+        previous_blank = blank
+
+
+def template_letter_blocks(config, facts):
+    """The covering letter filled into the Rejlers letter template, as rich blocks that keep the
+    template's own layout (borderless From/To table, bold labels, underlined subject), for renderers
+    that print blocks. None when the configuration has no letter template."""
+    if not (config.get('rft_driven') and config['templates'].get('letter')):
+        return None
+    import tempfile
+
+    from docx import Document
+
+    from .rich_blocks import RichBlockError, element_blocks
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = letter_document(config, facts, str(Path(folder) / 'letter.docx'))
+        document = Document(path)
+        try:
+            blocks = element_blocks([element for element in document.element.body if element.tag != qn('w:sectPr')])
+        except RichBlockError:
+            return None
+    _style_spacing(document, blocks)
+    while blocks and blocks[-1]['type'] == 'paragraph' and not blocks[-1]['text'].strip():
+        blocks.pop()
+    return blocks
+
+
+PPR_AFTER = {'spacing': ['ind', 'contextualSpacing', 'mirrorIndents', 'suppressOverlap', 'jc', 'textDirection',
+                         'textAlignment', 'textboxTightWrap', 'outlineLvl', 'divId', 'cnfStyle', 'rPr'],
+             'ind': ['contextualSpacing', 'mirrorIndents', 'suppressOverlap', 'jc', 'textDirection',
+                     'textAlignment', 'textboxTightWrap', 'outlineLvl', 'divId', 'cnfStyle', 'rPr']}
+
+
+def _style_spacing(document, blocks):
+    """Paragraph spacing and indents that come from the source document's styles are written into
+    each block, so the text keeps its layout when printed in a document whose styles differ."""
+    from lxml import etree
+
+    from .rich_blocks import W_NS, _parse_props
+
+    styles = document.styles.element
+    by_id = {style.get(qn('w:styleId')): style for style in styles.findall(qn('w:style'))}
+    defaults = styles.find(f"{qn('w:docDefaults')}/{qn('w:pPrDefault')}/{qn('w:pPr')}")
+    default_id = next((key for key, style in by_id.items() if style.get(qn('w:type')) == 'paragraph'
+                       and style.get(qn('w:default')) in ('1', 'true')), 'Normal')
+
+    def resolved(style_id):
+        chain = []
+        while style_id in by_id and by_id[style_id] not in chain:
+            chain.append(by_id[style_id])
+            based = by_id[style_id].find(qn('w:basedOn'))
+            style_id = based.get(qn('w:val')) if based is not None else None
+        values = {}
+        for ppr in [defaults] + [style.find(qn('w:pPr')) for style in reversed(chain)]:
+            for tag in ('spacing', 'ind'):
+                node = ppr.find(qn(f'w:{tag}')) if ppr is not None else None
+                if node is not None:
+                    values.setdefault(tag, {}).update(node.attrib)
+        return values
+
+    def fix(items):
+        for block in items:
+            if block['type'] == 'table':
+                for row in block['rich']['rows']:
+                    for cell in row['cells']:
+                        fix(cell['blocks'])
+                continue
+            rich = block['rich']
+            ppr = (_parse_props(rich['ppr'], 'ppr') if rich.get('ppr')
+                   else etree.Element(qn('w:pPr'), nsmap={'w': W_NS}))
+            style = ppr.find(qn('w:pStyle'))
+            values = resolved(style.get(qn('w:val')) if style is not None else default_id)
+            for tag, attributes in values.items():
+                node = ppr.find(qn(f'w:{tag}'))
+                if node is None:
+                    node = etree.Element(qn(f'w:{tag}'))
+                    anchor = next((child for child in ppr if etree.QName(child).localname in PPR_AFTER[tag]), None)
+                    if anchor is not None:
+                        anchor.addprevious(node)
+                    else:
+                        ppr.append(node)
+                for name, value in attributes.items():
+                    if node.get(name) is None:
+                        node.set(name, value)
+            rich['ppr'] = re.sub(r'\s+xmlns:\w+="[^"]+"', '', etree.tostring(ppr, encoding='unicode'))
+
+    fix(blocks)
+
+
+def client_profile(facts, config=None):
+    """The settings of the client the tender (or the CRM) names, from the configuration's
+    `clients` list; {} for a client without settings. Client differences are settings, never code."""
+    profiles = (config or {}).get('clients')
+    if profiles is None:
+        profiles = load_authored_config().get('clients') or []
     named = f"{facts.get('company_name') or ''} {facts.get('client') or ''}"
-    return bool(re.search(r'\bADNOC\b|Abu\s+Dhabi\s+National\s+Oil', named, re.I))
+    return next((profile for profile in profiles if re.search(profile['match'], named, re.I)), {})
+
+
+def other_client_names(facts, config=None):
+    """A pattern for the names of every configured client other than this tender's (wrong-client text)."""
+    profiles = (config or {}).get('clients')
+    if profiles is None:
+        profiles = load_authored_config().get('clients') or []
+    own = client_profile(facts, {'clients': profiles}).get('name')
+    others = [profile['match'] for profile in profiles if profile.get('name') != own]
+    return re.compile('|'.join(f'(?:{pattern})' for pattern in others), re.I) if others else None
 
 
 def letter_document(config, facts, path):
@@ -663,7 +947,12 @@ def letter_document(config, facts, path):
     if config.get('rft_driven') and config['templates'].get('letter'):
         titles = company['signatory_title']
         paragraphs = _letter_paragraphs(config, facts)
-        if config.get('letter', {}).get('layout') == 'recipient_block_v2':
+        tailored = bool(facts.get('_tailored'))
+        greeting = facts.get('salutation')
+        if tailored and paragraphs and not paragraphs[0].startswith('Dear Sir'):
+            greeting = paragraphs[0]   # the tender's named contact
+        if config.get('letter', {}).get('layout') == 'recipient_block_v2' or tailored:
+            # the template carries its own greeting and closing lines
             paragraphs[0] = paragraphs[-1] = ''
         fields = {**facts, **{key: company.get(key, '') for key in ('name', 'signatory', 'contact_email', 'telephone', 'fax')},
                   'company': company['name'], 'tender_title': facts['tender_title'].upper(),
@@ -675,14 +964,36 @@ def letter_document(config, facts, path):
                   'Details': facts.get('contact_details') or '',
                   'Emai': facts.get('contact_email') or '',
                   'adnoc_uid': facts.get('adnoc_unified_code') or '',
+                  # a shorter body leaves the template's remaining body lines empty
+                  **{f'letter_line_{index}': '' for index in range(12)},
                   **{f'letter_line_{index}': text for index, text in enumerate(paragraphs)}}
+        if tailored and facts.get('addressee') and not facts['addressee'].startswith('['):
+            # The tender's named addressee (contact, client's legal name, address) under "To:";
+            # none named: the template's reviewer field and the client, as before.
+            fields.update({'Contact Person': facts['addressee'], 'Details': '', 'Emai': ''})
         fill_tokens(config['templates']['letter'], path, fields)
         from docx import Document
 
         document = Document(path)
-        _set_greeting(document, facts.get('salutation'))
-        if config.get('submission_form') and not adnoc_tender(facts):
-            # The ADNOC supplier code belongs to ADNOC tenders only.
+        _set_greeting(document, greeting)
+        if tailored:
+            _letter_line_breaks(document)
+            # The signing places print as fixed boxes, filled (switch ON) or empty (OFF): one layout.
+            pictures = 'signature_image' in facts or 'stamp_image' in facts
+            _single_blank_lines(document, pictures)
+            _signing_fields(document, config, pictures)
+            if len(fields['tender_title']) > 50:
+                # A subject over one line fills the row's spare height: the template's gap above
+                # "TECHNICAL PROPOSAL" is kept as space before it.
+                for paragraph in (p for table in document.tables for row in table.rows for cell in row.cells
+                                  for p in cell.paragraphs if p.text.strip() == 'TECHNICAL PROPOSAL'):
+                    paragraph.paragraph_format.space_before = Pt(12)
+            if facts.get('rft_kind') and facts['rft_kind'] != 'RFT':   # an RFQ / RFP names its own reference
+                from .docxkit import replace_text
+
+                replace_text(document, 'RFT Number:', f"{facts['rft_kind']} Number:")
+        if (config.get('submission_form') or tailored) and not client_profile(facts, config).get('supplier_code'):
+            # The template's supplier code row is kept only for a client whose settings ask for it.
             for table in document.tables:
                 for row in list(table.rows):
                     if ' '.join(row.cells[0].text.split()).casefold().startswith('our adnoc unified'):
@@ -697,7 +1008,7 @@ def letter_document(config, facts, path):
         return path
     document = _body_document(config, facts['quote_ref'])
     rows = [('From:', f"{company['signatory']}, {company['name']}"), ('Email:', company['contact_email']),
-            ('Telephone:', company['telephone']), ('To:', facts['client']),
+            ('Telephone:', company['telephone']), ('To:', facts.get('addressee') or facts['client']),
             ('Your Ref.:', facts.get('rft_number') or 'To be confirmed'),
             ('Our Ref.:', f"{facts['quote_ref']} Rev. {facts['revision']} Technical Proposal"),
             ('Date:', facts['date']), ('Subject:', f"{facts['tender_title'].upper()} – TECHNICAL PROPOSAL")]
@@ -921,7 +1232,8 @@ def letter_blocks(config, facts):
     validity_sentence = (f'Our offer is valid for {validity} days from the Technical Bid Submission date.' if validity
                          else 'Our offer is valid for the period required by the tender.')
     rows = [['From:', f"{company['signatory']}, {company['name']}"], ['Email:', company['contact_email']],
-            ['Telephone:', company['telephone']], ['To:', facts['client']],
+            # A tailored build names the addressee from the tender (contact, client name, address).
+            ['Telephone:', company['telephone']], ['To:', facts.get('addressee') or facts['client']],
             ['Your Ref.:', facts.get('rft_number') or 'To be confirmed'],
             ['Our Ref.:', f"{facts['quote_ref']} Rev. {facts['revision']} Technical Proposal"],
             ['Date:', facts['date']], ['Subject:', f"{facts['tender_title'].upper()} – TECHNICAL PROPOSAL"]]
@@ -1004,11 +1316,12 @@ def _row(path, key):
             'components': [key], 'reference_only': None, 'foreign_refs': []}
 
 
-def build_plan(config, files):
-    """Binder plan (see proposal_engine.binder) over generated section documents."""
+def build_plan(config, files, notes=None):
+    """Binder plan (see proposal_engine.binder) over generated section documents. `notes`: key →
+    a short answer printed on the section's divider (the section has no page of its own)."""
     sections = config['sections']
     by_key = {section['key']: section for section in sections}
-    included = set(files) & by_key.keys()
+    included = (set(files) | set(notes or {})) & by_key.keys()
     for key in list(included):
         while parent := by_key[key].get('parent'):
             if parent not in by_key or parent in included:
@@ -1037,6 +1350,7 @@ def build_plan(config, files):
             # Submission-order tenders list the tender items only; sub-items keep their dividers.
             'toc': numbered and not (config.get('submission_form') and parent),
             'not_applicable': kind == 'not_applicable', 'components': component,
+            'divider_note': (notes or {}).get(section['key']),
         })
     return plan
 
@@ -1082,12 +1396,47 @@ def render(config, facts, sections, requirements, traceability, converter, workd
         return render_submission(config, facts, sections, converter, workdir, attachments, evidence_manifest,
                                  tender_forms, findings=findings)
     labels = dict(review_units(config))
-    generated_blocks, generated, filled_blocks = {}, [], {}
+    generated_blocks, generated, filled_blocks, divider_notes = {}, [], {}, {}
+    # A tailored proposal fills dates and places the stored signature and stamp itself, as the
+    # submission layout does (submission_document.build_fills).
+    fill_texts, fill_pictures, picture_marks = {}, {}, {}
+    if facts.get('_tailored'):
+        from .submission_document import build_fills, field_settings, signing_findings, signing_places
+
+        fill_texts, _, fill_pictures = build_fills(config, facts)
+        settings = field_settings(config)
+        # the generated letter's signing gap (_signing_fields) holds one signature and one stamp place
+        letter_places = ' '.join(value for value in (settings['signature'], settings['stamp']) if value) if (
+            config['company'].get('signatory')) else ''
+        extra = {s['key']: letter_places for s in config['sections']
+                 if s['kind'] == 'letter' and not (sections.get(s['key']) or {}).get('override')}
+        findings.extend(signing_findings(config, facts, signing_places(config, sections, extra=extra)))
+    outstanding = []
     for section in config['sections']:
         key, kind = section['key'], section['kind']
         path = workdir / 'sections' / f'{len(files) + 1:02d}-{key}.docx'
         current_attachments = list((attachments or {}).get(key) or [])
         content = dict(sections.get(key) or {})
+        if facts.get('_tailored') and kind == 'evidence':
+            from .rich_blocks import UPLOAD, upload_titles
+            from .submission_document import matching_request
+
+            blocks = content.get('blocks') or []
+            titles = upload_titles(blocks)
+            resolved = {matching_request(titles, record['name'])
+                        for record in ((evidence_manifest or {}).get(key) or [])[:len(current_attachments)]
+                        if not record.get('library')}
+            printable = []
+            for block in blocks:
+                match = UPLOAD.fullmatch(block.get('text') or '') if block.get('source') == 'generated' else None
+                if not match:
+                    printable.append(block)
+                elif match[1] not in resolved:
+                    printable.append({**block, 'text': f'Upload Document: {match[1]}'})
+                    outstanding.append({'key': key, 'number': section.get('number') or '', 'title': match[1],
+                                        'reason': 'Upload Document', 'evidence': [match[1]], 'enclosed': [],
+                                        'blocking': 'Mandatory evidence is missing.'})
+            content['blocks'] = printable
         if kind in ('letter', 'cover') and content.get('override'):
             # A system value the reviewer's saved page still holds from an earlier build (a
             # "[placeholder]", the generic greeting, an older revision or issue date) takes the value
@@ -1102,6 +1451,9 @@ def render(config, facts, sections, requirements, traceability, converter, workd
                                  f"{section['title']}: {count} field(s) of the edited page were brought up to date "
                                  f"from their source (addressee and greeting from the EOI letter or CRM contact, "
                                  f"current revision and date)."))
+        if fill_texts or fill_pictures:
+            content['blocks'], marks = fill_plain_blocks(content.get('blocks') or [], fill_texts, fill_pictures)
+            picture_marks.update(marks)
         if controlled:
             content['blocks'] = printable_blocks(content.get('blocks') or [], section['title'], facts, findings)
         pending = [entry for entry in (evidence_manifest or {}).get(key, []) if entry.get('reuse_status') == 'pending_approval']
@@ -1153,9 +1505,19 @@ def render(config, facts, sections, requirements, traceability, converter, workd
                 content = {'blocks': [{'type': 'paragraph', 'text': section['rft']['instructions']}]}
             if controlled and not content.get('blocks'):
                 continue  # the divider still represents the section when supporting material is pending
+            if facts.get('_tailored') and kind == 'authored' \
+                    and (section.get('number') or (section.get('rft') or {}).get('number')) \
+                    and not section.get('parent') and not current_attachments:
+                from .submission_document import _short_answer
+
+                if short := _short_answer(content['blocks']):
+                    divider_notes[key] = short   # a one-line answer sits on its divider, not alone on a page
+                    continue
             files[key] = _paged_section_document(config, section, content, facts['quote_ref'], path, converter)
         if path.exists():
             generated.append(path)
+            if fill_texts or fill_pictures:
+                place_field_pictures(path, fill_pictures, picture_marks, fill_texts)
         if kind == 'letter' and current_attachments:
             files[key] = [files[key], *current_attachments]
         if pending:
@@ -1178,7 +1540,7 @@ def render(config, facts, sections, requirements, traceability, converter, workd
     shared_attachments = {**(attachments or {}), **{
         section['key']: [path for owner in section['shared_from'] for path in (attachments or {}).get(owner) or []]
         for section in config['sections'] if section.get('shared_from')}}
-    missing = missing_sections(config, files, shared_attachments, findings, placeholders)
+    missing = missing_sections(config, files, shared_attachments, findings, placeholders) + outstanding
     for entry in missing:
         findings.append(('ERROR', 'REQUIRED_SECTION_MISSING',
                          f"{entry['number']} {entry['title']}: required by the tender, {entry['reason']}"
@@ -1187,7 +1549,7 @@ def render(config, facts, sections, requirements, traceability, converter, workd
     config['_title'] = f"{facts['quote_ref']} Technical Proposal Rev {facts['revision']}"
     config['_controlled_evidence_draft'] = facts.get('archive_draft', False)
     config.setdefault('_build_identity', facts.get('_build_identity'))
-    plan = build_plan(config, files)
+    plan = build_plan(config, files, divider_notes)
     pdf = workdir / 'proposal.pdf'
     docx = workdir / 'proposal.docx'
     if controlled:

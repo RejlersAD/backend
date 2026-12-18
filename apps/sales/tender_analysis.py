@@ -1,0 +1,286 @@
+"""Tender analysis jobs for tailored technical proposals (DEC-TP-004, Step 1).
+
+POST quotes/{id}/workspace/tender-analysis/ queues an analysis of the saved tender selection;
+GET returns the latest analysis. The analysis runs on the proposal build worker as a job with
+summary mode ``tender_analysis`` and is stored in that job's summary: it creates no proposal
+version, no tender scope and no Planning change.
+
+Inputs are the selected tender documents only, read inside ``proposal_engine.inputs.tailored_run``
+so no copy source (standard methodology text, imported approved text, past-bid folders, default
+documents from past bids) can be reached. No AI service is called.
+"""
+from __future__ import annotations
+
+import re
+
+from django.db import IntegrityError, transaction
+from rest_framework.exceptions import ValidationError
+
+ANALYSIS_MODE = 'tender_analysis'
+MAX_CONFIRMED = 200
+
+
+def _client_record(quote):
+    client = quote.client
+    address = ', '.join(part for part in (client.address, client.city, client.country) if part)
+    aliases = [name for name in (client.legal_name, client.trading_name) if name]
+    return {'name': client.company_name, 'address': address, 'aliases': aliases, 'country': client.country or ''}
+
+
+def request_analysis(actor, quote_id, payload):
+    """Queue an analysis of the saved tender selection (idempotent while a job is active).
+
+    Payload: optional ``reason`` and ``confirm_sources`` - source keys of selected files the
+    source guard flagged as looking like a proposal, which the user confirms are tender documents.
+    """
+    from .models import ProposalBuildJob
+    from .proposal_engine_service import _dispatch, _require_enabled, _selection, _serialize_job
+    from .proposal_workspace_service import _quote
+    from .workflow import _audit
+
+    payload = payload or {}
+    if not isinstance(payload, dict) or set(payload) - {'reason', 'confirm_sources'}:
+        raise ValidationError({'detail': 'Provide only reason and confirm_sources.'})
+    reason = payload.get('reason') or ''
+    confirm = payload.get('confirm_sources') or []
+    if not isinstance(reason, str) or len(reason) > 500:
+        raise ValidationError({'reason': 'Provide a reason of at most 500 characters.'})
+    if not isinstance(confirm, list) or len(confirm) > MAX_CONFIRMED or not all(isinstance(key, str) for key in confirm):
+        raise ValidationError({'confirm_sources': 'Provide a list of selected source keys.'})
+    _require_enabled()
+    with transaction.atomic():
+        quote = _quote(actor, quote_id, write=True, lock=True)
+        active = ProposalBuildJob.objects.filter(quote=quote, status__in=('queued', 'running')).first()
+        if active:
+            return _serialize_job(active), False
+        selection, report, _ = _selection(quote, actor)
+        unknown = set(confirm) - set(selection.source_keys)
+        if unknown:
+            raise ValidationError({'confirm_sources': 'Confirm only documents in the saved tender selection.'})
+        try:
+            with transaction.atomic():
+                job = ProposalBuildJob.objects.create(
+                    quote=quote, requested_by=actor, source_keys=list(selection.source_keys),
+                    source_snapshot=report.snapshot, reason=reason.strip() or 'Tender analysis',
+                    summary={'mode': ANALYSIS_MODE, 'confirmed_sources': sorted(set(confirm))},
+                )
+        except IntegrityError:
+            return _serialize_job(ProposalBuildJob.objects.get(quote=quote, status__in=('queued', 'running'))), False
+        _audit(quote.deal, actor, 'technical_proposal_analysis_requested', reason=reason.strip(),
+               data={'quote_id': str(quote.pk), 'job_id': str(job.pk), 'confirmed_sources': sorted(set(confirm))})
+        transaction.on_commit(lambda: _dispatch(job.pk))
+    return _serialize_job(job), True
+
+
+def quantity_tables(quote, actor, sources):
+    """Quantity tables of the selected tender PDFs, read locally (OCR where a table has no text
+    layer). Returns (tables, errors); a file that cannot be read never stops the analysis."""
+    tables, _, errors = read_tender_pdfs(quote, actor, sources, ())
+    return tables, errors
+
+
+FORM_REQUEST = re.compile(r'questionnaire|declaration|\bform\b|agreement|appendix|acknowledg|undertaking|'
+                          r'qualification\s+statement|bidder.?s\s+commitment', re.I)
+
+
+def form_requests(structure):
+    """[(item number, title)] of the structure items that ask for a client form."""
+    rows = [*((structure or {}).get('front') or []), *((structure or {}).get('sections') or [])]
+    out = []
+    for row in rows:
+        if row.get('sub_parts') and row.get('number'):
+            for part in row['sub_parts']:
+                title = part.get('title') or ''
+                if part.get('handler') == 'tender_forms' or FORM_REQUEST.search(title) or re.search(
+                        r'\bchecklist\b', title, re.I):
+                    out.append((f"{row['number']}.{part['label']}", title))
+            if any(key.startswith(f"{row['number']}.") for key, _ in out):
+                continue
+        title = str(row.get('title') or '')
+        if row.get('number') and (row.get('handler') == 'tender_forms' or FORM_REQUEST.search(title)):
+            out.append((str(row['number']), title))
+    return out
+
+
+def read_tender_pdfs(quote, actor, sources, requests):
+    """(quantity tables, client forms {item number: [form]}, errors) of the selected tender PDFs,
+    read locally (OCR where a table has no text layer). A file that cannot be read never stops the analysis."""
+    import tempfile
+    from pathlib import Path, PurePosixPath
+
+    from proposal_engine.form_builder import read_forms
+    from proposal_engine.table_reader import available, read_quantities
+
+    from .private_attachments import download_private_file
+    from .proposal_figures import MAX_TENDER_FILE_BYTES, _tender_uploads
+
+    tables, forms, errors = [], {}, []
+    if not available():
+        errors.append('Local OCR (Tesseract) is not installed: tables without a text layer were not read.')
+    tender = [source for source in sources if source.get('folder') != 'correspondence']
+    with tempfile.TemporaryDirectory(prefix='tender_tables_') as work:
+        for upload, key, rel in _tender_uploads(quote.deal, tender):
+            name = PurePosixPath(rel.replace('\\', '/')).name
+            if upload.size > MAX_TENDER_FILE_BYTES:
+                errors.append(f'{name}: too large to read its tables.')
+                continue
+            path = Path(work) / f'{upload.pk}.pdf'
+            handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
+            with handle:
+                path.write_bytes(handle.read())
+            try:
+                if available():
+                    tables += read_quantities(path, rel)
+            except Exception as error:   # a damaged PDF must not stop the analysis
+                errors.append(f'{name}: tables could not be read ({type(error).__name__}).')
+            try:
+                for number, found in read_forms(path, [r for r in requests if r[0] not in forms]).items():
+                    forms[number] = [{**form, 'source': rel} for form in found]
+            except Exception as error:
+                errors.append(f'{name}: client forms could not be read ({type(error).__name__}).')
+        # A client form issued as a Word file: converted locally to PDF and read the same way.
+        open_requests = [r for r in requests if r[0] not in forms]
+        words = [*_tender_uploads(quote.deal, tender, '.docx'), *_tender_uploads(quote.deal, tender, '.doc')]
+        if open_requests and words:
+            from django.conf import settings
+
+            from proposal_engine.convert import Converter
+
+            converter = Converter(Path(work) / 'cache', getattr(settings, 'SALES_PROPOSAL_CONVERTER', 'auto'))
+            for upload, key, rel in words:
+                name = PurePosixPath(rel.replace('\\', '/')).name
+                open_requests = [r for r in requests if r[0] not in forms]
+                if not open_requests or upload.size > MAX_TENDER_FILE_BYTES:
+                    continue
+                path = Path(work) / f'{upload.pk}{Path(name).suffix.lower()}'
+                handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
+                with handle:
+                    path.write_bytes(handle.read())
+                try:
+                    pdf = Path(converter.to_pdf(path, check_fonts=False))  # read for text only
+                    for number, found in read_forms(pdf, open_requests).items():
+                        forms[number] = [{**form, 'source': rel} for form in found]
+                except Exception as error:
+                    errors.append(f'{name}: client forms could not be read ({type(error).__name__}).')
+    return tables, forms, errors
+
+
+def run_analysis(quote, actor, job):
+    """The analysis of the job's tender selection (called by the build worker). Returns the summary."""
+    from proposal_engine.inputs import tailored_run
+    from proposal_engine.tender_analysis import analyse, source_guard
+
+    from .proposal_engine_service import _rft_structure, config
+    from .proposal_workspace_service import Report, governing_partial_sources
+    from .rft_structure import DERIVED_TENDER, RFTStructureError, derived_structure, structure_config
+    from .technical_proposal_authoring import (excerpt_pool, gather_tender, is_primary_requirement, package_register,
+                                               proposal_facts)
+    from .tender_requirement_intelligence import catalogue
+
+    confirmed = set((job.summary or {}).get('confirmed_sources') or [])
+    with tailored_run():
+        report = Report.objects.filter(opportunity=quote.deal, requested_by=actor).first()
+        added = governing_partial_sources(report, job.source_keys) if report is not None else []
+        keys = list(job.source_keys) + [row['source_key'] for row in added]
+        requirements, sources, precedence = gather_tender(quote, actor, keys)
+        flagged = source_guard(sources)
+        excluded = {item['source_key'] for item in flagged if item['source_key'] not in confirmed}
+        for item in flagged:
+            item['confirmed'] = item['source_key'] in confirmed
+        if excluded:
+            removed = {source['source_id'] for source in sources if source['source_key'] in excluded}
+            sources = [source for source in sources if source['source_key'] not in excluded]
+            requirements = [row for row in requirements if row.get('source_id') not in removed]
+        structure, structure_error = None, ''
+        try:
+            structure = _rft_structure(quote, actor, sources, job.source_snapshot)
+        except RFTStructureError as error:
+            fallback = derived_structure(sources, None, job.source_snapshot, error.message, config()['standard_order'])
+            if fallback['derived'] == DERIVED_TENDER:
+                structure = fallback
+            else:
+                structure_error = fallback['derived_reason']
+        cfg = structure_config(config(), structure)
+        pool = excerpt_pool(requirements, sources, cfg['author']['max_excerpt_chars'])
+        catalogued, _ = catalogue(requirements, precedence['superseded'], cfg, package_register(pool),
+                                  is_primary_requirement)
+        _, provenance = proposal_facts(quote, pool, cfg, 1)
+        analysis = analyse(sources, catalogued, structure=structure, structure_error=structure_error,
+                           precedence=precedence, facts=provenance, client_record=_client_record(quote))
+    analysis['quantity_tables'], analysis['client_forms'], table_errors = read_tender_pdfs(
+        quote, actor, sources, form_requests(structure))
+    analysis['table_errors'] = table_errors
+    analysis['source_guard'] = flagged
+    analysis['excluded_sources'] = sorted(excluded)
+    analysis['inputs'] = {'tender_sources': len(analysis['sources']), 'ai_used': False,
+                          'earlier_proposals_used': False, 'standard_text_used': False}
+    analysis['structure_form'] = (structure or {}).get('form') or ''
+    return {'mode': ANALYSIS_MODE, 'confirmed_sources': sorted(confirmed), 'analysis': analysis,
+            'analysis_version': ANALYSIS_VERSION}
+
+
+ANALYSIS_VERSION = 25  # Preserve approval triggers before wrapped client acronyms.
+                        # 19: source-linked submission manifest and explicit instruction order.
+                        # 18: include all explicitly numbered form pages when rebuilding the tender analysis.
+                        # 2: client forms read from the tender; 3: form labels, values, leaders; 4: signing grids;
+                        # 5: tick boxes; 6: Word forms, qualification statements; 7-8: form paragraphs and items;
+                        # 9: field names; 10: effective-date blanks are date fields; 11: study and HSE assurance work types;
+                        # 12: a time per unit is not the contract duration; 13: form layout (label and signing
+                        # tables, drawn tick boxes, answer lines, bullets, centred titles); 14: one paragraph per
+                        # form clause, two-column pages in column order, table cells joined, document field names;
+                        # 15: a form table's first row is a header only when it holds column titles;
+                        # 16: a capitals form title may hold a number ("ATTACHMENT 2 …"); 17: bold terms beside
+                        # their meanings as a definitions table, bold titles apart from their text, column widths
+
+
+def current_analysis(quote, snapshot, source_keys, *, job_id=None):
+    """The succeeded analysis job that covers this tender selection (same snapshot and sources, current
+    analysis version), or None."""
+    from .models import ProposalBuildJob
+
+    current = ProposalBuildJob.objects.filter(
+        quote=quote, summary__mode=ANALYSIS_MODE, status='succeeded', source_snapshot=snapshot,
+    ).order_by('-created_at')
+    # An edit uses the immutable analysis of the version being edited, never a later selection.
+    current = current.filter(pk=job_id) if job_id else current.filter(summary__analysis_version=ANALYSIS_VERSION)
+    for job in current.only('pk', 'source_keys').iterator():
+        if sorted(job.source_keys) == sorted(source_keys):
+            return job
+    return None
+
+
+def ensure_analysis(quote, actor, build_job):
+    """The Generate button analyses the tender first. Normally a separate analysis job has done it
+    (request_build queues one that then starts the build); when none covers the build's tender
+    selection, one is run now and recorded as an analysis job."""
+    from .models import ProposalBuildJob
+
+    current = current_analysis(quote, build_job.source_snapshot, build_job.source_keys)
+    if current:
+        return current
+    job = ProposalBuildJob(quote=quote, requested_by=actor, source_keys=list(build_job.source_keys),
+                           source_snapshot=build_job.source_snapshot, reason='Tender analysis (Generate)',
+                           summary={'mode': ANALYSIS_MODE, 'confirmed_sources': []})
+    job.summary = run_analysis(quote, actor, job)
+    job.status = 'succeeded'
+    job.save()
+    return job
+
+
+def analysis_projection(actor, quote_id):
+    """GET: the latest analysis of the proposal and the latest analysis job's status."""
+    from .models import ProposalBuildJob
+    from .proposal_engine_service import _serialize_job
+    from .proposal_workspace_service import _quote
+
+    quote = _quote(actor, quote_id)
+    jobs = ProposalBuildJob.objects.filter(quote=quote, summary__mode=ANALYSIS_MODE).order_by('-created_at')
+    latest_job = jobs.first()
+    done = jobs.filter(status='succeeded').first()
+    return {
+        'quote_id': str(quote.pk),
+        'job': _serialize_job(latest_job) if latest_job else None,
+        'analysis': (done.summary or {}).get('analysis') if done else None,
+        'analysed_at': done.updated_at.isoformat() if done else None,
+        'source_snapshot': done.source_snapshot if done else None,
+    }

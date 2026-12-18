@@ -1,0 +1,130 @@
+{
+  "work_type": "drafting",
+  "title": "As-built drafting and CAD conversion",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal engineering drafting practice and the Rejlers document control and checking practice. Written for the method library; not taken from any proposal.",
+  "purpose": "Bring the {client} drawings and documents to as-built status, so that every issued drawing matches the installed plant and follows the {client} CAD standards.",
+  "inputs": [
+    "Red-line mark-ups and modification records issued by {client}",
+    "Existing CAD files, or scanned images where no CAD file exists",
+    "{client} drafting standards, title blocks, layers and numbering rules",
+    "Site access and work permits for verification visits"
+  ],
+  "steps": [
+    ["Work order and kick-off", "Agree the drawing list, priorities, standards and due dates for {work_order}.", "Agreed drawing list"],
+    ["Input register", "Register every file received from {client} and check that it opens and is complete.", "Input file register"],
+    ["Mark-up validation", "Review each red-line mark-up with the {client} originator and resolve unclear or conflicting items before drafting starts.", "Validated mark-ups"],
+    ["Site verification", "Survey the required installations under the site permit rules and repeat checks to resolve discrepancies.", "Site-verified mark-ups"],
+    ["Drafting and modelling", "Apply verified changes to native drawings and recreate image-only drawings in CAD. Check model-derived drawings against field records.", "Drawings and applicable models"],
+    ["Checking", "A senior designer checks each drawing against the mark-up, the related drawings and the drafting standard; the {drawing_approver} approves it.", "Check and approval record"],
+    ["Issue for review", "Issue the drawings in complete batches, with related drawings, for {client} review ({review_period}).", "Transmittal"],
+    ["Comment closure and as-built issue", "Incorporate all comments, update the revision blocks and issue the as-built set.", "As-built drawing set"],
+    ["Index and handover", "Update the drawing indexes and folder structure, and hand over native and PDF files.", "Updated indexes and handover record"]
+  ],
+  "roles": [
+    ["Contract / project manager", "Single point of contact; plans each work order, resources, progress and reporting"],
+    ["Engineering review (per discipline)", "A senior designer validates mark-ups and checks drawings; the {drawing_approver} approves them"],
+    ["CAD designers and draftsmen", "Draft, convert and model as each work order requires"],
+    ["Document controller", "Input register, transmittals, indexes and handover"],
+    ["HSE coordinator", "Check site access conditions, inductions and permit requirements before visits"]
+  ],
+  "checks": [
+    "Mark-up validated with the originator before drafting",
+    "Drawing checked against the mark-up and all cross-referenced drawings",
+    "Title block, revision block, numbering, layers and line types checked against the {client} standard",
+    "Native file and PDF compared before issue",
+    "Every {client} comment closed and recorded before the as-built issue"
+  ],
+  "deliverables": [
+    "Updated CAD drawings in native format",
+    "PDF of every issued drawing",
+    "Updated drawing indexes and input file register",
+    "Transmittals and comment-closure records",
+    "Monthly progress report"
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the contract manager and the team for the contract", 3],
+    ["Kick-off meeting", "Agree contacts, standards, reporting and the first work orders with {client}", 7],
+    ["Project procedures", "Issue the quality plan, HSE plan, document control procedure and drawing register format", 10],
+    ["Site access", "Coordinate gate passes and inductions and verify permit status before entry", 14],
+    ["Software and file exchange", "Set up {software} and the file exchange with {client}", 7],
+    ["First work order", "Start work on the agreed commencement date for the order", 14]
+  ],
+  "understanding": [
+    "{client} needs its drawings and documents brought to as-built status and kept in its CAD standards, so that operations, maintenance and future projects work from drawings that match the installed plant.",
+    "The work is released through {work_order}. Each work order brings its own drawing list, mark-ups and priorities, so Rejlers plans, drafts, checks and issues each work order as a separate package within the contract.",
+    "The tender estimates {quantities} across the formats listed below. Drawings that exist only as PDF or scanned images must be recreated in CAD, which takes longer than updating a native CAD file; Rejlers plans resources for this mix and confirms it with each work order."
+  ],
+  "objectives": [
+    "Every issued drawing matches the installed plant and the validated mark-up",
+    "Every drawing follows the {client} drafting standard, title block, layers and numbering",
+    "Image-only drawings are recreated as intelligent CAD files so that they can be maintained",
+    "Each work order is issued with its related drawings for coordinated review by {client}",
+    "Drawing indexes and the document register stay current at every issue"
+  ],
+  "scope_of_services": [
+    ["Mark-up validation", "Review red-line mark-ups and modification records with the {client} originator before drafting."],
+    ["Site verification", "Verify the designated drawings on site and resolve discrepancies with the originator."],
+    ["CAD update", "Incorporate validated mark-ups into the native CAD files."],
+    ["CAD recreation", "Redraw drawings that exist only as PDF or scanned images as CAD files to the {client} standard."],
+    ["Checking and issue", "Check, approve and issue the drawings for {client} review, then issue the as-built set."],
+    ["Indexes and registers", "Update the drawing indexes, folder structure and registers at every issue."]
+  ],
+  "durations": [3, 2, 5, 5, 15, 5, 2, 5, 2],
+  "review_process": [
+    "Each drawing is checked by a senior designer against the mark-up, the related drawings and the drafting standard, and approved by the {drawing_approver} before issue.",
+    "Drawings are issued to {client} for review in complete batches, with a transmittal and a comment sheet.",
+    "{client} comments ({review_period}) are recorded on the comment sheet, incorporated and back-checked before re-issue.",
+    "The as-built set is issued once all comments are closed; the drawing index and register are updated with the issue."
+  ],
+  "qa": [
+    "A contract quality plan issued within the mobilisation period, covering checking levels, records and the drawing register",
+    "Two-stage check (designer self-check, then senior designer check) and {drawing_approver} approval for every drawing",
+    "Check prints and comment sheets kept as quality records for each work order",
+    "A sample of issued drawings audited each month against the {client} standard, with corrective actions tracked",
+    "Lessons learned from {client} comments applied to the next work order"
+  ],
+  "hse": [
+    ["Site access", "Work permits, gate passes and site induction obtained before each site visit"],
+    ["Risk assessment", "Job safety analysis before each site verification visit"],
+    ["Personal protective equipment", "As the {client} site rules require for the area visited"],
+    ["Incident reporting", "Every incident and near miss reported to {client} as its procedure requires"],
+    ["Office safety", "Display screen, ergonomics and emergency arrangements in the Rejlers office"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Every file received from {client} is registered with its date, source and status before work starts.",
+    "Drawing numbers, revision codes and title blocks follow the {client} document control rules.",
+    "Every issue goes with a transmittal; every comment sheet is logged and tracked to closure.",
+    "Control access to native files and PDFs in the project document system.",
+    "Superseded revisions are archived; only the current revision is used for drafting."
+  ],
+  "communication": [
+    ["Kick-off meeting", "Per work order", "Drawing list, priorities, standards and due dates"],
+    ["Progress meeting", "As specified for the contract", "Progress, look-ahead, queries and site visit planning"],
+    ["Progress report", "Monthly", "Drawings issued and outstanding, comments open, risks and actions"],
+    ["Technical queries", "As needed", "Logged, answered and tracked in the query register"]
+  ],
+  "differentiators": [
+    "Mark-ups are validated before drafting, which avoids re-work after review.",
+    "Complete batches allow {client} to review related drawings together.",
+    "Image-only drawings are rebuilt as maintainable CAD files to the {client} standard."
+  ],
+  "assumptions": [
+    "Rejlers checks the available red-line mark-ups, source files and drafting standards for each work order.",
+    "{client} review time ({review_period}) is outside the Rejlers drafting time for each issue.",
+    "Site visits take place under {client} permits and site rules.",
+    "The software versions to be used are confirmed at kick-off.",
+    "The scope, quantity and priority of drawings are set by each work order."
+  ],
+  "risks": [
+    ["Incomplete or unclear mark-ups", "Validate with the originator; verify on site before drafting"],
+    ["Drawings available only as images", "List them at work-order start and plan CAD recreation time"],
+    ["Site access and permits", "Check permit status and induction arrangements in advance; group site visits"],
+    ["Review comments across related drawings", "Issue complete batches with all cross-referenced drawings"],
+    ["Software version differences", "Work in the {client} software versions; check files open before issue"]
+  ],
+  "quantity_unit": "drawings and documents",
+  "tender_values": ["client", "work_order", "software", "review_period", "sites", "duration", "client_standards", "quantities"]
+}

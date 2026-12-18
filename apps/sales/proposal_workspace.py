@@ -19,6 +19,10 @@ _TOP_LEVEL_FIELDS = {
     'tender_bulletins', 'superseded_requirements',
     # Reviewer header/footer lines (effective, and the reviewer's override) for the rendered pages.
     'layout', 'layout_override', 'engineering_commitments',
+    # Signature and company stamp switch ({'place': bool, 'by', 'at'}; default OFF), kept by later versions.
+    'signing',
+    # RADAI_PROPOSAL_RULES §14 check of this version (review screen only; always "For Review").
+    'rules_check',
 }
 
 
@@ -31,6 +35,12 @@ def _validate_plain_text(value, field, limit=100_000):
 def _validate_content(content, *, prior=None, section_review=False):
     if not isinstance(content, dict) or set(content) - _TOP_LEVEL_FIELDS:
         raise ValidationError({'content': 'The technical proposal workspace contains unsupported fields.'})
+    signing = content.get('signing')
+    if signing is not None and (not isinstance(signing, dict) or set(signing) not in ({'place'}, {'place', 'by', 'at'})
+                                or not isinstance(signing['place'], bool)
+                                or not all(isinstance(signing.get(key, ''), str) for key in ('by', 'at'))):
+        raise ValidationError({'signing': 'The signature and stamp switch is {"place": true or false, '
+                                          '"by": who, "at": when}.'})
     result = deepcopy(content)
     required = (
         'template_version', 'proposal_number', 'revision', 'analysis_status',
@@ -162,6 +172,23 @@ def _validate_content(content, *, prior=None, section_review=False):
         tender_intelligence=intelligence,
     )
     if dynamic:
+        from .company_evidence import invalid_enclosures
+
+        if (result.get('build_meta') or {}).get('technical_issues'):
+            result['publication_validation']['blockers'].append('technical_response_conflict')
+            result['publication_validation']['ready'] = False
+        if (result.get('build_meta') or {}).get('open_forms'):
+            result['publication_validation']['blockers'].append('client_form_incomplete')
+            result['publication_validation']['ready'] = False
+        if (result.get('build_meta') or {}).get('open_fields'):
+            result['publication_validation']['blockers'].append('proposal_fields_incomplete')
+            result['publication_validation']['ready'] = False
+        if invalid_enclosures(sections):
+            result['publication_validation']['blockers'].append('company_evidence_no_longer_valid')
+            result['publication_validation']['ready'] = False
+        if (result.get('build_meta') or {}).get('missing_sections'):
+            result['publication_validation']['blockers'].append('mandatory_evidence_missing')
+            result['publication_validation']['ready'] = False
         if any(item.get('reuse_status') == 'pending_approval' for section in sections if section.get('kind') != 'letter'
                for item in section.get('attachments') or []):
             result['publication_validation']['blockers'].append('historical_evidence_approval_required')

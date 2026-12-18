@@ -1,4 +1,4 @@
-"""Qualification Statement in the approved Rejlers layout (baseline Q-101505 Rev 0, DEC-TP-001).
+"""Qualification Statement in the Rejlers company form's layout (DEC-TP-001).
 
 A qualification statement lists the Bidder's assumptions, exclusions and clarifications so the
 client understands how the proposal's scope, schedule and price are to be read. Its frame is fixed
@@ -14,6 +14,8 @@ sentence, a Technical and a Commercial Qualifications table and the signatory. T
 from __future__ import annotations
 
 import re
+
+from proposal_engine.qualifications import OPEN_ROW
 
 from .technical_proposal_authoring import (_call, _open_points, _payload, _provider_failure, finding,
                                            package_register, select_excerpts)
@@ -158,20 +160,20 @@ def qualification_blocks(part, facts, config, technical, commercial):
         {'type': 'paragraph', 'text': f'RFT Number: {number}', 'citations': [],
          'runs': [{'text': 'RFT Number: ', 'bold': True}, {'text': number, 'bold': True}]},
     ]
+    # Full compliance is never stated automatically (RADAI_PROPOSAL_RULES §7): with no
+    # qualification found, each table has an open row for a person to complete or confirm.
     blocks = [{'type': 'paragraph', 'citations': [],
-               'text': layout.get('compliance', '') + (layout.get('exceptions', '') if technical or commercial else '.')}]
+               'text': layout.get('compliance', '') + layout.get('exceptions', ':')}]
     columns = list(layout.get('columns') or ['No.', 'Ref. No.', 'Qualification', 'Justification'])
     for heading, rows in zip(layout.get('tables') or ['Technical Qualifications', 'Commercial Qualifications'],
                              (technical, commercial)):
         blocks.append({'type': 'paragraph', 'text': heading, 'citations': [], 'runs': [{'text': heading, 'bold': True}]})
-        if not rows:
-            blocks.append({'type': 'paragraph', 'text': layout.get('none', 'No qualifications.'), 'citations': []})
-            continue
+        printed = [[f'{index}.', row['reference'], row['qualification'], row['justification']]
+                   for index, row in enumerate(rows, 1)] or [list(OPEN_ROW)]
         blocks.append({'type': 'table', 'text': '', 'columns': columns, 'header_fill': '', 'header_align': 'center',
                        'column_shares': list(layout.get('column_shares') or [8, 20, 47, 25]),
                        'caption_rows': [f'RFT No: {number}', f'RFT Title: {title}'],
-                       'rows': [[f'{index}.', row['reference'], row['qualification'], row['justification']]
-                                for index, row in enumerate(rows, 1)],
+                       'rows': printed,
                        'citations': sorted({c for row in rows for c in row['citations']})})
     signatory_title = company.get('signatory_title') or []
     if isinstance(signatory_title, str):

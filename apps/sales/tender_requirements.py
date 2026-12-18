@@ -18,7 +18,24 @@ _AMENDMENT = re.compile(
     r'(?P<action>is\s+replaced|is\s+amended|amended|replaced)'
 )
 _PHYSICAL_BOUNDARY = '\u2028'
-_LIST_LINE = re.compile(r'^\s*(?:[•▪●◦\uf0b7]|[-*]\s|\(?[a-z\d]+[.)]\s|Row \d+:)', re.I)
+_LIST_LINE = re.compile(r'^\s*(?:[•▪●◦\uf0b7]|[-*]\s|\(?(?:[a-z]|\d+|[ivxlcdm]+)[.)](?:\s|$)|Row \d+:)', re.I)
+_OPEN_PHRASE = re.compile(r'\b(?:the|all|its|their|from|to|by|with|of|for|using|upon|shall|must)$', re.I)
+_OUTPUT_ITEM = re.compile(r'[ \t]*[•▪●◦\uf0b7][ \t]*(?:\r?\n[ \t]*)?([^\n\u2028]+)')
+
+
+def _listed_outputs(body, start):
+    """Keep short, same-page output names with their governing instruction."""
+    items = []
+    while match := _OUTPUT_ITEM.match(body, start):
+        item = match[1].strip().rstrip('.')
+        if not item or len(item.split()) > 12 or _OBLIGATION.search(item) or re.search(r'[:;!?]|\.\s', item):
+            return []
+        items.append(item)
+        start = match.end()
+        if body[start:start + 1] != '\n':
+            break
+        start += 1
+    return items
 
 
 def _source_text(source, *, positioned=False):
@@ -90,8 +107,9 @@ def _join_wrapped_lines(text):
     lines = text.split('\n')
     pieces = []
     for before, after in zip(lines, lines[1:]):
-        left, right = before.rstrip(), after.lstrip()
-        continuous = (left and right and left[-1] not in '.!?:;\u2028' and right[0].islower()
+        left, right = before.rstrip(' \t\r'), after.lstrip()
+        acronym = re.match(r'[A-Z]{2,}\w*\b', right) and _OPEN_PHRASE.search(left)
+        continuous = (left and right and left[-1] not in '.!?:;\u2028' and (right[0].islower() or acronym)
                       and not _LIST_LINE.match(after) and len(left.split()) >= 3)
         pieces.extend((before, ' ' if continuous else '\n'))
     return ''.join(pieces) + lines[-1]
@@ -109,6 +127,10 @@ def _statements(text, *, intelligence=False):
             raw = match.group(0)
             value = raw.strip()
             if value:
+                if intelligence and re.search(r'\b(?:shall|must)\s+(?:also\s+)?(?:provide|submit|include|deliver)\b.*:$', value, re.I):
+                    items = _listed_outputs(body, match.end())
+                    if items:
+                        value += ' ' + '; '.join(items)
                 yield clause, value, offset + match.start() + len(raw) - len(raw.lstrip())
 
 
@@ -170,16 +192,30 @@ def extract_tender_requirements(sources, *, intelligence=False):
         linked = bool(source.get('source_id') and source.get('source_identity'))
         source_ids_by_clause = defaultdict(list)
 
+        answers, statements = set(), []
+        if intelligence:
+            offset = 0
+            for prefix, chunk in _positioned_chunks(source.get('chunks') or []):
+                offset += len(prefix)
+                if chunk.get('client_answer'):
+                    answers.add(chunk['location'])
+                    statements.append((None, chunk['text'], offset, chunk['location']))
+                offset += len(chunk.get('text') or '')
         for clause, statement, offset in _statements(text, intelligence=intelligence):
-            if not _OBLIGATION.search(statement):
+            if not _OBLIGATION.search(statement) and not (intelligence and re.search(
+                    r'\b(?:optional|upon request|when requested|may request)\b', statement, re.I)):
                 continue
+            location = _location_at(source, offset, positioned=intelligence)
+            if location not in answers:
+                statements.append((clause, statement, offset, location))
+        for clause, statement, offset, location in statements:
             if not linked:
                 unlinked += 1
                 if not intelligence:
                     continue
-            location = _location_at(source, offset, positioned=intelligence)
             item_id = _identifier(source, statement, location, len(requirements) + 1)
             item = {
+                **({'client_answer': True} if location in answers else {}),
                 'id': item_id,
                 'requirement_text': statement.strip(),
                 'source_id': source.get('source_id'),

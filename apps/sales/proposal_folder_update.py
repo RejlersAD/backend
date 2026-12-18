@@ -44,6 +44,9 @@ def _path(upload):
 
 def technical_proposal_files(deal):
     """[(upload, path relative to the Technical Proposal folder, root name)] of current files."""
+    from proposal_engine.inputs import refuse
+
+    refuse("The Technical Proposal folder's documents (copied from a past bid)")
     from .document_versions import current_uploads
     from .models import OpportunityWorkspaceUpload
     from .proposal_evidence import EVIDENCE_PREFIX

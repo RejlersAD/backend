@@ -1246,6 +1246,54 @@ class AuthoredProposalTests(TestCase):
         self.assertEqual(self.api.post(self.url + 'evidence-include/experience/', {'request_id': str(uuid4())},
                                        format='json').json()['moved'], 0)   # nothing left to move
 
+    def test_insert_evidence_preserves_reviewed_text_and_prior_version(self):
+        import pymupdf
+        from .test_rft_structure_submission import TENDER_TEXT as instructions, binder, row, source
+        from apps.sales.rft_structure import extract_structure
+
+        data = binder([row(1, 'Project references'), row(2, 'Work schedule')],
+                      [row(3, 'Copy of valid Tax Card'), row(4, 'Method statement')])
+        outline = extract_structure([source('synthetic:tender', 'RFT.pdf', instructions)], lambda _: data)
+        with patch('apps.sales.proposal_engine_service._rft_structure', return_value=outline):
+            draft = self.build()
+        reviewed = self.run_edit(self.api.post(self.url + 'sections/rft-2/content/',
+                                               self.edit_payload(draft, 'rft-2'), format='json'))
+        file = self.evidence_pdf()
+        with pymupdf.open(stream=file.read(), filetype='pdf') as original:
+            pixmap = original[0].get_pixmap(dpi=150)
+            dimensions = pixmap.width, pixmap.height
+        file.seek(0)
+        self.assertEqual(self.upload_evidence('rft-1', file=file).status_code, 201)
+        url = self.url + 'sections/rft-1/regenerate/'
+        payload = {'expected_version': reviewed.version, 'reason': 'Add references', 'evidence_only': True}
+        outsider = APIClient()
+        outsider.force_authenticate(self.outsider)
+        self.assertEqual(outsider.post(url, payload, format='json').status_code, 403)
+        with patch('apps.sales.proposal_engine_service._generate', side_effect=AssertionError('unexpected redraft')):
+            updated = self.run_edit(self.api.post(url, payload, format='json'))
+        reviewed.refresh_from_db()
+        before = {s['key']: s for s in reviewed.content['sections']}
+        after = {s['key']: s for s in updated.content['sections']}
+        self.assertEqual(list(before), list(after))
+        self.assertTrue(after['rft-2']['reviewer_edited'])
+        self.assertEqual(before['rft-2']['blocks'], after['rft-2']['blocks'])
+        self.assertFalse(before['rft-1']['attachments'])
+        self.assertEqual(len(after['rft-1']['attachments']), 1)
+        missing = {item['key'] for item in updated.content['build_meta']['missing_sections']}
+        self.assertNotIn('rft-1', missing)
+        self.assertIn('rft-3', missing)
+        self.assertIn('mandatory_evidence_missing', updated.content['publication_validation']['blockers'])
+        pdf = self.api.get(self.url + 'pdf/', {'version': updated.version})
+        with pymupdf.open(stream=b''.join(pdf.streaming_content), filetype='pdf') as doc:
+            start, end = after['rft-1']['pages']
+            pages = [page.number + 1 for page in doc for image in page.get_image_info()
+                     if (image['width'], image['height']) == dimensions]
+            self.assertEqual(len(pages), 1)
+            self.assertTrue(start <= pages[0] <= end)
+            self.assertIn('Reviewer note added', ''.join(p.get_text() for p in doc))
+        payload['expected_version'] = updated.version
+        self.assertEqual(self.api.post(url, payload, format='json').status_code, 400)
+
     def test_uploaded_evidence_is_enclosed_in_its_section_instead_of_a_placeholder(self):
         import pymupdf
         response = self.upload_evidence()
@@ -1331,14 +1379,12 @@ class AuthoredProposalTests(TestCase):
         version = self.build()
         hse = next(s for s in version.content['sections'] if s['key'] == 'hse')
         self.assertTrue(hse['blocks'])                                   # drafted text is kept
-        # The company HSE Bid Technical Evaluation Questionnaire comes first (user decision 2026-12-14):
-        # the upload is not named as this bid's own questionnaire, so the template is still enclosed.
-        self.assertEqual([a['name'] for a in hse['attachments']],
-                         ['HSE Bid Technical Evaluation Questionnaire.pdf', 'Project references.pdf'])
+        # Only this bid's own upload is enclosed: the questionnaire made for another bid is retired
+        # (RADAI_PROPOSAL_RULES §6).
+        self.assertEqual([a['name'] for a in hse['attachments']], ['Project references.pdf'])
         text = self.pdf_text(version)
         self.assertIn('SYNTHETIC HSE QUESTIONNAIRE', text)
-        title = ' '.join(version.content['build_meta']['facts']['tender_title']['value'].upper().split())
-        self.assertIn(title, ' '.join(text.split()))   # its Contract Title reads this tender's title
+        self.assertNotIn('HSE Bid Technical Evaluation Questionnaire', text)
         first, last = hse['pages']
         self.assertGreater(last, first)                                  # text page(s) + the document
         self.assertIn('hse', self.api.get(self.url).json()['current']['evidence_sections'])

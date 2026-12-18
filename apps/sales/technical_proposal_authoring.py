@@ -98,6 +98,45 @@ def finding(severity, code, message):
 
 # --- tender evidence ------------------------------------------------------------------------
 
+def _read_clarifications(quote, actor, sources):
+    from proposal_engine.precedence import QUERY, REPLY, clarification_chunks, source_rank
+    from .private_attachments import download_private_file
+    from .proposal_figures import MAX_TENDER_FILE_BYTES, _tender_uploads
+
+    candidates = {}
+    for source in sources:
+        text = ' '.join(chunk['text'] for chunk in source['chunks'])
+        if QUERY.search(text) and REPLY.search(text) and source_rank(source['source_path'], text)['tier'] >= 3:
+            candidates[source['source_key']] = source
+    if not candidates:
+        return
+    import pymupdf
+
+    for upload, key, rel in _tender_uploads(quote.deal, candidates.values()):
+        if upload.size > MAX_TENDER_FILE_BYTES:
+            continue
+        handle, _ = download_private_file(quote.deal, actor, upload.folder_key, f'radai-{upload.pk}')
+        with handle:
+            data = handle.read()
+        source = candidates[key]
+        if source.get('sha256'):
+            import hashlib
+            if hashlib.sha256(data).hexdigest() != source['sha256'].lower():
+                continue
+        try:
+            with pymupdf.open(stream=data, filetype='pdf') as pdf:
+                chunks = clarification_chunks(pdf)
+        except (pymupdf.FileDataError, ValueError, RuntimeError):
+            continue  # Retained as a blocking unreadable clarification below.
+        if chunks:
+            source['chunks'] = chunks
+            del candidates[key]
+    for source in candidates.values():
+        source.update(chunks=[], parse_status='partial',
+                      parse_reason='Client responses could not be separated from bidder queries.')
+        source['unresolved_clarification'] = True
+
+
 def gather_tender(quote, actor, source_keys):
     """Requirements and readable text of the selected tender documents.
 
@@ -127,6 +166,7 @@ def gather_tender(quote, actor, source_keys):
         })
     from proposal_engine.precedence import apply_precedence
 
+    _read_clarifications(quote, actor, sources)
     requirements, amendments, coverage = extract_tender_requirements(sources, intelligence=True)
     # The latest Tender Bulletin prevails: replaced requirements leave the active set (kept for audit).
     precedence = apply_precedence(requirements, amendments, sources)
@@ -172,6 +212,9 @@ def excerpt_pool(requirements, sources, max_chars):
 
 
 def standard_pool(path):
+    from proposal_engine.inputs import refuse
+
+    refuse('The stored standard methodology text (taken from an earlier bid)')
     with open(path, encoding='utf-8') as handle:
         data = json.load(handle)
     return [{'id': item['id'], 'kind': 'standard', 'source': 'Rejlers standard methodology',
@@ -229,21 +272,44 @@ def _payload(facts, part, excerpts, reviewer_note, package=None):
 TRANSIENT_PROVIDER_ERRORS = {'provider_unavailable', 'provider_rate_limit', 'provider_timeout'}
 RETRY_DELAY_SECONDS = 3
 BILLING_ERROR = 'provider_billing'
+# The AI service refuses this account or is not set up: a blocked source. The first such answer
+# stops every later call of the build (no retry); the build reports it once.
+BLOCKED_PROVIDER_ERRORS = {BILLING_ERROR, 'provider_authentication', 'provider_permission', 'provider_dependency_missing',
+                           'configuration_missing', 'configuration_invalid', 'unsupported_provider', 'disabled'}
+BLOCKED_REASONS = {
+    BILLING_ERROR: 'the AI provider account has no credit left',
+    'provider_authentication': 'the AI provider rejected the credential',
+    'provider_permission': 'the AI provider refused access for this account',
+    'provider_dependency_missing': 'the AI client library is not installed on the server',
+    'configuration_missing': 'no AI provider model or credential is configured',
+    'configuration_invalid': 'the AI provider configuration is invalid',
+    'unsupported_provider': 'the configured AI provider is not supported',
+    'disabled': 'the AI writer is switched off for this deployment',
+}
 
 
 class ProviderStop:
-    """Shared by every drafting call of one build. Once the AI provider reports that the account
-    has no credit, later calls of the build are not sent; calls already in flight finish normally."""
+    """Shared by every drafting call of one build. Once the AI provider is blocked (no credit,
+    rejected credential, not configured), later calls of the build are not sent; calls already in
+    flight finish normally. `reason` is the first blocked error code."""
 
     def __init__(self):
         self._event = threading.Event()
+        self.reason = ''
 
     @property
     def tripped(self):
         return self._event.is_set()
 
-    def trip(self):
+    def trip(self, reason=BILLING_ERROR):
+        if not self._event.is_set():
+            self.reason = reason
         self._event.set()
+
+    @property
+    def message(self):
+        """One clear sentence for the review screen."""
+        return f"AI writer stopped: {BLOCKED_REASONS.get(self.reason, 'the AI provider is unavailable')} ({self.reason})."
 
 
 def _provider_failure(result):
@@ -258,9 +324,13 @@ def _call(payload, schema, instructions, stop=None):
         return stop is not None and stop.tripped
 
     if stopped():
-        return {'status': 'failed', 'error_code': BILLING_ERROR, 'not_sent': True}
+        return {'status': 'failed', 'error_code': stop.reason or BILLING_ERROR, 'not_sent': True}
     try:
         result = analyze_technical_proposal_sources(payload, schema, instructions=instructions, output_token_limit=3500)
+        if result.get('error_code') in BLOCKED_PROVIDER_ERRORS:
+            if stop is not None:   # a blocked source: stop the build's AI calls once, never retry
+                stop.trip(result['error_code'])
+            return result
         if result.get('error_code') in TRANSIENT_PROVIDER_ERRORS and not stopped():   # one retry after a short pause
             time.sleep(RETRY_DELAY_SECONDS)
             if not stopped():
@@ -270,8 +340,8 @@ def _call(payload, schema, instructions, stop=None):
             result = analyze_technical_proposal_sources(
                 payload, schema, output_token_limit=3500,
                 instructions=f'{instructions}\nBe concise: at most 250 words and at most 3 open points.')
-        if result.get('error_code') == BILLING_ERROR and stop is not None:
-            stop.trip()
+        if result.get('error_code') in BLOCKED_PROVIDER_ERRORS and stop is not None:
+            stop.trip(result['error_code'])
         return result
     finally:
         close_old_connections()
@@ -326,7 +396,9 @@ SCOPE_PART = {'heading': 'SCOPE OF SERVICES', 'categories': ['technical'],
 
 # Tender packages are usually filed one folder per scope ("3. SOW - P11742/..."), and scopes added
 # later arrive as a stand-alone terms of reference ("TOR FOR MODIFICATION WORKS AT ...").
-_SOW_FOLDER = re.compile(r'(?:^|/)(\d{1,2})\s*\.\s*SOW\s*[-–]\s*(P\d{4,6}[A-Z]?)\s*/', re.I)
+# The package code is the tender's own (whatever its form), read from the folder name.
+_SOW_FOLDER = re.compile(r'(?:^|/)(\d{1,2})\s*[.)]\s*(?:SOW|TOR|Scope\s+of\s+Work|Terms\s+of\s+Reference)\s*[-–]\s*'
+                         r'([A-Za-z0-9][A-Za-z0-9_.\-]{1,30}?)\s*/', re.I)
 _STANDALONE_TOR = re.compile(r'(?:^|/)(TOR\b[^/]*|Terms of Reference[^/]*)\.(?:pdf|docx?)$', re.I)
 # A tender issued as one scope-of-work file ("SOW_ASAB-01_Flare Header Purge … study.pdf", Q-102144).
 _STANDALONE_SOW = re.compile(r'(?:^|/)((?:SOW|Scope of Work)(?=[\s_\-.(])[^/]*)\.(?:pdf|docx?)$', re.I)
@@ -380,13 +452,21 @@ def package_register(pool):
     return sorted(register.values(), key=lambda entry: entry['number'])
 
 
-_MAIN_DOCUMENT = re.compile(r'\b(tor|sow|scope of work|terms of reference)\b|-0601\b', re.I)
+_MAIN_DOCUMENT = re.compile(r'\b(tor|sow|scope of work|terms of reference)\b', re.I)
+# A file named only by a document number ("XYZ-03-80-08-0104-1", "30-99-11-0149-1"): a drawing,
+# standard or procedure enclosed with the package, not its scope document.
+_NUMBER_ONLY = re.compile(r'^(?:[A-Z]+[-_ ])?\d{2,4}(?:[-.]\d{2,4}){2,}(?:[-_ ]\d{1,2})?(?:\s*\(\d+\))?\.\w+$', re.I)
 
 
 def _main_document_rank(source):
+    """Sort key: the package's own scope document first. It is named as a TOR / SOW, or carries the
+    package folder's own code ("3. SOW - XY123/XY123-…pdf"); attachments and files named only by a
+    document number come last. Read from the tender's own folders, no client numbering."""
     path = str(source or '').replace(chr(92), '/')
     name = path.rsplit('/', 1)[-1]
-    return ('attachment' in path.casefold(), not _MAIN_DOCUMENT.search(name), name.casefold().startswith('master'))
+    folder = _SOW_FOLDER.search(path)
+    own_code = bool(folder) and name.casefold().startswith(folder.group(2).casefold())
+    return ('attachment' in path.casefold(), not (_MAIN_DOCUMENT.search(name) or own_code), bool(_NUMBER_ONLY.match(name)))
 
 
 def _register_title(entry):
@@ -583,9 +663,9 @@ def draft_part(part, pool, standard, facts, config, reviewer_note=''):
 
 
 def _draft_qualifications(part, pool, standard, facts, config, reviewer_note, style):
-    """The Qualification Statement in the Q-101505 Rev 0 layout; the writer supplies only the
+    """The Qualification Statement in the company form's layout; the writer supplies only the
     technical and commercial qualification items, each citing the tender excerpt that causes it.
-    Without the AI writer (deterministic mode) the tables say None and Sales completes them."""
+    Without the AI writer (deterministic mode) the tables are open fields and Sales completes them."""
     from proposal_engine.qualifications import normalise_items, qualification_blocks
 
     label = part['heading']
@@ -722,7 +802,8 @@ def _technical_validity(bulletins, rft):
     return read(bulletins) or read(rft)
 
 
-_PACKAGE_FILE = re.compile(r'^P\d{5}[A-Z]?[-_ ]', re.I)
+# A package file named by a project code followed by a document number ("XY12345B-30-99-93-…").
+_PACKAGE_FILE = re.compile(r'^[A-Z]{1,4}\d{3,7}[A-Z]?[-_ ]\d{2,4}[-.]\d{2,4}[-.]', re.I)
 
 
 def is_package_document(item):
@@ -841,10 +922,15 @@ def proposal_facts(quote, pool, config, version):
                         provenance[name]['supersedes'] = original[0]
             continue
         if rule.get('mode') == 'most_frequent':
+            pattern = rule.get('pattern') or _client_pattern(facts['client'])
+            if not pattern:
+                continue
             counts, first = {}, {}
+            # The client record's own spelling for a name the tender writes in another case.
+            canonical = {name.casefold(): name for name in _client_names(facts['client'])} if rule.get('client_names') else {}
             for item in ordered:
-                for match in re.finditer(rule['pattern'], item['text'], re.I):
-                    value = _name_case(match.group(1))
+                for match in re.finditer(pattern, item['text'], 0 if rule.get('client_names') else re.I):
+                    value = canonical.get(match.group(1).casefold()) or _name_case(match.group(1))
                     counts[value] = counts.get(value, 0) + 1
                     first.setdefault(value, item)
             if counts:
@@ -886,17 +972,15 @@ def proposal_facts(quote, pool, config, version):
         brand = facts.get('company_name', '')
         if brand and ' ' not in brand:
             issuer = re.compile(r'\b(?:intended for use by|company\s*:|(?:end[- ]user|client)\s*:)\s*('
-                                + re.escape(brand) + r'[- ]+[A-Za-z]+(?:\s+(?:processing|services))?)\b', re.I)
-            company_rule = (config.get('facts') or {})['company_name']['pattern']
+                                + re.escape(brand) + r'[- ]+(?!(?:and|or|the|shall|will|must|is|are|of|for|to|in|as)\b)'
+                                r'[A-Za-z]+(?:\s+(?:processing|services))?)\b', re.I)
             package_paths = {entry['items'][0].get('source_path') for entry in package_register(pool)}
             operators = {}
             for item in rft_first:
                 if item.get('requirement') or (item not in governing and item.get('source_path') not in package_paths):
                     continue
                 for match in issuer.finditer(' '.join(item['text'].split())):
-                    name = re.fullmatch(company_rule, match[1], re.I)
-                    if name:
-                        operators.setdefault(_name_case(name[1]), item)
+                    operators.setdefault(_name_case(match[1]), item)
             if len(operators) == 1:
                 name, item = next(iter(operators.items()))
                 facts['company_name'] = name
@@ -916,16 +1000,64 @@ def proposal_facts(quote, pool, config, version):
     return facts, provenance
 
 
+LEGAL_FORMS = {'LLC', 'PJSC', 'PSC', 'QPSC', 'QSC', 'WLL', 'PLC', 'JSC', 'SAOG', 'FZE', 'FZCO', 'LTD', 'BV', 'AB', 'AS', 'SA'}
+
+
 def _name_case(value):
-    """'ADNOC ONSHORE' / 'adnoc onshore' -> 'ADNOC Onshore' (acronyms stay upper case)."""
+    """A client name as printed: 'XYZ ONSHORE' -> 'XYZ Onshore'. A word the tender writes in capitals
+    stays so when it is short (an acronym) or a legal form; others are capitalised. A mixed-case word
+    keeps the tender's own casing. No client name is fixed in code."""
     words = ' '.join(str(value).replace('-', ' ').split()).split(' ')
-    return ' '.join(word.upper() if word.upper() in {'ADNOC', 'LLC', 'PJSC'} else word.capitalize() for word in words)
+    out = []
+    for word in words:
+        if word.isupper() and (len(word) <= 5 or word.strip('.') in LEGAL_FORMS):
+            out.append(word)
+        elif word.isupper() or word.islower():
+            out.append(word.capitalize())
+        else:
+            out.append(word)
+    return ' '.join(out)
+
+
+def _client_names(client):
+    from proposal_engine.tender_analysis import client_names
+
+    return client_names({'name': client or ''})
+
+
+def _client_pattern(client):
+    """A pattern finding the opportunity client's names as the tender writes them (the record's
+    name, its name without legal form, the acronym it carries in brackets), with the name of an
+    operating company that follows it ("<Client> Onshore"). '' when the record has no name."""
+    names = _client_names(client)
+    names = sorted(names | {name.upper() for name in names}, key=len, reverse=True)
+    if not names:
+        return ''
+    full = '|'.join(re.escape(name) for name in names if ' ' in name)
+    short = '|'.join(re.escape(name) for name in names if ' ' not in name)
+    # Matched case-sensitively: an operating company follows a one-word name as a capitalised word.
+    operating = r'(?:[ \-](?!(?:Shall|Will|Must|The|And|For)\b)[A-Z][a-z]{2,})?'
+    return r'\b(' + '|'.join(filter(None, [full, f'(?:{short}){operating}' if short else ''])) + r')\b'
 
 
 # --- full proposal --------------------------------------------------------------------------
 
 EDITABLE_KINDS = ('authored', 'not_applicable', 'cover', 'letter', 'compliance')
 GENERATED_KINDS = ('cover', 'letter', 'compliance')
+# A client form's layout, kept through a reviewer's edit of its text (form_builder / fill_form).
+FORM_LAYOUT_KEYS = {'heading': ('underline', 'keep_case'), 'paragraph': ('keep_next', 'answer_line'),
+                    'table': ('keep_rows', 'label_value', 'signing')}
+
+
+def client_form_section(section):
+    """An evidence section that holds the client's form rebuilt as text (not an enclosed document):
+    a reviewer edits it like drafted text (RADAI_PROPOSAL_RULES §9, §13)."""
+    return (section.get('kind') == 'evidence' and not section.get('attachments')
+            and any(block.get('source') == 'client_form' for block in section.get('blocks') or []))
+
+
+def editable_section(section):
+    return section.get('kind') in EDITABLE_KINDS or client_form_section(section)
 MAX_EDIT_BLOCKS = 400
 MAX_RUNS = 400
 MAX_SPACE = 96   # points of space before/after a paragraph
@@ -1166,6 +1298,15 @@ def validate_section_blocks(original, edited, generated=False):
                 for key in ('caption_rows', 'header_fill', 'header_align', 'column_shares', 'table_layout'):
                     if key in source:
                         record[key] = source[key]
+                if (not header and source.get('header') is not False and not source.get('columns')
+                        and not any(record['columns'])):
+                    # a client form's table without a header row stays one (no blank header row)
+                    record['columns'] = []
+                    record.pop('header', None)
+        if source is not None:
+            for key in FORM_LAYOUT_KEYS.get(kind, ()):
+                if source.get(key):
+                    record[key] = source[key]
         if runs:
             record['runs'] = runs
         if kind == 'paragraph' and source is not None and source.get('anchor') == 'page_bottom':
@@ -1192,6 +1333,10 @@ def validate_section_blocks(original, edited, generated=False):
     parts = lambda items: [b.get('text') for b in items if b.get('type') == 'part']  # noqa: E731
     if parts(blocks) != parts(original):
         raise ValidationError({'blocks': 'Chapter headings must stay in their original order.'})
+    from proposal_engine.rich_blocks import upload_titles
+
+    if upload_titles(blocks) != upload_titles(original):
+        raise ValidationError({'blocks': 'Keep each Upload Document placeholder. Attach files using the evidence control.'})
     return blocks
 
 

@@ -38,7 +38,7 @@ def categories():
         if row['topic'] not in topics or not row.get('roles'):
             raise ValueError(f'Company evidence category {code} is misconfigured.')
         result[code] = {'label': row['label'], 'topic': row['topic'], 'roles': list(row['roles']),
-                        'expires': bool(row.get('expires'))}
+                        'expires': bool(row.get('expires')), 'matches': list(row.get('matches') or [])}
     return result
 
 
@@ -350,3 +350,17 @@ def library_status(entries, today=None):
         state = validity(document, today)
         result[identifier] = ('valid' if state == 'no_expiry' else state, document)
     return result
+
+
+def invalid_enclosures(sections, today=None):
+    """Recheck the pinned approval and bytes, not just their status on the day the draft was built."""
+    entries = [item for section in sections for item in section.get('attachments') or [] if item.get('library')]
+    if not entries:
+        return []
+    statuses = library_status(entries, today)
+    invalid = []
+    for item in entries:
+        state, document = statuses[item['library']['id']]
+        if state not in ('valid', 'expiring') or document.sha256 != item.get('sha256'):
+            invalid.append(item['library']['title'])
+    return invalid

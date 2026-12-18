@@ -15,7 +15,7 @@ INTERNAL_COPY = re.compile(r'controlled internal draft|historical evidence appro
 EXPERIENCE = re.compile(r'experience|project references?|reference list|\bexperiance\b|\b(?:ME|Middle East) references?\b', re.I)
 SUBMISSION_LETTER = re.compile(r'\b(?:cover(?:ing)?|submission|transmittal)[ -]+letter\b', re.I)
 PROJECT_LABEL = re.compile(r'^\s*(?:RFT\s+Title|Project\s+(?:Title|Name))\s*:\s*(.+)', re.I | re.M)
-RFT_LABEL = re.compile(r'^\s*(?:RFT|Tender)\s*(?:No\.?|Number)\s*:\s*([A-Z0-9/-]+)', re.I | re.M)
+RFT_LABEL = re.compile(r'^\s*(?:RFT|Tender)\s*(?:No\.?|Number)\s*:\s*(?:RF[QTP](?:\s*#\s*|\s+)(?=[A-Z0-9]))?([A-Z0-9/-]+)', re.I | re.M)
 REVISION_LABEL = re.compile(r'\b(?:REV(?:ISION)?[. ]+)\s*(\d+)\b', re.I)
 _IMAGE_EXTENSIONS = {'.png', '.jpeg', '.jpg', '.tiff', '.bmp'}
 
@@ -114,7 +114,7 @@ def _prefer_editable_experience(accepted, records, excluded, converter, findings
                                    for path, record in zip(paths, entries)):
             continue
         # Compare the Word rendition so numbering, fields and captions are represented equally.
-        copies = [file_text(converter.to_pdf(path)) for path in editable]
+        copies = [file_text(converter.to_pdf(path, check_fonts=False)) for path in editable]
         for index in reversed(range(len(entries))):
             path, record = paths[index], entries[index]
             if Path(path).suffix.lower() != '.pdf' or not is_experience_evidence(record, section):
@@ -207,12 +207,14 @@ def filter_evidence(config, facts, attachments, manifest, directory, findings, *
                 section = sections.get(key, {}).get('title', key)
                 findings.extend(('ERROR', code, f'{section} / {name}: {detail}') for code, detail in defects)
                 continue
-            reason = _excluded_by_review(config, path)
+            # Tailored builds (DEC-TP-004) place company documents per tender item and print them complete.
+            reason = None if facts.get('_tailored') else _excluded_by_review(config, path)
             if reason:
                 excluded[entry['id']] = 'reviewed_exclusion'
                 findings.append(('INFO', 'EVIDENCE_EXCLUDED_BY_REVIEW', f'{name}: not printed ({reason}).'))
                 continue
-            path = select_evidence_pages(config, path, entry, directory, findings)
+            if not facts.get('_tailored'):
+                path = select_evidence_pages(config, path, entry, directory, findings)
             accepted.setdefault(key, []).append(path)
             records.setdefault(key, []).append(entry)
     if converter:
@@ -226,13 +228,29 @@ DRAFTING_NOTE = re.compile(
     r'\b(?:in|of) this draft\b|\bthis draft\b|\bopen points?\b|\bsubject to (?:internal |further )?review\b|'
     r'\bpending (?:rejlers |internal )?management confirmation\b|\bmust be confirmed by (?:rejlers )?management\b|'
     r'\bbid planning data\b|\bno approved (?:company )?(?:text|wording)\b|^\s*tender applicability\b|'
-    r'^\s*(?:drafting note|internal (?:note|review comment)|note to (?:author|bid team))\s*:', re.I)
+    r'^\s*(?:drafting note|internal (?:note|review comment)|note to (?:author|bid team))\s*:|'
+    # Review data, never client text (RADAI_PROPOSAL_RULES §8): approval state, estimates' labels,
+    # the requirement check and the method library.
+    r'\bplanning estimates?\b|\b(?:pending|awaiting|subject to)\s+(?:the\s+)?(?:engineer(?:ing)?|reviewer|internal|'
+    r'management)\s+approval\b|\b(?:engineer|reviewer)\s+approval\b|\bnot\s+yet\s+approved\b|\bdraft\s+method\b|'
+    r'\bmethod\s+library\b|\bneeds\s+checking\b|\b(?:source|sources)\s*:\s*\S|\breview\s+screen\b', re.I)
 _SENTENCE = re.compile(r'(?<=[.!?])\s+(?=[A-Z"“(])')
+# Marks and names that belong to the review data only: file names and approval marks inside a
+# sentence are taken out of it (the sentence stays).
+INTERNAL_MARK = re.compile(
+    r'\s*[\[(]\s*(?:draft|unapproved|not approved|for (?:engineer|reviewer) approval|approval required|'
+    r'needs checking|planning estimate)\s*[\])]|'
+    r'\s*\(?["“]?(?:[\w.\-]+[/\\])*[\w.\-&]+\.(?:pdf|docx?|xlsx?|xlsm|msg|eml|zip|dwg|dxf|pptx?|csv)\b["”]?\)?', re.I)
 
 
 def _without_drafting_notes(text):
-    """(text, removed sentences) with sentences about the draft removed."""
+    """(text, removed sentences and marks) with sentences about the draft, file names and approval
+    marks removed."""
     kept, removed = [], []
+    marks = [match.group(0).strip() for match in INTERNAL_MARK.finditer(text or '')]
+    if marks:
+        removed += marks
+        text = re.sub(r'\s+([.,;:])', r'\1', INTERNAL_MARK.sub('', text or ''))
     for sentence in _SENTENCE.split(text or ''):
         (removed if DRAFTING_NOTE.search(sentence) else kept).append(sentence)
     return ' '.join(kept).strip(), removed
@@ -277,7 +295,8 @@ def _scrub_drafting_notes(block, section, findings):
             block['items'] = items
     if removed:
         findings.append(('WARN', 'DRAFTING_NOTE_REMOVED',
-                         f'{section}: drafting commentary not printed: ' + ' | '.join(s[:160] for s in removed[:3])))
+                         f'{section}: drafting commentary, file names or approval marks not printed: '
+                         + ' | '.join(s[:160] for s in removed[:3])))
         if not (block.get('text') or block.get('items')) and block.get('type') != 'table':
             return None
     return block
@@ -357,14 +376,11 @@ PRICE = re.compile(rf'(?<![A-Za-z]){CURRENCY}\.?\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*
 PRICE_EXEMPT = re.compile(r'\bbank\b|\breferences?\b|\bfinancial\s+statements?\b|\baudited\b', re.I)
 INSERT_FIELD = re.compile(r'\[\s*insert\b', re.I)
 REFERENCES_OR_CVS = re.compile(r'\breferences?\b|\bresumes?\b|\bcvs?\b|curriculum\s+vitae|\bexperience\b', re.I)
-ADNOC_TEXT = re.compile(r'\bADNOC\b|Abu\s+Dhabi\s+National\s+Oil|\bUnified\s+Code\b', re.I)
-
-
-def scan_technical_files(pdf_path, page_map, config, findings, foreign_client=False):
+def scan_technical_files(pdf_path, page_map, config, findings, other_clients=None):
     """A submission-order tender's technical envelope carries no prices and no unfilled fields:
     every printed page (drafted pages and enclosed documents) is read; an amount with a currency
-    or an "[Insert" field blocks publication. For a client other than ADNOC (`foreign_client`),
-    ADNOC wording on a drafted page blocks too (enclosed references and CVs may name ADNOC).
+    or an "[Insert" field blocks publication. Another configured client's name on a drafted page
+    (`other_clients`, a pattern) blocks too (enclosed references and CVs may name other clients).
     Pages without a text layer cannot be read and are left to the reviewer."""
     if not config.get('submission_form'):
         return
@@ -387,12 +403,12 @@ def scan_technical_files(pdf_path, page_map, config, findings, foreign_client=Fa
                 hits.setdefault(('PRICE_IN_TECHNICAL_ENVELOPE', label), []).append((item['page'], match.group(0)))
             if not item.get('editable') and (match := INSERT_FIELD.search(text)):
                 hits.setdefault(('UNRESOLVED_PROPOSAL_FIELD', label), []).append((item['page'], match.group(0)))
-            if (foreign_client and item.get('editable') and not item.get('experience_evidence')
-                    and not REFERENCES_OR_CVS.search(label) and (match := ADNOC_TEXT.search(text))):
+            if (other_clients and item.get('editable') and not item.get('experience_evidence')
+                    and not REFERENCES_OR_CVS.search(label) and (match := other_clients.search(text))):
                 hits.setdefault(('OTHER_CLIENT_TEXT', label), []).append((item['page'], match.group(0)))
     details = {'PRICE_IN_TECHNICAL_ENVELOPE': 'an amount with a currency; prices belong in the commercial envelope only',
                'UNRESOLVED_PROPOSAL_FIELD': 'an unfilled "[Insert" field in an enclosed document',
-               'OTHER_CLIENT_TEXT': 'ADNOC wording in drafted text for a different client'}
+               'OTHER_CLIENT_TEXT': "another client's name in drafted text"}
     for (code, label), pages in hits.items():
         shown = ', '.join(f'p. {page} "{value}"' for page, value in pages[:5])
         detail = details[code]
@@ -431,8 +447,9 @@ def validate_outputs(pdf_path, master_path, page_map, config, facts, findings):
                         defects.append(('PROPOSAL_DATE_MISMATCH', 'Expected the current issue date in the front matter.'))
                 for code, detail in defects:
                     findings.append(('ERROR', code, f"{item['section']} (PDF page {number}): {detail}"))
-    named = f"{facts.get('company_name') or ''} {facts.get('client') or ''}"
-    scan_technical_files(pdf_path, page_map, config, findings, foreign_client=not ADNOC_TEXT.search(named))
+    from .authored import other_client_names
+
+    scan_technical_files(pdf_path, page_map, config, findings, other_clients=other_client_names(facts, config))
     document = Document(master_path)
     if document.settings.element.xpath('./w:documentProtection'):
         findings.append(('ERROR', 'PROPOSAL_MASTER_PROTECTED', 'The proposal Word master has editing protection.'))

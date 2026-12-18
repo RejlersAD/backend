@@ -1,0 +1,110 @@
+{
+  "work_type": "general",
+  "title": "General engineering services",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal engineering consultancy practice, written for the Rejlers method library as the base method for every tender and the method used when the tender's work type has no own entry. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Deliver the engineering services the tender describes for {client}: understand the need, agree the basis of the work, carry out the engineering with checked results, and hand over deliverables that {client} can use without rework.",
+  "understanding": [
+    "{client} needs an engineering partner that understands the scope described in the tender, works with the {client} standards and site rules, and delivers checked results on time.",
+    "The work is released as {work_order}. Rejlers confirms the inputs, interfaces and acceptance criteria of each release at its start, so that the result answers what {client} asked for."
+  ],
+  "objectives": [
+    "Agree the basis of the work, the inputs and the acceptance criteria with {client} at the start",
+    "Carry out the engineering in line with the {client} standards and the tender scope",
+    "Check every result before it is issued and close every {client} comment",
+    "Report progress, risks and open points so that {client} can act on them early"
+  ],
+  "scope_of_services": [
+    ["Kick-off and data review", "Review the information {client} provides, list the gaps and agree how they are closed."],
+    ["Basis of work", "Record the design basis, standards, assumptions and acceptance criteria for {client} agreement."],
+    ["Engineering", "Carry out the engineering, calculations and drawings the tender scope requires."],
+    ["Checks and reviews", "Check each deliverable in the discipline and between disciplines; hold reviews with {client}."],
+    ["Issue and close-out", "Issue the deliverables, answer {client} comments and issue the final revision."]
+  ],
+  "steps": [
+    ["Kick-off and data review", "Hold the kick-off with {client}; collect the available data; list the information gaps and agree how they are closed.", "Kick-off minutes and data gap register"],
+    ["Basis of work", "Record the basis of the work, the standards that apply and the assumptions; agree them with {client}.", "Agreed basis of work"],
+    ["Engineering", "Carry out the engineering and prepare the deliverables the scope requires.", "Draft deliverables"],
+    ["Internal checks", "Check each deliverable in the discipline and between disciplines before it is issued.", "Checked deliverables"],
+    ["Issue for review", "Issue the deliverables to {client} for review with a transmittal.", "Deliverables issued for review"],
+    ["Comments and final issue", "Answer every {client} comment, update the deliverables and issue the final revision.", "Final deliverables and closed comment sheets"]
+  ],
+  "durations": [5, 10, 30, 5, 2, 10],
+  "inputs": [
+    "The information, drawings and data {client} lists in the tender",
+    "{client} standards and specifications that apply to the work",
+    "Access to the sites and to {client} staff for reviews, where the work needs them"
+  ],
+  "roles": [
+    ["Project manager", "Single point of contact for {client}; plans and controls the work and reports progress"],
+    ["Lead engineer", "Leads the technical work and approves the deliverables before issue"],
+    ["Engineers and designers", "Carry out the engineering and prepare the deliverables"],
+    ["Document controller", "Registers, transmittals and the deliverables list"],
+    ["QA/QC and HSE coordinators", "Project quality plan, checks, audits and the HSE arrangements"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the project manager and the lead engineer", 3],
+    ["Kick-off meeting", "Agree contacts, standards, reporting and the first release with {client}", 10],
+    ["Project procedures", "Issue the project quality plan, HSE plan and document control procedure", 15],
+    ["Start of work", "Start the work on receipt of the release and the input data", 15]
+  ],
+  "deliverables": [
+    "Kick-off minutes and data gap register",
+    "Basis of work with the standards and assumptions that apply",
+    "The engineering deliverables the tender scope lists",
+    "Comment sheets with every {client} comment answered",
+    "Monthly progress reports and the deliverables register"
+  ],
+  "review_process": [
+    "Each deliverable is checked by a second engineer and approved by the lead engineer before issue.",
+    "Deliverables are issued to {client} for review with a transmittal and a comment sheet.",
+    "{client} comments ({review_period}) are answered on the comment sheet and the deliverable is re-issued.",
+    "The final revision is issued once every comment is closed."
+  ],
+  "qa": [
+    "A project quality plan for the contract, based on the Rejlers quality management system",
+    "Check and approval before every issue, recorded in the deliverables register",
+    "Internal quality audit of the project during the contract, with corrective actions tracked"
+  ],
+  "checks": [
+    "The agreed basis of work and the {client} standards are applied",
+    "Calculations are checked independently before their results are used",
+    "Every {client} comment is answered and closed before the final issue"
+  ],
+  "hse": [
+    ["HSE plan", "A project HSE plan for the office and site work, issued in the mobilisation period"],
+    ["Site visits", "Permits, inductions, PPE and a job safety analysis before each site visit; work under the {client} site rules"],
+    ["Incident reporting", "Every incident and near miss reported to {client} and investigated"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Document numbering, title blocks and revisions follow the {client} document control procedure.",
+    "A deliverables register lists every deliverable with its status and dates.",
+    "Every issue goes with a transmittal; every comment sheet is logged and tracked to closure."
+  ],
+  "communication": [
+    ["Kick-off meeting", "At the start of each release", "Scope, data, standards, schedule and contacts"],
+    ["Progress meeting", "Weekly or as agreed", "Progress, look-ahead and open points"],
+    ["Progress report", "Monthly", "Progress against plan, deliverables status, risks and actions"]
+  ],
+  "risks": [
+    ["Missing or outdated input data", "Data gap register at kick-off; assumptions recorded and confirmed with {client}"],
+    ["Late review comments", "Planned review dates agreed with {client}; reminders before each due date"],
+    ["Scope changes during the work", "Changes recorded and agreed with {client} before the work on them starts"]
+  ],
+  "assumptions": [
+    "{client} provides the information listed in the tender at kick-off.",
+    "{client} review time ({review_period}) is outside the Rejlers time for each issue.",
+    "Site visits take place under {client} permits and site rules."
+  ],
+  "exclusions": [
+    "Work the tender scope does not describe, unless {client} adds it by a change"
+  ],
+  "differentiators": [
+    "A named project manager and lead engineer for the whole contract, as the single point of contact for {client}.",
+    "A data gap register from the first day, so that missing information is closed early.",
+    "A deliverables register that shows {client} the status of every deliverable at any time."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}

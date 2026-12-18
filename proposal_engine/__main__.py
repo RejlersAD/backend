@@ -26,7 +26,7 @@ def main(argv=None):
     curate.add_argument('source')
     curate.add_argument('target')
     curate.add_argument('--token', action='append', default=[], metavar='OLD=NEW',
-                        help='replace bid-specific text with a token, e.g. Q-101505={{quote_ref}}')
+                        help='replace bid-specific text with a token, e.g. Q-000001={{quote_ref}}')
     update = sub.add_parser('update', help='update the Technical Proposal folder files in place (into --out)')
     update.add_argument('source', help='the Technical Proposal folder (master template); it is not modified')
     update.add_argument('--out', required=True)

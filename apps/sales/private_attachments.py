@@ -232,7 +232,8 @@ def list_private_files(opportunity, actor, key, cursor=None, subfolder_id=None):
     if key == 'proposal' and not cursor:
         from .proposal_supporting_documents import ensure_defaults
 
-        ensure_defaults(opportunity, actor)
+        # Only approved Company Evidence Library documents: no past-bid defaults (RADAI_PROPOSAL_RULES §6).
+        ensure_defaults(opportunity, actor, library_only=True)
     subfolder = _subfolder(opportunity, key, subfolder_id)
     _, fingerprint = _storage()
     after_id, after_updated = None, None

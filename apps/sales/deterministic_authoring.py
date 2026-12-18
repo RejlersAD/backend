@@ -168,6 +168,9 @@ def _paragraphs(text):
 
 def quote_clause(clause, source):
     """Blocks quoting a tender clause verbatim, every block citing its excerpts."""
+    from proposal_engine.inputs import refuse
+
+    refuse('Quoted tender text as proposal content')
     title, body, citations = clause
     blocks = [{'type': 'paragraph', 'citations': citations,
                'text': f'The tender ({source.rsplit("/", 1)[-1]}, {title}) states:'}]
@@ -423,7 +426,7 @@ def _section_number(title):
 def _clause_narrative(items, heading, used, modifications=None):
     """The package document's own background, objectives or scope clause, as paragraphs and lists.
 
-    Rev 0 states each package's background and objectives in full; one ranked sentence loses the
+    The package's background and objectives are stated in full; one ranked sentence loses the
     problem statement and the objective list. Clause text already used by another sub-heading of
     the same package is not repeated. Returns [] when the document has no such clause.
     """
@@ -521,6 +524,9 @@ def _package_context(items, title, heading, clause):
 # --- parts ------------------------------------------------------------------------------------
 
 def _standard_part(part, standard, pool, det, *, quote_requirements=True):
+    from proposal_engine.inputs import refuse
+
+    refuse('The stored standard methodology text (taken from an earlier bid)')
     chapters = set(part.get('standard') or [])
     pattern = (det.get('standard_sections') or {}).get(part['key'])
     items = [item for item in standard if item['chapter'] in chapters
@@ -817,22 +823,30 @@ SCHEDULE_ITEMS = (
     'Work-package engineering phases (per scope)', 'Internal discipline checks and inter-discipline reviews',
     'COMPANY review periods and comment incorporation', 'HAZID / HAZOP and other workshops, where applicable',
     'Final study / FEED dossiers and EPC tender packages', 'Close-out')
-# A non-ADNOC call-off drafting tender (as-built drafting): the approved workflow
-# (user, 15 Dec 2026) per Contract Release Order; no study, FEED, EPC or HAZID/HAZOP rows.
+# A drafting tender (as-built drafting, by the tender's own title, any client): the company's
+# call-off drafting workflow; no study, FEED, EPC or HAZID/HAZOP rows. Review periods are the tender's.
 CALL_OFF_SCHEDULE_ITEMS = (
-    'Contract Release Order (CRO) received and kick-off', 'Redline validation and existing-data review',
+    'Call-off / release order received and kick-off', 'Redline validation and existing-data review',
     'Site verification, where required', 'Drafting / CAD conversion / modelling',
-    'Two-stage internal check', 'Rev A issue to COMPANY', 'COMPANY review (15 working days) and comment incorporation',
+    'Two-stage internal check', 'First issue to COMPANY', 'COMPANY review and comment incorporation',
     'As-built issue and drawing index update')
+DRAFTING_WORK = re.compile(r'\bas[\s-]?built\b|\bdrafting\b', re.I)
+
+
+def _drafting_tender(facts):
+    facts = facts or {}
+    return bool(DRAFTING_WORK.search(f"{facts.get('tender_title') or ''} {facts.get('rft_title') or ''}"))
 
 
 def _client_neutral(text, facts):
-    """Standard company text names ADNOC for ADNOC tenders; for another client it reads COMPANY."""
-    from proposal_engine.authored import adnoc_tender
+    """Standard company text never names another client: any configured client other than this
+    tender's reads COMPANY."""
+    from proposal_engine.authored import other_client_names
 
-    if adnoc_tender(facts or {}):
+    others = other_client_names(facts or {})
+    if not others:
         return text
-    return re.sub(r'\bADNOC\s*/\s*COMPANY\b|\bADNOC\b', 'COMPANY', text)
+    return re.sub(r'(?:' + others.pattern + r')(?:\s*/\s*COMPANY\b)?', 'COMPANY', text, flags=re.I)
 
 
 def _generated(text, citations=()):
@@ -886,10 +900,7 @@ def bid_input_part(part, pool, facts):
             else:
                 cited.add(planning[0]['id'])
                 blocks.append({'type': 'paragraph', 'text': planning[0]['text'], 'citations': [planning[0]['id']]})
-        from proposal_engine.authored import adnoc_tender
-
-        call_off = (facts or {}).get('_submission_form') and not adnoc_tender(facts)
-        items = CALL_OFF_SCHEDULE_ITEMS if call_off else SCHEDULE_ITEMS
+        items = CALL_OFF_SCHEDULE_ITEMS if _drafting_tender(facts) else SCHEDULE_ITEMS
         blocks.append(_generated('Rejlers will issue a Level 2 / Level 3 work schedule in Primavera P6, resource '
                                  'loaded per work package, covering the following activities and milestones:'))
         blocks.append({'type': 'table', 'columns': ['Activity / milestone', 'Planned start', 'Planned finish'],
@@ -908,13 +919,14 @@ def applicability_part(part, pool, facts):
     """An RFT outline section answered from its own row: the requirement, its applicability basis
     and Rejlers' position. A position the sources do not state is an "[Insert …]" field."""
     row = part['rft_row']
-    rft = (facts or {}).get('rft_number') or 'the RFT'
+    rft = (f"{(facts or {}).get('rft_kind') or 'RFT'} {facts['rft_number']}" if (facts or {}).get('rft_number')
+           else 'the tender')
     number, title = row['number'], row['title']
     instruction, applicability = row.get('instructions') or '', row.get('applicability') or ''
     citations = _fact_citations(pool, instruction if len(instruction) > 12 else row.get('source_title') or title)
-    # A submission-order tender (QAPCO) names its own table; ADNOC rows keep the Appendix 4 wording.
-    where = (f"Item {number} of the {row['outline_name']} of RFQ {rft}" if row.get('outline_name')
-             else f'Section {number} of the Technical Bid structure in Appendix 4 of RFT {rft}')
+    # The tender's own table name; else its technical bid structure (no fixed appendix number).
+    where = (f"Item {number} of the {row['outline_name']} of {rft}" if row.get('outline_name')
+             else f'Section {number} of the technical bid structure of {rft}')
     if _NOT_APPLICABLE.match(instruction):
         basis = f' ("{applicability}")' if applicability else ''
         blocks = [_generated(f'Not applicable. Basis: {where} marks this section{basis} as "{instruction}" for this '

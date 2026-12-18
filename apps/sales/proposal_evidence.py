@@ -272,13 +272,13 @@ def _base_name(name):
 
 
 # A PDF saved under the Office file's Windows short (8.3) name: 'ORGCHA~1.DOC.pdf' for
-# 'Org. Chart Q-101505.docx'. Prefix: the name's first characters, spaces and dots removed.
+# 'Org. Chart Q-000001.docx'. Prefix: the name's first characters, spaces and dots removed.
 SHORT_NAME_PDF = re.compile(r'^(?P<prefix>[A-Z0-9_\-$!#%&@^`{}\']{1,6})~\d{1,6}\.(?P<ext>[A-Z]{3})\.pdf$', re.I)
 _SHORT_NAME_DROPPED = re.compile(r'[\s.]')
 
 
 def _short_name_key(name):
-    """('ORGCHARTQ-101505', 'DOC') for 'Org. Chart Q-101505.docx': the parts an 8.3 name keeps."""
+    """('ORGCHARTQ-000001', 'DOC') for 'Org. Chart Q-000001.docx': the parts an 8.3 name keeps."""
     path = Path(str(name or ''))
     return _SHORT_NAME_DROPPED.sub('', path.stem).upper(), path.suffix[1:4].upper()
 
@@ -307,7 +307,7 @@ def without_office_duplicates(uploads):
     return printed, skipped
 
 
-def evidence_uploads(deal, cfg, skipped=None, issues=None):
+def evidence_uploads(deal, cfg, skipped=None, issues=None, *, tailored_state=None):
     """Current evidence documents per section, for a build: uploaded in the section, then those
     uploaded straight into its topic folders. An Office file whose PDF version is also there is
     left out (the PDF is printed); pass `skipped` (a dict) to receive those per section, and
@@ -321,7 +321,8 @@ def evidence_uploads(deal, cfg, skipped=None, issues=None):
 
     from .proposal_supporting_documents import selected_supporting_documents
 
-    managed, governed_hashes = selected_supporting_documents(deal, cfg, issues) if use_managed else ({}, set())
+    managed, governed_hashes = selected_supporting_documents(
+        deal, cfg, issues, tailored_state=tailored_state) if use_managed else ({}, set())
     sections = [item for item in cfg['sections'] if accepts_evidence(item) or item['key'] in managed]
     roles = {item.get('evidence_role', item['key']) for item in sections}
     result = {}
@@ -342,7 +343,7 @@ def evidence_uploads(deal, cfg, skipped=None, issues=None):
                     uploads += current(fallback)
         # Submission-order tenders: the outline has no library roles, so a governed company
         # document is enclosed only where a reviewer explicitly put it (e.g. an HSE folder).
-        explicit = f'{EVIDENCE_PREFIX}{key}/' if cfg.get('submission_form') else None
+        explicit = f'{EVIDENCE_PREFIX}{key}/' if cfg.get('submission_form') and tailored_state is None else None
         uploads = [row for row in uploads
                    if (row.sha256 not in governed_hashes
                        or (explicit and str(row.source_path or '').startswith(explicit)))
@@ -377,6 +378,16 @@ def pinned_evidence(deal, sections):
         folder_key__in=(EVIDENCE_FOLDER, LEGACY_EVIDENCE_FOLDER))}
     if found.keys() != keys:
         raise ValidationError({'evidence': 'An enclosed document is unavailable. Generate a new proposal revision.'})
+    from .proposal_supporting_documents import supporting_projection
+
+    for section in sections:
+        for item in uploaded(section):
+            if not item.get('library'):
+                continue
+            upload = found[item['id'].removeprefix('radai-')]
+            support = supporting_projection(upload).get('proposal_support') or {}
+            if not support.get('included') or upload.sha256 != item.get('sha256'):
+                raise ValidationError({'evidence': 'Company evidence changed or was excluded. Regenerate the proposal.'})
     return {section['key']: [found[item['id'].removeprefix('radai-')] for item in uploaded(section)]
             for section in sections}
 

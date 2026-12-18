@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 HEADER_LIMIT = 60          # points from the top: "Technical Proposal Q-…", "Confidential"
 FOOTER_LIMIT = 770         # points from the top: company footer lines
 FORBIDDEN = ('supplied material', 'in this draft', 'open points', 'tender applicability', '[insert')
+ENCLOSURE = '[enclosed document]'   # a merged-line marker for a page picture, never printed text
 RULES = ('packages', 'empty_headings', 'overall_duration', 'reference_list', 'forbidden_text', 'letter',
          'not_applicable_basis')
 
@@ -44,6 +45,7 @@ class Page:
     text: str
     generated: bool
     lines: list = field(default_factory=list)
+    enclosure: bool = False  # carries a page picture of an enclosed document
 
 
 def _norm(text):
@@ -80,7 +82,10 @@ def read_pdf(path):
             text = pdf_page.get_text()
             top = ' '.join(''.join(s['text'] for s in spans) for y, _, spans in raw if y < HEADER_LIMIT)
             generated = bool(re.search(r'technical proposal', top, re.I))
-            page = Page(index, text, generated)
+            area = pdf_page.rect.width * pdf_page.rect.height
+            enclosure = any((i['bbox'][2] - i['bbox'][0]) * (i['bbox'][3] - i['bbox'][1]) > 0.25 * area
+                            for i in pdf_page.get_image_info())
+            page = Page(index, text, generated, enclosure=enclosure)
             if generated:
                 for y, x, spans in raw:
                     if y < HEADER_LIMIT or y > FOOTER_LIMIT:
@@ -88,8 +93,10 @@ def read_pdf(path):
                     content = ' '.join(''.join(s['text'] for s in spans).split())
                     first = spans[0]
                     heading = all(_is_heading_style(span) for span in spans)
-                    page.lines.append(Line(index, y, x, content, first['size'], bool(first['flags'] & 16), heading,
-                                           _level(content, first['size']) if heading else None))
+                    # A numbered heading's number can be set in another font size: the line's size is its largest.
+                    size = max(span['size'] for span in spans) if heading else first['size']
+                    page.lines.append(Line(index, y, x, content, size, bool(first['flags'] & 16), heading,
+                                           _level(content, size) if heading else None))
             pages.append(page)
     return pages
 
@@ -108,12 +115,17 @@ def _merged_lines(pages):
         for line in page.lines:
             previous = out[-1] if out else None
             if (line.heading and previous is not None and previous.heading and previous.page == line.page
-                    and not re.match(r'^\s*\d', line.text) and abs(previous.size - line.size) < 0.5
+                    # a numbered heading ("26 Title", "27.a Title") starts anew; "2023, 2024 and 2025" continues
+                    and not re.match(r'^\s*\d+(?:\.\w{1,3})*\.?\s+[A-Za-z]', line.text)
+                    and abs(previous.size - line.size) < 0.5
                     and line.y - previous.y < previous.size * 2.2):
                 previous.text = f'{previous.text} {line.text}'
                 previous.y = line.y          # a third wrapped line is measured from the second
                 continue
             out.append(Line(**line.__dict__))
+        if page.enclosure and out and out[-1] is not None and out[-1].text != ENCLOSURE:
+            # the enclosed document is the content under the heading above it
+            out.append(Line(page.number, FOOTER_LIMIT, 0, ENCLOSURE, 0, False, False))
     return out
 
 
@@ -279,6 +291,8 @@ def check_letter(pages, signatory=(), client=''):
 
 
 _NA = re.compile(r'\bnot applicable\b|\bN/A\b', re.I)
+# The term named in quotes ("record it as “Not Applicable”") is not a statement that something does not apply.
+_NA_QUOTED = re.compile(r'["“‘\']\s*(?:not applicable|N/A)\s*["”’\']', re.I)
 _BASIS = re.compile(r'\bbasis\b|\bbecause\b|\bsince\b|\bapplies only\b|\bonly (?:for|if|where|to|when)\b|'
                     r'\bmarks?\b|\bper (?:the )?(?:RFT|tender)\b|\bas (?:stated|set out|required) in\b|\bdoes not apply\b', re.I)
 
@@ -293,7 +307,7 @@ def check_not_applicable(pages):
         for index, sentence in enumerate(sentences):
             # The basis may follow at once: "Not applicable. Basis: …".
             context = sentence + ' ' + (sentences[index + 1] if index + 1 < len(sentences) else '')
-            if _NA.search(sentence) and not _BASIS.search(context):
+            if _NA.search(_NA_QUOTED.sub(' ', sentence)) and not _BASIS.search(context):
                 failures.append(_failure('not_applicable_basis', f'"Not applicable" without its basis: "{sentence[:140]}"',
                                          [page.number]))
     return failures
@@ -307,7 +321,8 @@ def check_pdf(path, expect=None):
     failures = (check_packages(lines, expect.get('packages'), require_codes=bool(expect.get('require_package_codes')))
                 + check_empty_headings(lines)
                 + check_overall_duration(pages, expect.get('overall_duration'))
-                + check_reference_list(pages, int(expect.get('reference_list_pages') or 24))
+                + (check_reference_list(pages, int(expect.get('reference_list_pages') or 24))
+                   if expect.get('reference_list', True) else [])
                 + check_forbidden_text(pages)
                 + check_letter(pages, expect.get('signatory') or (), expect.get('client') or '')
                 + check_not_applicable(pages))

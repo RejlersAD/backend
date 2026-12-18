@@ -71,6 +71,62 @@ def source_rank(path, text=''):
     return {'tier': tier, 'number': number, 'date': date, 'label': label}
 
 
+QUERY = re.compile(r'\b(?:bidder|tenderer|supplier|contractor)(?:[’\']s)?\s+(?:query|queries|questions?|clarifications?)\b', re.I)
+REPLY = re.compile(r'\b(?:responses?|answers?|replies|reply)\b', re.I)
+
+
+def clarification_chunks(pdf):
+    """Replace dedicated Q&A pages with client answers, retaining row/page provenance.
+
+    Do not infer the answer from flattened reading order. A merged body cell can
+    start before its heading column; its physical span determines the mapping.
+    """
+    chunks, previous = [], None
+    for page in pdf:
+        text = page.get_text()
+        location = f'Page {page.number + 1}'
+        if not QUERY.search(text) or not REPLY.search(text):
+            chunks.append({'location': location, 'text': text})
+            previous = None
+            continue
+        bounds = []
+        for table in page.find_tables().tables:
+            rows = table.extract()
+            if not rows:
+                continue
+            headers = [' '.join((c or '').split()) for c in rows[0]]
+            questions = [i for i, h in enumerate(headers) if QUERY.search(h)]
+            replies = [i for i, h in enumerate(headers) if REPLY.search(h) and not re.search(
+                r'\b(?:bidder|tenderer|supplier|contractor)\b', h, re.I)]
+            if len(questions) != 1 or len(replies) != 1 or questions == replies:
+                continue
+            bounds.append(table.bbox)
+            for row in rows[1:]:
+                def cell(index):
+                    return next((i for i in range(index, -1, -1) if row[i] is not None), -1)
+
+                q, a = cell(questions[0]), cell(replies[0])
+                if min(q, a) < 0 or q == a or not (row[a] or '').strip():
+                    return []
+                serial = next((s.strip() for s in row[:min(q, a)] if s and s.strip()), '')
+                answer = ' '.join(row[a].split())
+                if not serial and min(q, a) and previous and previous['page'] == page.number:
+                    previous['text'] += ' ' + answer
+                    previous['location'] += f' to {location}'
+                    continue
+                previous = {'location': f'{location}, response {serial or len(chunks) + 1}',
+                            'page': page.number + 1, 'text': answer, 'client_answer': True}
+                chunks.append(previous)
+        if not bounds:
+            return []
+        outside = '\n'.join(block[4] for block in page.get_text('blocks')
+                            if not any(block[0] < x1 and block[2] > x0 and block[1] < y1 and block[3] > y0
+                                       for x0, y0, x1, y1 in bounds))
+        if outside.strip():
+            chunks.append({'location': location, 'text': outside})
+    return chunks if any(c.get('client_answer') for c in chunks) else []
+
+
 def sort_key(rank):
     """Sorts the highest authority first: latest bulletin, clarifications, SOW, others, RFT."""
     return (-rank['tier'], -rank['number'], tuple(-ord(ch) for ch in rank['date']))
@@ -110,6 +166,8 @@ def apply_precedence(requirements, amendments, sources):
         requirement['source_path'] = rank['path'] or requirement.get('source_file') or ''
         requirement['authority'] = rank['label']
         requirement['authority_tier'] = rank['tier']
+        if requirement.get('client_answer'):
+            requirement['authority_rank'] = {key: rank[key] for key in ('tier', 'number', 'date')}
         by_id[requirement['id']] = requirement
 
     described, findings, superseded_ids = [], [], set()
