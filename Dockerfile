@@ -25,8 +25,6 @@ WORKDIR /app
 # Install minimal system dependencies (soft-coded via ARGs)
 ARG INSTALL_OCR=true
 ARG INSTALL_PDF=true
-# Headless LibreOffice renders technical proposals (DEC-TP-001, proposal_engine).
-ARG INSTALL_LIBREOFFICE=true
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     postgresql-client \
@@ -43,10 +41,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && if [ "$INSTALL_OCR" = "true" ]; then \
          apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng; \
        fi \
-    && if [ "$INSTALL_LIBREOFFICE" = "true" ]; then \
-         apt-get install -y --no-install-recommends libreoffice-writer-nogui libreoffice-impress-nogui \
-           libreoffice-calc-nogui fonts-crosextra-carlito fonts-crosextra-caladea; \
-       fi \
+    && apt-get install -y --no-install-recommends libreoffice-writer-nogui \
+         libreoffice-impress-nogui libreoffice-calc-nogui \
+         fonts-crosextra-carlito fonts-crosextra-caladea \
+    && command -v soffice \
+    && soffice --version \
     && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
