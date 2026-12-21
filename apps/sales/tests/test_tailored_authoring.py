@@ -160,6 +160,75 @@ class LetterTests(SimpleTestCase):
 
 
 class SectionWritingTests(SimpleTestCase):
+    def test_scope_advice_is_not_printed_as_a_rejlers_commitment(self):
+        from apps.sales.tailored_authoring import package_scope_blocks
+
+        package = {'number': 1, 'title': 'Inspection', 'scope': {
+            'background': [], 'objectives': [],
+            'work': [
+                {'text': 'The CONTRACTOR shall inspect the storage tanks.', 'answers': ['R1']},
+                {'text': 'The CONTRACTOR should also survey the nearby pipe racks.', 'answers': ['R2']},
+                {'text': 'NWP shall provide access to the tank area.', 'answers': ['R3']},
+            ],
+            'interfaces': [], 'deliverables': [], 'periods': [],
+        }}
+        blocks = package_scope_blocks(package, {'client': 'NWP'}, ('work',))
+        self.assertEqual(blocks[0]['items'], ['Inspect the storage tanks'])
+        self.assertEqual(blocks[1]['text'], 'Recommendations stated in the tender:')
+        self.assertEqual(blocks[1]['items'], ['The tender recommends that Rejlers also survey the nearby pipe racks.'])
+        self.assertNotIn('NWP shall provide access', texts(blocks))
+
+    def test_methodology_is_grouped_from_tender_actions_and_excludes_client_duties(self):
+        from apps.sales.tailored_authoring import tender_method_rows
+
+        package = {'number': 4, 'title': 'Electrical upgrade', 'scope': {'work': [
+            {'text': 'The CONTRACTOR shall survey the existing switchboards.', 'answers': ['R1']},
+            {'text': 'The CONTRACTOR shall update the single-line diagrams.', 'answers': ['R2']},
+            {'text': 'The CONTRACTOR shall submit the checked drawings for review.', 'answers': ['R3']},
+            {'text': 'NWP shall provide access to the operating plant.', 'answers': ['R4']},
+        ]}}
+        rows, answers = tender_method_rows({'client': 'NWP', 'packages': [package]})
+        body = ' '.join(str(cell) for row in rows for cell in row)
+        self.assertIn('Electrical upgrade', body)
+        self.assertIn('Survey the existing switchboards', body)
+        self.assertIn('Update the single-line diagrams', body)
+        self.assertNotIn('provide access', body)
+        self.assertEqual(set(answers), {'R1', 'R2', 'R3'})
+
+    def test_deliverable_register_preserves_format_timing_and_issue_revision(self):
+        from apps.sales.tailored_authoring import package_deliverables
+
+        package = {'scope': {'deliverables': [
+            {'text': 'The CONTRACTOR shall submit the as-built drawings in native DWG and PDF format at Revision A.',
+             'answers': ['D1']},
+            {'text': 'Monthly progress report shall be issued within 5 working days.',
+             'answers': ['D2']},
+        ]}}
+        rows, answers, from_scope = package_deliverables(package, {}, {'client': 'NWP'})
+        self.assertTrue(from_scope)
+        self.assertIn('Format: native, DWG, PDF', rows[0][2])
+        self.assertIn('Revision A', rows[0][2])
+        self.assertIn('Monthly', rows[1][2])
+        self.assertIn('within 5 working days', rows[1][2])
+        self.assertEqual(answers, ['D1', 'D2'])
+
+    def test_schedule_and_qa_checks_are_linked_to_actual_deliverables(self):
+        from apps.sales.tailored_authoring import quality_blocks, schedule_blocks
+
+        method = method_for(ANALYSIS)
+        values = tender_values(ANALYSIS, FACTS)
+        values['packages'] = [{'number': 1, 'title': 'Drawings', 'scope': {'deliverables': [
+            {'text': 'The CONTRACTOR shall submit as-built drawings in native DWG and PDF.', 'answers': ['D1']},
+        ]}}]
+        schedule = next(block for block in schedule_blocks(method, values) if block.get('proposed_durations'))
+        self.assertIn('Predecessor / start trigger', schedule['columns'])
+        self.assertIn('Previous stage output:', str(schedule['rows'][1]))
+        quality = quality_blocks(method, values)
+        checks = next(block for block in quality if block.get('columns', [None])[0] == 'Tender deliverable')
+        self.assertIn('As-built drawings', str(checks['rows']))
+        self.assertIn('Check print', str(checks['rows']))
+        self.assertEqual(checks['answers'], ['D1'])
+
     def test_repeated_work_preserves_citations_and_distinct_dimensions(self):
         from apps.sales.tailored_authoring import package_scope_blocks
 
