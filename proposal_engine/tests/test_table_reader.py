@@ -1,6 +1,7 @@
 """DEC-TP-004 local table reader. Invented tables only (no tender documents or values)."""
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from proposal_engine.table_reader import available, number, quantity_table, read_quantities
@@ -69,6 +70,17 @@ def _table_pdf(path, scanned):
 
 
 class ReadQuantitiesTests(unittest.TestCase):
+    def test_valid_native_quantity_table_does_not_trigger_cell_ocr(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'table.pdf'
+            _table_pdf(path, scanned=False)
+            with mock.patch('proposal_engine.table_reader._ocr_cell',
+                            side_effect=AssertionError('OCR not expected')):
+                tables = read_quantities(path, 'table.pdf')
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0]['total'], 77)
+        self.assertFalse(tables[0]['ocr'])
+
     def test_table_with_a_text_layer(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / 'table.pdf'

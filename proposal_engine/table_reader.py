@@ -21,8 +21,8 @@ MAX_OCR_PAGES = 40          # pages per document whose tables are read with OCR
 MIN_DRAWINGS = 40           # vector paths on a page whose table text is drawn as outlines
 SCANNED_TEXT_CHARS = 40     # a page with less native text than this and an image is a scan
 OCR_DPI = 400
-QUANTITY_HEAD = re.compile(r'\bqty\b|\bquantit|\bno\.?\s+of\b|\bnumber\s+of\b', re.I)
-QUANTITY_PAGE = re.compile(r'\bqty\b|\bquantit|\bbreakdown\b|\bestimated\b', re.I)
+QUANTITY_HEAD = re.compile(r'\bqty\b|\bquantit(?:y|ies)\b|\bno\.?\s+of\b|\bnumber\s+of\b', re.I)
+QUANTITY_PAGE = re.compile(r'\bqty\b|\bquantit(?:y|ies)\b|\bbreakdown\b|\bestimated\b', re.I)
 NUMBER = re.compile(r'^\d{1,3}(?:,\d{3})+$|^\d{1,6}$')
 NOT_APPLICABLE = re.compile(r'^(?:n\s*/?\s*a|nil|-+|–)$', re.I)
 TOTAL_ROW = re.compile(r'^\s*(?:grand\s+)?total\b', re.I)
@@ -145,7 +145,18 @@ def page_tables(page, *, force_ocr=False):
     outlined = force_ocr or len(page.get_drawings()) >= MIN_DRAWINGS
     for table in page.find_tables().tables:
         native = _grid(page, table, False)
-        if outlined and any(not cell for row in native for cell in row):
+        native_quantity = quantity_table(native)
+        # Outlined text is not itself a reason to OCR every empty cell. Quantity pages commonly
+        # contain merged cells and deliberately blank columns; a valid native table already has
+        # the required values. OCR is retained for incomplete/scanned quantity tables.
+        if outlined and not force_ocr and native_quantity and native_quantity['rows']:
+            found.append(native)
+            continue
+        native_text = ' '.join(cell for row in native for cell in row)
+        incomplete_quantity = QUANTITY_HEAD.search(native_text) and any(
+            sum(number(cell) is not None for cell in row) >= 2 for row in native
+        )
+        if outlined and incomplete_quantity and any(not cell for row in native for cell in row):
             ocr = _grid(page, table, True)
             used = used or ocr != native
             native = ocr
