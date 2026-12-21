@@ -5,7 +5,9 @@ from pathlib import Path
 
 from docx import Document
 
-from proposal_engine.convert import Converter, FontNotInstalledError, requested_fonts, _soffice
+from proposal_engine.convert import (
+    Converter, FontNotInstalledError, font_fallback_findings, requested_fonts, _soffice,
+)
 
 
 def _document(path, font):
@@ -39,3 +41,23 @@ class FontLockTests(unittest.TestCase):
         self.assertTrue(Path(self.converter.to_pdf(installed)).exists())
         missing = _document(self.folder / 'read.docx', 'Radai Missing Sans')
         self.assertTrue(Path(self.converter.to_pdf(missing, check_fonts=False)).exists())
+
+
+class DraftFontFallbackTests(unittest.TestCase):
+    def test_exact_open_source_fallbacks_are_review_findings_only_when_enabled(self):
+        wanted = {'Arial', 'Calibri', 'Cambria', 'Courier', 'Symbol', 'Verdana'}
+        actual = ['LiberationSans', 'Carlito', 'Caladea', 'LiberationMono', 'OpenSymbol']
+        rejected, findings = font_fallback_findings(wanted, actual, allow=False)
+        self.assertEqual(set(rejected), set(actual))
+        self.assertEqual(findings, [])
+        rejected, findings = font_fallback_findings(wanted, actual, allow=True)
+        self.assertEqual(rejected, [])
+        self.assertTrue(any(item[0] == 'WARN' and item[1] == 'FONT_FALLBACK'
+                            and 'Calibri rendered as Carlito' in item[2] for item in findings))
+
+    def test_unknown_substitution_remains_a_blocker_even_in_draft_mode(self):
+        rejected, findings = font_fallback_findings(
+            {'Calibri'}, ['Unknown Sans'], allow=True,
+        )
+        self.assertEqual(rejected, ['Unknown Sans'])
+        self.assertEqual(findings, [])

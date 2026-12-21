@@ -1411,6 +1411,7 @@ def _render_edit(quote, job):
                                           cfg, workdir)
         facts.update(_issue_facts(cfg, workdir, job.summary.get('issue'), tailored=tailored,
                                   place=signing_placed({'signing': signing})))
+        converter.allow_open_font_fallbacks = facts.get('issue_stage') != 'final'
         if tailored and facts.get('draft_status') and facts.get('issue_stage') != 'final':
             facts['status'] = facts['draft_status']
         try:
@@ -1419,6 +1420,7 @@ def _render_edit(quote, job):
                               tender_forms=tender_forms)
         finally:
             converter.close()
+        rendered['findings'].extend(converter.font_findings())
         if issue.get('stage') == 'final' and rendered.get('missing'):
             raise ValidationError({'evidence': 'Required documents are missing. Complete the draft before finalizing.'})
         keep = Path(tempfile.mkdtemp(prefix='proposal_out_'))
@@ -2209,6 +2211,7 @@ def _generate(quote, actor, job, report, selection):
             quote.deal, [value.get('blocks') for value in render_input.values()], workdir))
         tender_forms = _tender_form_files(quote, actor, correction, cfg, workdir)
         facts.update(_issue_facts(cfg, workdir, tailored=tailored, place=signing_placed({'signing': signing})))
+        converter.allow_open_font_fallbacks = facts.get('issue_stage') != 'final'
         if tailored and facts.get('draft_status') and facts.get('issue_stage') != 'final':
             facts['status'] = facts['draft_status']   # "Rev. N Draft": the revision this draft will be issued as
         _job_progress(job, 'render_documents', 'Rendering the controlled Word and PDF proposal')
@@ -2218,6 +2221,7 @@ def _generate(quote, actor, job, report, selection):
                               tender_forms=tender_forms)
         finally:
             converter.close()
+        rendered['findings'].extend(converter.font_findings())
         findings.extend(finding(s, c, m) for s, c, m in rendered['findings'])
         # Keep the files beyond the temporary directory for storage.
         keep = Path(tempfile.mkdtemp(prefix='proposal_out_'))
