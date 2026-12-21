@@ -18,6 +18,16 @@ SLIDE_FORMATS = {'pptx', 'ppt'}
 SHEET_FORMATS = {'xlsx', 'xls'}
 RENDER_VERSION = b'4'  # bump when conversion settings change so cached renders are not reused
 
+OPEN_FONT_FALLBACKS = {
+    'arial': 'Liberation Sans',
+    'calibri': 'Carlito',
+    'cambria': 'Caladea',
+    'courier': 'Liberation Mono',
+    'couriernew': 'Liberation Mono',
+    'symbol': 'OpenSymbol',
+    'verdana': 'Liberation Sans',
+}
+
 
 class ConversionError(RuntimeError):
     pass
@@ -72,6 +82,30 @@ def substituted_fonts(source, pdf):
     return sorted(found)
 
 
+def font_fallback_findings(wanted, actual, *, allow=False):
+    """Return unapproved substitutions and review findings for approved metric fallbacks."""
+    requested = {_font_key(name): name for name in wanted}
+    approved = set()
+    findings = []
+    for requested_key, requested_name in requested.items():
+        fallback = OPEN_FONT_FALLBACKS.get(requested_key)
+        fallback_key = _font_key(fallback)
+        matches = {name for name in actual
+                   if fallback and (_font_key(name).startswith(fallback_key)
+                                    or fallback_key.startswith(_font_key(name)))}
+        if allow and fallback and matches:
+            approved.update({_font_key(name) for name in matches})
+            findings.append((
+                'WARN', 'FONT_FALLBACK',
+                f'{requested_name} rendered as {fallback}; review visual spacing before approval.',
+            ))
+    unapproved = sorted(
+        name for name in actual
+        if _font_key(name) not in approved
+    )
+    return unapproved, findings if allow else []
+
+
 def _is_text(char):
     code = ord(char) if char else 0
     return not (code < 0x21 or 0x2000 <= code <= 0x2BFF or 0xE000 <= code <= 0xF8FF or code >= 0x1F000
@@ -87,11 +121,13 @@ def _soffice():
 
 
 class Converter:
-    def __init__(self, cache_dir, backend='auto'):
+    def __init__(self, cache_dir, backend='auto', allow_open_font_fallbacks=False):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.backend = backend
         self._apps = {}
+        self.allow_open_font_fallbacks = allow_open_font_fallbacks
+        self._font_findings = []
 
     def available(self):
         if self.backend in ('auto', 'office'):
@@ -114,7 +150,7 @@ class Converter:
         if ext == 'pdf':
             return source
         backend = self.available() or 'none'
-        digest = hashlib.sha256(source.read_bytes() + bytes([update_fields]) + RENDER_VERSION
+        digest = hashlib.sha256(source.read_bytes() + bytes([update_fields, self.allow_open_font_fallbacks]) + RENDER_VERSION
                                 + backend.encode()).hexdigest()[:20]
         target = self.cache_dir / f'{digest}.pdf'
         if target.exists() and target.stat().st_size:
@@ -128,16 +164,26 @@ class Converter:
                 missing = substituted_fonts(source, outdir / f'{digest}.pdf')
                 if missing:
                     wanted = ', '.join(sorted(requested_fonts(source)))
-                    raise FontNotInstalledError(
-                        f'{source.name}: the layout needs fonts that are not installed on the render server '
-                        f'(it would print in {", ".join(missing)} instead of {wanted}). Install the fonts; '
-                        'RADAI never substitutes them.')
+                    unapproved, findings = font_fallback_findings(
+                        requested_fonts(source), missing,
+                        allow=self.allow_open_font_fallbacks,
+                    )
+                    if unapproved:
+                        raise FontNotInstalledError(
+                            f'{source.name}: the layout needs fonts that are not installed on the render server '
+                            f'(it would print in {", ".join(unapproved)} instead of {wanted}). Install the fonts; '
+                            'RADAI never substitutes unapproved fonts.')
+                    self._font_findings.extend(findings)
             os.replace(outdir / f'{digest}.pdf', target)
         else:
             raise ConversionError('No PDF converter available (install Microsoft Office or LibreOffice)')
         if not target.exists():
             raise ConversionError(f'{source.name}: converter produced no output')
         return target
+
+    def font_findings(self):
+        unique = {(severity, code, message) for severity, code, message in self._font_findings}
+        return sorted(unique)
 
     def _app(self, progid):
         if progid not in self._apps:
