@@ -118,8 +118,31 @@ class TenderAnalysisServiceTests(TestCase):
         self.assertFalse(QuoteTechnicalProposalVersion.objects.filter(quote=self.quote).exists())
         self.assertFalse(QuoteTenderScope.objects.filter(quote=self.quote).exists())
         self.assertNotIn('analysis', body['job']['summary'])   # the job status stays small
+        self.assertNotIn('catalogued_requirements', body['job']['summary'])
+        self.assertNotIn('read_sources', body['job']['summary'])
         latest = self.api.get(f'/api/v1/sales/quotes/{self.quote.pk}/workspace/jobs/latest/').json()
         self.assertIsNone(latest['job'])   # the build status ignores analysis jobs
+
+    def test_optional_table_timeout_keeps_analysis_and_reports_the_review_gap(self):
+        from apps.sales.tender_analysis import AnalysisStageTimeout
+
+        with patch('apps.sales.tender_analysis.read_tender_pdfs',
+                   side_effect=AnalysisStageTimeout('Read tender tables and forms', 420)):
+            result, body = self.analyse()
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertIn('exceeded 420 seconds', body['analysis']['table_errors'][0])
+        self.assertEqual(body['analysis']['quantity_tables'], [])
+        self.assertEqual(body['analysis']['client_forms'], {})
+        self.assertEqual(body['job']['summary']['stage'], 'analysis_complete')
+        self.assertNotIn('analysis', body['job']['summary'])
+
+    def test_job_progress_is_visible_without_exposing_the_large_analysis(self):
+        result, body = self.analyse()
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertEqual(body['job']['summary']['stage'], 'analysis_complete')
+        self.assertEqual(body['job']['summary']['message'],
+                         'Tender analysis complete; proposal writing can begin')
+        self.assertNotIn('analysis', body['job']['summary'])
 
     def test_instruction_manifest_reaches_the_planner_only_for_the_current_snapshot(self):
         order = 'Technical proposal shall follow the below order:\n1. Work schedule\n2. Quality assurance'

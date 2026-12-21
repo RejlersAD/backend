@@ -445,7 +445,7 @@ def _serialize_job(job):
         'section_key': job.section_key or None, 'attempts': job.attempts, 'error_code': job.error_code,
         'summary': {key: value for key, value in (job.summary or {}).items()
                     if key not in ('blocks', 'package_notes', 'approved_reference', 'field_values', 'analysis',
-                                   'next_build')},
+                                   'catalogued_requirements', 'precedence', 'read_sources', 'next_build')},
         'result_version': job.result_version.version if job.result_version_id else None,
         'created_at': job.created_at.isoformat(), 'updated_at': job.updated_at.isoformat(),
     }
@@ -905,6 +905,12 @@ def _finish(job, status, *, error_code='', summary=None, version=None):
     return bool(updated)
 
 
+def _job_progress(job, stage, message):
+    summary = {**(job.summary or {}), 'stage': stage, 'message': message}
+    ProposalBuildJob.objects.filter(pk=job.pk, lease_token=job.lease_token).update(summary=summary)
+    job.summary = summary
+
+
 def run_build_job(job_id):
     """Claim and execute one generation. Safe to call repeatedly (lease + idempotent uploads)."""
     job = _claim(job_id)
@@ -943,6 +949,7 @@ def run_build_job(job_id):
                 from .tender_analysis import ensure_analysis
 
                 ensure_analysis(quote, actor, job)   # analysed once per tender selection, before writing
+                _job_progress(job, 'write_sections', 'Writing source-linked proposal sections')
                 with tailored_run():
                     content, rendered = _generate(quote, actor, job, report, selection)
             else:
@@ -1011,6 +1018,7 @@ def run_build_job(job_id):
 def _run_analysis_job(job, actor):
     """A tender analysis (DEC-TP-004): stored in the job summary; no version, no folder update."""
     from proposal_engine.inputs import ProhibitedInput
+    from .tender_analysis import AnalysisStageTimeout
 
     from .proposal_workspace_service import _quote
     from .tender_analysis import run_analysis
@@ -1029,6 +1037,10 @@ def _run_analysis_job(job, actor):
     except (PermissionDenied, ValidationError) as error:
         code = 'authority_changed' if isinstance(error, PermissionDenied) else 'invalid_selection'
         _finish(job, 'failed', error_code=code)
+        return {'processed': True, 'status': 'failed'}
+    except AnalysisStageTimeout as error:
+        _finish(job, 'failed', error_code='analysis_stage_timeout',
+                summary={**(job.summary or {}), 'message': str(error), 'stage': error.stage})
         return {'processed': True, 'status': 'failed'}
     except Exception:
         logger.exception('Tender analysis %s failed; it will be retried', job.pk)
@@ -1622,11 +1634,30 @@ def _generate(quote, actor, job, report, selection):
     from .proposal_supporting_documents import ensure_defaults
 
     tailored = bool((job.summary or {}).get('tailored'))
+    analysis_job = None
+    if tailored:
+        _job_progress(job, 'prepare_build', 'Preparing proposal structure, methods and evidence')
+        from .tender_analysis import current_analysis
+
+        analysis_job = current_analysis(quote, job.source_snapshot, job.source_keys)
+        if not analysis_job:
+            from .rft_structure import RFTStructureError
+
+            raise RFTStructureError('The tender analysis has changed. Analyse the selected sources again.')
     # Tailored builds (DEC-TP-004): only the approved Company Evidence Library, never past-bid defaults.
     ensure_defaults(quote.deal, actor, library_only=tailored)
     included_partial = []
-    requirements, sources, pool, standard, precedence = _tender(quote, actor, selection, included_partial,
-                                                                standard=not tailored)
+    cached = (analysis_job.summary or {}) if tailored and analysis_job else {}
+    if cached.get('catalogued_requirements') and cached.get('read_sources') and cached.get('precedence'):
+        requirements = cached['catalogued_requirements']
+        sources = cached['read_sources']
+        precedence = cached['precedence']
+        pool = excerpt_pool(requirements, sources, config()['author']['max_excerpt_chars'])
+        standard = []
+        _job_progress(job, 'reuse_analysis', 'Reusing the completed source catalogue')
+    else:
+        requirements, sources, pool, standard, precedence = _tender(
+            quote, actor, selection, included_partial, standard=not tailored)
     latest = QuoteTechnicalProposalVersion.objects.filter(quote=quote).order_by('-version').first()
     prior_meta = (latest.content.get('build_meta') or {}) if latest else {}
     correction = (job.summary or {}).get('rft_correction') or prior_meta.get('rft_correction')
@@ -1653,11 +1684,6 @@ def _generate(quote, actor, job, report, selection):
         cfg['author']['mode'] = 'deterministic'   # no AI for this build
     if tailored:
         from .tailored_authoring import new_state, tailored_letter
-        from .tender_analysis import current_analysis
-
-        analysis_job = current_analysis(quote, job.source_snapshot, job.source_keys)
-        if not analysis_job:
-            raise RFTStructureError('The tender analysis has changed. Analyse the selected sources again.')
         tailored_analysis = analysis_job.summary['analysis']
         cfg['letter']['paragraphs'] = tailored_letter(tailored_analysis, cfg.get('company'), cfg.get('sections'))
         tailored_state = new_state()   # one upload request per document; library placements
@@ -1740,6 +1766,7 @@ def _generate(quote, actor, job, report, selection):
         # Each package read from its own scope document: the scope and deliverables writers use it.
         facts['_tailored_packages'] = tailored_packages(sources, tailored_analysis, facts,
                                                         register=facts['_governing_packages'])
+        _job_progress(job, 'write_sections', f'Writing {len(cfg["sections"])} proposal section(s)')
     prior = {s['key']: s for s in (latest.content.get('sections') or [])} if (
         targets and latest and latest.content.get('template_version') == TEMPLATE_VERSION) else {}
     # Reviewer titles, generated-page overrides and header/footer survive every regeneration.
@@ -2127,6 +2154,7 @@ def _generate(quote, actor, job, report, selection):
         facts.update(_issue_facts(cfg, workdir, tailored=tailored, place=signing_placed({'signing': signing})))
         if tailored and facts.get('draft_status') and facts.get('issue_stage') != 'final':
             facts['status'] = facts['draft_status']   # "Rev. N Draft": the revision this draft will be issued as
+        _job_progress(job, 'render_documents', 'Rendering the controlled Word and PDF proposal')
         try:
             rendered = render(cfg, facts, render_input, requirements, traceability, converter, workdir,
                               attachments=attachments, layout=layout, evidence_manifest=evidence_manifest,
