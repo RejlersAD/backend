@@ -11,6 +11,8 @@ are never a source of structure or text. One framework-independent core, two ent
 
 Sales scope drafting combines repeated actions while retaining their requirement references.
 Differences in decimal quantities, symbols and drawing identifiers remain separate for review.
+The tailored writer groups tender actions into an execution flow, keeps deliverable formats and timing,
+adds predecessor controls to proposed schedules and links output-specific QA checks to source requirements.
 
 Sales checks values against the cited clause and page. Later bulletins take precedence; conflicting
 or unverified single values stay open for review. A draft may contain `Upload Document` pages.

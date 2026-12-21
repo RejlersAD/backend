@@ -502,6 +502,10 @@ def _proposal_terms(value, company):
         value = re.sub(rf'\b{re.escape(company)}([’\'])s\b', lambda m: company + m[1], value)
     value = re.sub(r'\blist of personals? (?:that|who) requires? (?=read and write access\b)',
                    'list of personnel who require ', value, flags=re.I)
+    value = re.sub(r'\b(?:the )?ability to leverage group-wide synergies\b',
+                   'group-wide standardization and coordination', value, flags=re.I)
+    value = re.sub(r'\bby leveraging\b', 'using', value, flags=re.I)
+    value = re.sub(r'\bleveraging\b', 'using', value, flags=re.I)
     return re.sub(r'\bshall\b', 'will', value)
 
 
