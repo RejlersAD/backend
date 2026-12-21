@@ -245,7 +245,7 @@ def submit_enquiry(request):
             'partnership': 'Partnership',
             'legal': 'Legal',
             'hr': 'HR',
-            'talent_requisition': 'Talent Requisition',
+            'talent_requisition': 'Man Power Request',
             'it_request': 'IT Request',
             'finance_request': 'Finance Request',
             'procurement': 'Procurement',
@@ -555,7 +555,8 @@ def _serialize_enquiry(e: Enquiry, *, detail=False, include_internal=False) -> d
         'message':     e.message,
         'service':     e.service,
         'inquiry_type': e.inquiry_type,
-        'inquiry_type_label': e.get_inquiry_type_display(),
+        # Shown to people as "Man Power Request"; the stored type stays talent_requisition.
+        'inquiry_type_label': 'Man Power Request' if e.inquiry_type == 'talent_requisition' else e.get_inquiry_type_display(),
         'department': e.department,
         'urgency':     e.urgency,
         'status':      e.status,

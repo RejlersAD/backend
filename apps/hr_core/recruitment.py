@@ -6,15 +6,29 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.exceptions import ValidationError
 
-from .governance import audit, is_hr
-from .models import HRAuditEvent, RecruitmentCandidate, RecruitmentOpening, RecruitmentFormSubmission, RecruitmentFormAttachment
+from .governance import audit, is_hr, role_codes
+from .models import (HRAuditEvent, RecruitmentApplicationLink, RecruitmentCandidate, RecruitmentFormAttachment,
+                     RecruitmentFormInvitation, RecruitmentFormSubmission, RecruitmentOpening)
+
+# Deleting is narrower than editing: Super Admin, HR Manager and HR Admin only.
+# The module route guard additionally requires the hr_management.delete grant.
+RECRUITMENT_DELETE_ROLES = {'super_admin', 'hr_manager', 'hr_admin'}
+
+
+def can_delete_recruitment(user):
+    return bool(user and user.is_authenticated and (user.is_superuser or role_codes(user) & RECRUITMENT_DELETE_ROLES))
 
 
 class RecruitmentHRPermission(BasePermission):
     message = 'Only authorized HR administrators can access recruitment records.'
 
     def has_permission(self, request, view):
-        return is_hr(request.user)
+        if not is_hr(request.user):
+            return False
+        if getattr(view, 'action', None) == 'destroy' and not can_delete_recruitment(request.user):
+            self.message = 'Only Super Admin, HR Manager or HR Admin can delete recruitment records.'
+            return False
+        return True
 
 
 class RecruitmentPagination(PageNumberPagination):
@@ -92,11 +106,11 @@ class CandidateSerializer(serializers.ModelSerializer):
 
 class RegisterViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
                       mixins.RetrieveModelMixin, mixins.UpdateModelMixin,
-                      viewsets.GenericViewSet):
+                      mixins.DestroyModelMixin, viewsets.GenericViewSet):
     permission_classes = [IsAuthenticated, RecruitmentHRPermission]
     pagination_class = RecruitmentPagination
     filter_backends = [filters.SearchFilter]
-    http_method_names = ['get', 'post', 'patch', 'head', 'options']
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
 
     @transaction.atomic
     def perform_create(self, serializer):
@@ -125,8 +139,48 @@ class RecruitmentCandidateViewSet(RegisterViewSet):
     serializer_class = CandidateSerializer
     search_fields = ['name', 'email', 'position', 'department']
 
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        """Erase the candidate with their online forms, CV and photo (agreed: permanent)."""
+        candidate = RecruitmentCandidate.objects.select_for_update().get(pk=instance.pk)
+        invitations = RecruitmentFormInvitation.objects.filter(candidate=candidate)
+        if invitations.filter(kind='pre_onboarding', state='verified').exists():
+            # Verified pre-onboarding data is the hand-off into employee onboarding.
+            raise ValidationError({'detail': 'This candidate\'s pre-onboarding form has been verified and handed '
+                                             'to onboarding, so the record cannot be deleted.'})
+        counts = {'forms': invitations.count(),
+                  'documents': RecruitmentFormAttachment.objects.filter(invitation__in=invitations).count()}
+        reference = f'CAN-{candidate.pk:04d}'
+        pk = candidate.pk
+        RecruitmentFormSubmission.objects.filter(invitation__in=invitations).delete()
+        RecruitmentFormAttachment.objects.filter(invitation__in=invitations).delete()
+        invitations.delete()
+        candidate.delete()
+        # No personal details in the audit trail: reference and counts only.
+        audit(actor=self.request.user, action='recruitment.deleted', object_type='recruitment_candidate',
+              object_id=pk, request=self.request,
+              metadata={'label': 'Candidate deleted', 'reference': reference, **counts})
+
 
 class RecruitmentOpeningViewSet(RegisterViewSet):
     queryset = RecruitmentOpening.objects.all().order_by('title', 'pk')
     serializer_class = OpeningSerializer
     search_fields = ['title', 'department']
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        opening = RecruitmentOpening.objects.select_for_update().get(pk=instance.pk)
+        if opening.requisition_id or opening.source == 'requisition':
+            raise ValidationError({'detail': 'This position was created by an approved man power request, so it '
+                                             'is kept with the approval history. Close it instead.'})
+        if opening.source != 'manual':
+            raise ValidationError({'detail': 'Website positions come back on the next sync. Close the position '
+                                             'instead, or remove it from the careers website.'})
+        if (RecruitmentApplicationLink.objects.filter(opening=opening).exists()
+                or RecruitmentFormInvitation.objects.filter(opening=opening).exists()):
+            raise ValidationError({'detail': 'Candidates have applied to this position or have an application link '
+                                             'for it. Close it instead.'})
+        pk, title = opening.pk, opening.title
+        opening.delete()
+        audit(actor=self.request.user, action='recruitment.deleted', object_type='recruitment_opening',
+              object_id=pk, request=self.request, metadata={'label': 'Opening deleted', 'title': title})

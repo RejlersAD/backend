@@ -142,7 +142,7 @@ def _notify_requisition_stage_assignment(enquiry, *, sender=None):
     _notify(
         recipient, sender=sender,
         title=f'Approval required: {enquiry.reference}',
-        message=f'Talent requisition "{enquiry.subject}" awaits your approval ({label}).',
+        message=f'Man power request "{enquiry.subject}" awaits your approval ({label}).',
         action_url=f'/requisition-approvals/{enquiry.pk}', priority='HIGH',
         metadata={
             'enquiry_id': enquiry.pk, 'department': enquiry.department,
@@ -235,7 +235,7 @@ def decide_requisition_stage(enquiry, *, actor, decision, comment='', allow_over
         _notify(
             enquiry.requester, sender=actor,
             title=f'Requisition {decision}: {enquiry.reference}',
-            message=(f'{stage["label"]} {stage_word} your talent requisition "{enquiry.subject}".'
+            message=(f'{stage["label"]} {stage_word} your man power request "{enquiry.subject}".'
                      + (f' Comments: {stage["comment"]}' if stage['comment'] else '')
                      + (' It is now an open position in Talent Acquisition.' if opening else '')),
             action_url=f'/my-enquiries/{enquiry.pk}',
