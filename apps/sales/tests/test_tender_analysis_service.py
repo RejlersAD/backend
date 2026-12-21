@@ -3,7 +3,7 @@
 Real authorization, jobs and audit; replaced boundaries are the analysed tender selection (invented
 tender text, never a client document) and the AI provider (which must never be called).
 """
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,12 +12,15 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.urls import include, path
+from django.utils import timezone
 from rest_framework.routers import DefaultRouter
 from rest_framework.test import APIClient
 
 from apps.rbac.route_guard import secure_module_endpoints
 from apps.sales.models import Client, Deal, ProposalBuildJob, Quote, QuoteTechnicalProposalVersion, QuoteTenderScope
-from apps.sales.proposal_engine_service import _proposal_structure, run_build_job
+from apps.sales.proposal_engine_service import (
+    _dispatch, _proposal_structure, _serialize_job, job_status, run_build_job,
+)
 from apps.sales.views import QuoteViewSet
 from proposal_engine.precedence import apply_precedence
 
@@ -143,6 +146,33 @@ class TenderAnalysisServiceTests(TestCase):
         self.assertEqual(body['job']['summary']['message'],
                          'Tender analysis complete; proposal writing can begin')
         self.assertNotIn('analysis', body['job']['summary'])
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_status_poll_retries_a_queued_job_without_waiting_for_beat(self):
+        job = ProposalBuildJob.objects.create(
+            quote=self.quote, requested_by=self.actor, status='queued',
+            summary={'dispatch_attempt_at': (timezone.now() - timedelta(seconds=31)).isoformat()},
+        )
+        with patch('apps.sales.proposal_engine_service.proposal_task') as task:
+            returned = job_status(self.actor, self.quote.pk, job.pk)
+        task.return_value.delay.assert_called_once_with(str(job.pk))
+        self.assertEqual(returned['summary']['stage'], 'queued_for_worker')
+        self.assertNotIn('dispatch_attempt_at', returned['summary'])
+
+    def test_dispatch_failure_is_visible_and_keeps_the_durable_job_retryable(self):
+        job = ProposalBuildJob.objects.create(
+            quote=self.quote, requested_by=self.actor, status='queued',
+        )
+        with patch('apps.sales.proposal_engine_service.proposal_task') as task:
+            task.return_value.delay.side_effect = RuntimeError('synthetic broker unavailable')
+            self.assertFalse(_dispatch(job.pk))
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'queued')
+        self.assertEqual(job.summary['stage'], 'dispatch_retry')
+        self.assertEqual(job.summary['message'], 'Worker queue unavailable; retrying automatically')
+        visible = _serialize_job(job)['summary']
+        self.assertNotIn('dispatch_attempt_at', visible)
+        self.assertNotIn('dispatch_error', visible)
 
     def test_instruction_manifest_reaches_the_planner_only_for_the_current_snapshot(self):
         order = 'Technical proposal shall follow the below order:\n1. Work schedule\n2. Quality assurance'
