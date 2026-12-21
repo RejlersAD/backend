@@ -682,8 +682,13 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
         if texts:
             blocks.append(_answering(_bullets(f"The work is to achieve the following for {client}:", texts), answers))
     if 'work' in subjects:
+        advisory = re.compile(
+            r'^(?:the )?(?:contractor|consultant|supplier|vendor|bidder)\s+(?:should|may)\b', re.I)
+
         def work_action(text):
             if re.match(rf'^(?:\d+\)\s*)?(?:the )?{re.escape(client)}\s+(?:will|shall|must)\b', text, re.I):
+                return ''
+            if advisory.match(text):
                 return ''
             if re.match(r'^these services (?:shall|will) include\b.*\bfollowing:', text, re.I):
                 text = text.split(':', 1)[1].strip()
@@ -700,6 +705,11 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
         texts, answers = _scope_items(package, 'work', work_action)
         if texts:
             blocks.append(_answering(_bullets('Rejlers will:', texts), answers))
+        recommendations, recommendation_answers = _scope_items(
+            package, 'work', lambda text: as_statement(text, client) if advisory.match(text) else '')
+        if recommendations:
+            blocks.append(_answering(_bullets('Recommendations stated in the tender:', recommendations),
+                                     recommendation_answers))
     if 'interfaces' in subjects:
         texts, answers = _scope_items(package, 'interfaces', lambda t: as_statement(t, client).rstrip('.:'))
         texts = [t for t in texts if not re.search(r'\b(?:following|as\s+follows|below)\b', t, re.I) or len(t) > 60]
@@ -812,6 +822,61 @@ def overview_blocks(method, v):
             _table(['Step', 'Activity', 'Output'], steps)]
 
 
+STAGE_PATTERNS = (
+    ('Inputs and planning', re.compile(r'\b(?:survey|collect|gather|review.*(?:data|information)|inspect|verify|'
+                                       r'kick[- ]off|input|basis)\b', re.I)),
+    ('Engineering and preparation', re.compile(r'\b(?:design|develop|prepare|draft|model|calculate|analyse|analyze|'
+                                                r'update|convert|draw|study|assess)\b', re.I)),
+    ('Checks and assurance', re.compile(r'\b(?:check|review|approve|validate|audit|quality|test)\b', re.I)),
+    ('Issue and close-out', re.compile(r'\b(?:submit|issue|deliver|transfer|hand ?over|close[- ]?out|upload)\b', re.I)),
+)
+
+
+def _source_actions(v):
+    from proposal_engine.scope_reader import as_commitment
+
+    actions = []
+    for package in v.get('packages') or []:
+        for item in (package.get('scope') or {}).get('work') or []:
+            if re.match(rf'^(?:\d+\)\s*)?(?:the )?{re.escape(v["client"])}\s+(?:will|shall|must)\b',
+                        item['text'], re.I) or re.search(
+                            r'\b(?:optional|if requested|as requested|may be requested)\b', item['text'], re.I) or re.match(
+                                r'^(?:the )?(?:contractor|consultant|supplier|vendor|bidder)\s+(?:should|may)\b',
+                                item['text'], re.I):
+                continue
+            text = as_commitment(item['text'], v['client'])
+            if text:
+                actions.append((text, item.get('answers') or [], package))
+    return actions
+
+
+def tender_method_rows(v):
+    """Stages and controls grounded in the work statements actually read from the tender."""
+    grouped = {name: [] for name, _ in STAGE_PATTERNS}
+    answers = []
+    for text, refs, package in _source_actions(v):
+        stages = [name for name, pattern in STAGE_PATTERNS if pattern.search(text)]
+        for name in stages or ['Engineering and preparation']:
+            existing = next((row for row in grouped[name] if row[0] == text), None)
+            if existing is None:
+                grouped[name].append((text, package))
+        answers.extend(refs)
+    controls = {
+        'Inputs and planning': 'Confirm the available inputs, information gaps, interfaces and acceptance basis before work starts.',
+        'Engineering and preparation': 'Develop the listed activities from the agreed inputs and maintain the current work record.',
+        'Checks and assurance': 'Record the applicable checks, resolve comments and retain the review evidence for each issue.',
+        'Issue and close-out': 'Issue the required outputs in the stated format and close the associated comments and registers.',
+    }
+    rows = []
+    for name, _ in STAGE_PATTERNS:
+        if not grouped[name]:
+            continue
+        scopes = list(dict.fromkeys((package.get('title') or f"Scope {package['number']}") for _, package in grouped[name]))
+        actions = '; '.join(text.rstrip('.') for text, _ in grouped[name])
+        rows.append([name, f"{actions}.", controls[name], ', '.join(scopes)])
+    return rows, list(dict.fromkeys(answers))
+
+
 def engineering_blocks(method, v):
     blocks = [_h('Discipline activities'), _table(['Discipline', 'Activities'], _rows(method['disciplines'], v))] \
         if method.get('disciplines') else []
@@ -847,8 +912,13 @@ def _package_name(package, numbered=True):
 def execution_blocks(method, v):
     steps = [[step, _fill(activity, v), _fill(output, v)] for step, activity, output in method['steps']]
     blocks = [_h('Execution methodology'), _p(_fill(method['purpose'], v)),
-              _p(f"The work is carried out at {v['sites']} and in the Rejlers office, and is released through {v['work_order']}."),
-              _h('Work breakdown and workflow'), _table(['Step', 'Activity', 'Output'], steps)]
+              _p(f"The work is carried out at {v['sites']} and in the Rejlers office, and is released through {v['work_order']}.")]
+    rows, answers = tender_method_rows(v)
+    if rows:
+        blocks += [_h('Tender-specific work breakdown'),
+                   _answering(_table(['Stage', 'Tender activity', 'Control and review point', 'Applicable scope'],
+                                     rows), answers)]
+    blocks += [_h('Work breakdown and workflow'), _table(['Step', 'Activity', 'Output'], steps)]
     if method.get('disciplines'):
         blocks += [_h('Discipline activities'), _table(['Discipline', 'Activities'], _rows(method['disciplines'], v))]
     for control in v.get('clarifications', {}).values():
@@ -1173,12 +1243,16 @@ def schedule_blocks(method, v):
             return '[Insert duration]'
         return 'Throughout the contract' if not durations[index] else f'{durations[index]} working days'
 
-    rows = [[step, period(i), _fill(output, v)] for i, (step, _, output) in enumerate(method['steps'])]
+    rows = []
+    for index, (step, _, output) in enumerate(method['steps']):
+        trigger = ('Agreed work-order start and available inputs' if not index
+                   else 'Previous stage output: ' + _fill(method['steps'][index - 1][2], v))
+        rows.append([step, period(index), trigger, _fill(output, v)])
     packages = [p for p in v.get('packages') or [] if p.get('duration')]
     blocks = [_h('Schedule and proposed durations'),
               _p(f"The overall duration of the contract is {v['duration']}. Rejlers plans each work order separately, "
                  f"from the work order date to the final issue.")]
-    if len(packages) > 1:
+    if packages:
         blocks.append(_table(['Scope', 'Duration stated in the tender'],
                              [[_package_name(p), p['duration']] for p in packages]))
     # The step durations are proposed durations: the review screen marks them for approval (§14);
@@ -1189,7 +1263,8 @@ def schedule_blocks(method, v):
            f"included in the durations below."),
         _p('The durations below are for one work order of average size and complexity. They are confirmed for each '
            'work order at kick-off, once its scope and quantities are known; steps can overlap where the work allows.'),
-        {**_table(['Activity (per work order)', 'Proposed duration', 'Milestone / output'], rows), 'proposed_durations': True},
+        {**_table(['Activity (per work order)', 'Proposed duration', 'Predecessor / start trigger',
+                   'Milestone / output'], rows), 'proposed_durations': True},
         *([_p(f"Quantities: {v['quantities']}.")] if method.get('quantity_unit') else [])]
 
 
@@ -1202,6 +1277,10 @@ def quality_blocks(method, v):
     drafting = [name for name in v['client_standards'] if not re.search(r'safety|hse', name, re.I)]
     if drafting:
         blocks.append(_bullets(f"The checks apply the {v['client']} documents enclosed in the tender:", drafting))
+    rows, answers = deliverable_check_rows(v)
+    if rows:
+        blocks.append(_answering(_table(['Tender deliverable', 'Project-specific check', 'Review evidence'], rows),
+                                 answers))
     blocks += _duties(v, 'qa_system', 'task_quality', 'accuracy', 'scales', 'verification', 'approval',
                       'quality_records', 'audit')
     return blocks + review_blocks(method, v)
@@ -1219,22 +1298,89 @@ def hse_blocks(method, v):
     return blocks + _duties(v, 'advance_access')
 
 
+DELIVERABLE_FORMAT = re.compile(
+    r'\b(?:native|editable|PDF|DWG|AutoCAD|Excel|Word|Access|TIFF|hard[- ]copy|printed|model|BOM)\b',
+    re.I,
+)
+DELIVERABLE_TIMING = re.compile(
+    r'\b(?:daily|weekly|monthly|quarterly|annually|within\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)'
+    r'\s+(?:working|calendar)?\s*(?:days?|weeks?|months?)|before\s+[^,.;]+|after\s+[^,.;]+|'
+    r'at\s+Rev(?:ision)?\.?\s*[A-Z0-9]+|at\s+(?:kick[- ]off|close[- ]out))\b',
+    re.I,
+)
+
+
+def deliverable_remarks(text, name):
+    """Keep tender timing, formats and issue conditions beside the deliverable name."""
+    pieces = []
+    formats = list(dict.fromkeys(value.upper() if value.casefold() in {'pdf', 'dwg', 'bom'} else value
+                                 for value in DELIVERABLE_FORMAT.findall(text)))
+    timing = list(dict.fromkeys(' '.join(match.group(0).split()) for match in DELIVERABLE_TIMING.finditer(text)))
+    if formats:
+        pieces.append('Format: ' + ', '.join(formats))
+    if timing:
+        pieces.append('Timing / issue: ' + '; '.join(timing))
+    remainder = text.replace(name, '', 1)
+    if not formats and not timing and re.search(r'\b(?:as built|for approval|for review|with all|including)\b',
+                                                remainder, re.I):
+        pieces.append(' '.join(remainder.split())[:180])
+    return '; '.join(pieces) or 'As required by the tender'
+
+
+def deliverable_rows(v):
+    rows, answers = [], []
+    for package in v.get('packages') or []:
+        for item in (package.get('scope') or {}).get('deliverables') or []:
+            from proposal_engine.scope_reader import deliverable_name
+
+            name = re.sub(r'\b(?:COMPANY|OWNER|EMPLOYER)\b', v['client'], deliverable_name(item['text']))
+            if name and not any(row[1].casefold() == name.casefold() for row in rows):
+                rows.append([str(len(rows) + 1) + '.', name, deliverable_remarks(item['text'], name)])
+            answers.extend(item.get('answers') or [])
+    return rows, list(dict.fromkeys(answers))
+
+
+def _deliverable_check(name):
+    text = name.casefold()
+    if re.search(r'\b(?:drawings?|models?|isometrics?|p&id|layouts?|diagrams?)\b', text):
+        return ('Check the tender basis, current mark-up, cross-references, revision and applicable client standard; '
+                'compare native and issued formats.'), 'Check print, source/mark-up reference and issue record'
+    if re.search(r'\b(?:calculations?|simulations?|analys[ei]s|stud(?:y|ies)|assessments?)\b', text):
+        return ('Verify inputs, units, assumptions and results; record an independent technical check against the '
+                'acceptance basis.'), 'Calculation/study check sheet and independent review'
+    if re.search(r'\b(?:schedules?|registers?|index(?:es)?|lists?|logs?)\b', text):
+        return ('Reconcile identifiers, status, dates, dependencies, revisions and outstanding actions with the source '
+                'records.'), 'Controlled register and reconciliation review'
+    if re.search(r'\b(?:reports?|plans?|procedures?|specifications?|data\s*sheets?)\b', text):
+        return ('Trace every applicable requirement, stated source, conclusion and action into the final document; '
+                'complete editorial and technical review.'), 'Requirement trace, document review and approved issue'
+    return ('Check completeness, format, source basis and current revision against the tender requirement.',
+            'Controlled checklist and issue record')
+
+
+def deliverable_check_rows(v):
+    rows, answers = deliverable_rows(v)
+    return [[name, *_deliverable_check(name)] for _, name, _ in rows], answers
+
+
 def package_deliverables(package, method, v):
     """(rows, answers, from_scope) of one package: the deliverables its own scope document lists;
     none listed there: the method library's deliverables for the work type, marked for approval."""
     from proposal_engine.scope_reader import deliverable_name
 
-    names, answers = [], []
+    names, answers, remarks = [], [], {}
     for item in (package.get('scope') or {}).get('deliverables') or []:
         name = re.sub(r'\b(?:COMPANY|OWNER|EMPLOYER)\b', v['client'], deliverable_name(item['text']))
         if name and name.casefold() not in {n.casefold() for n in names}:
             names.append(name)
+            remarks[name.casefold()] = deliverable_remarks(item['text'], name)
         if name:
             answers += item.get('answers') or []
     if 'monthly progress report' in {n.casefold() for n in names}:
         names = [n for n in names if n.casefold() != 'monthly reports']
     if names:
-        return [[f'{n}.', name, ''] for n, name in enumerate(names, 1)], list(dict.fromkeys(answers)), True
+        return [[f'{n}.', name, remarks.get(name.casefold(), 'As required by the tender')]
+                for n, name in enumerate(names, 1)], list(dict.fromkeys(answers)), True
     return [[f'{n}.', _fill(item, v), ''] for n, item in enumerate(method['deliverables'], 1)], [], False
 
 
