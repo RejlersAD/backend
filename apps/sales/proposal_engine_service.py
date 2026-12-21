@@ -39,6 +39,7 @@ ANALYSIS_LEASE_SECONDS = 3900   # above the analysis task's time limit (tasks.an
 MAX_ATTEMPTS = 3
 OUTPUT_FOLDER = 'proposal'
 GENERATED_OUTPUT_NAME = re.compile(r'^.+ Technical Proposal\.pdf$')
+DISPATCH_RETRY_SECONDS = 30
 
 
 def is_generated_output(folder_key, name, upload=None):
@@ -445,7 +446,8 @@ def _serialize_job(job):
         'section_key': job.section_key or None, 'attempts': job.attempts, 'error_code': job.error_code,
         'summary': {key: value for key, value in (job.summary or {}).items()
                     if key not in ('blocks', 'package_notes', 'approved_reference', 'field_values', 'analysis',
-                                   'catalogued_requirements', 'precedence', 'read_sources', 'next_build')},
+                                   'catalogued_requirements', 'precedence', 'read_sources', 'next_build',
+                                   'dispatch_attempt_at', 'dispatch_error')},
         'result_version': job.result_version.version if job.result_version_id else None,
         'created_at': job.created_at.isoformat(), 'updated_at': job.updated_at.isoformat(),
     }
@@ -834,10 +836,61 @@ def proposal_task(job_id):
 
 
 def _dispatch(job_id):
+    now = timezone.now()
+    with transaction.atomic():
+        job = ProposalBuildJob.objects.select_for_update().filter(
+            pk=job_id, status='queued', lease_until__isnull=True).first()
+        if job is None:
+            return False
+        summary = dict(job.summary or {})
+        previous = summary.get('dispatch_attempt_at')
+        try:
+            previous = timezone.datetime.fromisoformat(str(previous))
+        except (TypeError, ValueError):
+            previous = None
+        if previous is not None and previous.tzinfo is None:
+            previous = timezone.make_aware(previous)
+        if previous is not None and (now - previous).total_seconds() < DISPATCH_RETRY_SECONDS:
+            return False
+        summary.update({
+            'dispatch_attempt_at': now.isoformat(),
+            'stage': 'dispatching',
+            'message': 'Sending the proposal job to the worker queue',
+        })
+        summary.pop('dispatch_error', None)
+        job.summary = summary
+        job.save(update_fields=['summary', 'updated_at'])
     try:
         proposal_task(job_id).delay(str(job_id))
-    except Exception:
-        pass  # the durable row stays due; the Beat dispatcher retries
+    except Exception as error:
+        logger.warning(
+            'Proposal job %s could not be dispatched (%s); the durable job remains retryable.',
+            job_id, type(error).__name__,
+        )
+        with transaction.atomic():
+            retry = ProposalBuildJob.objects.select_for_update().filter(
+                pk=job_id, status='queued', lease_until__isnull=True).first()
+            if retry is not None:
+                retry.summary = {
+                    **(retry.summary or {}),
+                    'dispatch_error': type(error).__name__,
+                    'stage': 'dispatch_retry',
+                    'message': 'Worker queue unavailable; retrying automatically',
+                }
+                retry.save(update_fields=['summary', 'updated_at'])
+        return False
+    with transaction.atomic():
+        dispatched = ProposalBuildJob.objects.select_for_update().filter(
+            pk=job_id, status='queued', lease_until__isnull=True).first()
+        if dispatched is not None:
+            dispatched.summary = {
+                **(dispatched.summary or {}),
+                'stage': 'queued_for_worker',
+                'message': 'Waiting for the proposal worker',
+            }
+            dispatched.summary.pop('dispatch_error', None)
+            dispatched.save(update_fields=['summary', 'updated_at'])
+    return True
 
 
 def job_status(actor, quote_id, job_id):
@@ -853,6 +906,10 @@ def job_status(actor, quote_id, job_id):
     following = (job.summary or {}).get('next_build_job')
     if job.status == 'succeeded' and following:
         job = ProposalBuildJob.objects.select_related('result_version').filter(pk=following, quote=quote).first() or job
+    if (job.status == 'queued' and job.lease_until is None
+            and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)):
+        _dispatch(job.pk)
+        job.refresh_from_db()
     return _serialize_job(job)
 
 
