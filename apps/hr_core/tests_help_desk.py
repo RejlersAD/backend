@@ -195,7 +195,8 @@ class HRHelpDeskTests(HelpDeskTestCase):
         response = self.api(self.hr).patch(f'{DESK}{enquiry.pk}/', {'assigned_to': self.head.pk}, format='json')
         self.assertEqual(response.status_code, 400)
         response = self.api(self.admin).patch(f'{GENERAL}{enquiry.pk}/', {'assigned_to': self.head.pk}, format='json')
-        self.assertIn(response.status_code, (400, 403))
+        # HR enquiries are not in the general queue at all, even for a Super Admin.
+        self.assertIn(response.status_code, (400, 403, 404))
         enquiry.refresh_from_db()
         self.assertIsNone(enquiry.assigned_to)
 

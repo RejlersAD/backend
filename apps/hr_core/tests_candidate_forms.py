@@ -130,23 +130,15 @@ class CandidateFormsTests(TestCase):
         self.assertEqual(self.public.post(self.access, {'token': third['token']}, format='json').status_code, 403)
         self.assertEqual(self.public.post(self.access, {'token': 'x' * 43}, format='json').status_code, 403)
 
-    def test_pre_onboarding_requires_suitable_interview_and_email_code(self):
+    def test_pre_onboarding_requires_suitable_interview_and_opens_without_a_code(self):
         denied = self.hr_client.post(self.url, {'candidate': self.candidate.pk, 'opening': self.opening.pk, 'kind': 'pre_onboarding'}, format='json')
         self.assertEqual(denied.status_code, 400)
         self.candidate.interview_outcome = 'suitable'; self.candidate.save()
         invitation = self.invite('pre_onboarding')
-        result = self.public.post(self.access, {'token': invitation['token']}, format='json')
-        self.assertTrue(result.data['verification_required'])
-        self.assertNotIn('session', result.data)
-        with patch('apps.hr_core.recruitment_forms.secrets.randbelow', return_value=123456):
-            sent = self.public.post(self.access, {'token': invitation['token'], 'send_code': True}, format='json')
-        self.assertEqual(sent.status_code, 200, sent.data)
-        self.assertIn('123456', mail.outbox[0].body)
-        bad = self.public.post(self.access, {'token': invitation['token'], 'code': '000000'}, format='json')
-        self.assertEqual(bad.status_code, 403)
-        self.assertEqual(RecruitmentFormInvitation.objects.get(pk=invitation['id']).otp_attempts, 1)
-        verified = self.public.post(self.access, {'token': invitation['token'], 'code': '123456'}, format='json')
+        # The private link opens the form directly; no emailed code.
+        verified = self.public.post(self.access, {'token': invitation['token']}, format='json')
         self.assertEqual(verified.status_code, 200, verified.data)
+        self.assertEqual(len(getattr(mail, 'outbox', [])), 0)
         self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {verified.data['session']}")
         form = self.public.get(self.session_url)
         self.assertEqual(form.data['kind'], 'pre_onboarding')
@@ -197,6 +189,26 @@ class CandidateFormsTests(TestCase):
             self.assertIn(self.public.get(url).status_code, (401, 403))
             self.assertIn(self.public.get(f"{self.url}{invitation['id']}/review/").status_code, (401, 403))
 
+    def pre_onboarding_data(self, email='candidate@example.test'):
+        return {'identity': {'first_name': 'Test', 'family_name': 'Candidate', 'birth_date': '1990-01-01', 'nationality': 'Indian'},
+                'contact': {'phone': '+91 1234567890', 'email': email},
+                'emergency': {'name': 'Emergency', 'phone': '+91 2222222222', 'relationship': 'Sibling'},
+                'beneficiary': {'candidate_name': 'Test Candidate', 'beneficiary_name': 'Family Member', 'beneficiary_relationship': 'Sibling', 'typed_name': 'Test Candidate', 'date': '2026-10-22', 'accepted': True}}
+
+    def test_pre_onboarding_email_is_recorded_like_any_other_field(self):
+        self.candidate.interview_outcome = 'suitable'; self.candidate.save()
+        invitation = self.invite('pre_onboarding')
+        self.hr_client.post(f"{self.url}{invitation['id']}/command/", {'action': 'send', 'token': invitation['token']}, format='json')
+        opened = self.public.post(self.access, {'token': invitation['token'], 'send_code': True}, format='json')
+        self.assertIn('session', opened.data)
+        self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {opened.data['session']}")
+        self.assertEqual(self.public.post(self.session_url, {'action': 'send_code', 'email': 'x@example.test'}, format='json').status_code, 400)
+        submitted = self.public.post(self.session_url, {'action': 'submit', 'revision': 0, 'data': self.pre_onboarding_data('personal@example.test')}, format='json')
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        stored = RecruitmentFormSubmission.objects.get(invitation_id=invitation['id'])
+        self.assertEqual(stored.data['contact']['email'], 'personal@example.test')
+        self.assertEqual(len(mail.outbox), 1)  # the invitation only; never a code
+
     def test_email_is_explicit_and_transport_failure_remains_retryable(self):
         invitation = self.invite()
         self.assertEqual(len(getattr(mail, 'outbox', [])), 0)
@@ -223,20 +235,6 @@ class CandidateFormsTests(TestCase):
         for data in ({'education': [{}] * 41}, {'relatives_question': 'bad'}, {'identity': {'birth_date': '2099-01-01'}}):
             kind = 'cv' if 'education' in data else 'pre_onboarding'
             with self.assertRaises(ValidationError): validate_form(kind, data)
-
-    def test_otp_attempt_limit_cooldown_and_expiry_are_enforced(self):
-        self.candidate.interview_outcome = 'suitable'; self.candidate.save()
-        invitation = self.invite('pre_onboarding')
-        with patch('apps.hr_core.recruitment_forms.secrets.randbelow', return_value=123456):
-            self.public.post(self.access, {'token': invitation['token'], 'send_code': True}, format='json')
-        self.assertEqual(self.public.post(self.access, {'token': invitation['token'], 'send_code': True}, format='json').status_code, 429)
-        for _ in range(5):
-            self.assertEqual(self.public.post(self.access, {'token': invitation['token'], 'code': '000000'}, format='json').status_code, 403)
-        self.assertEqual(self.public.post(self.access, {'token': invitation['token'], 'code': '123456'}, format='json').status_code, 403)
-        record = RecruitmentFormInvitation.objects.get(pk=invitation['id'])
-        self.assertEqual(record.otp_attempts, 5)
-        record.otp_attempts = 0; record.otp_expires_at = timezone.now() - timedelta(seconds=1); record.save()
-        self.assertEqual(self.public.post(self.access, {'token': invitation['token'], 'code': '123456'}, format='json').status_code, 403)
 
     def test_explicit_export_and_approval_denials_are_preserved(self):
         invitation = self.invite(); self.submit_cv(invitation)

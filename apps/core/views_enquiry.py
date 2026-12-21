@@ -257,8 +257,9 @@ def submit_enquiry(request):
         service_label = service_names.get(service, 'General Enquiry')
         # HR enquiries are confidential. HR is told inside RADAI by route_enquiry; the
         # general mailbox must not receive a copy of the employee's message.
-        is_hr = inquiry_type == hr_help_desk.HR_TYPE
-        if is_hr:
+        # Man Power Requests carry salary details, so they stay out of the mailbox too.
+        is_hr = inquiry_type in hr_help_desk.HR_DESK_TYPES
+        if inquiry_type == hr_help_desk.HR_TYPE:
             service_label = service_names['hr']
         
         # Urgency level mapping
@@ -645,7 +646,7 @@ def _can_manage_enquiries(user):
 def _managed_queryset(user):
     queryset = Enquiry.objects.select_related('requester', 'assigned_to', 'assigned_by', 'approved_by')
     if _can_manage_enquiries(user):
-        return hr_help_desk.visible_enquiries(queryset, user)
+        return hr_help_desk.general_queue(queryset)
     return queryset.none()
 
 
@@ -943,7 +944,7 @@ def enquiry_detail(request, pk: int):
             enquiry.assigned_to, sender=request.user,
             title=f'Approval {enquiry.approval_status}: {enquiry.reference}',
             message=f'Handling approval for "{enquiry.subject}" is {enquiry.approval_status}.',
-            category='INFO', priority='HIGH', action_url=f'/admin/enquiries/{enquiry.pk}',
+            category='INFO', priority='HIGH', action_url=hr_help_desk.workspace_url(enquiry),
             action_label='Open Request', metadata={'enquiry_id': enquiry.pk, 'requires_action': False},
         )
     if 'status' in previous and previous['status'] != enquiry.status and enquiry.requester:
@@ -1093,7 +1094,8 @@ def requisition_approval(request, pk: int):
     )
     is_approver = can_approve_enquiry(request.user, enquiry)
     is_requester = enquiry.requester_id == request.user.pk
-    if not (is_approver or is_requester or user_has_enquiry_access(request.user)):
+    if not (is_approver or is_requester or user_has_enquiry_access(request.user)
+            or hr_help_desk.can_use_help_desk(request.user)):
         return Response({'detail': 'You do not have access to this requisition.'}, status=status.HTTP_403_FORBIDDEN)
 
     if request.method == 'GET':

@@ -38,7 +38,6 @@ class DirectPreOnboardingTests(TestCase):
         self.assertEqual(form.data['kind'], 'pre_onboarding')
         self.assertEqual(form.data['position'], '')
         self.assertEqual(form.data['data']['contact'], {})
-        self.assertEqual(form.data['verified_email'], '')
         saved = self.public.post(self.session_url, {'action': 'save', 'revision': 0, 'data': self.data()}, format='json')
         self.assertEqual(saved.status_code, 200, saved.data)
         self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {second['session']}")
@@ -46,36 +45,58 @@ class DirectPreOnboardingTests(TestCase):
         self.assertEqual(RecruitmentCandidate.objects.count(), before)
         self.assertEqual(len(getattr(mail, 'outbox', [])), 0)
 
-    def test_email_confirmed_inside_form_is_required_before_submission(self):
+    def test_shared_link_submits_without_an_email_code(self):
         first, _ = self.start()
-        data = self.data()
-        payload = {'action': 'submit', 'revision': 0, 'data': data}
-        refused = self.public.post(self.session_url, payload, format='json')
-        self.assertEqual(refused.status_code, 400)
-        self.assertTrue(refused.data['verification_required'])
-        self.assertFalse(RecruitmentFormSubmission.objects.exists())
-        with patch('apps.hr_core.recruitment_forms.secrets.randbelow', return_value=123456):
-            sent = self.public.post(self.session_url, {'action': 'send_code', 'email': data['contact']['email']}, format='json')
-        self.assertEqual(sent.status_code, 200, sent.data)
-        self.assertEqual(mail.outbox[0].to, ['new@example.test'])
-        blocked = self.public.post(self.session_url, {'action': 'send_code', 'email': 'another@example.test'}, format='json')
-        self.assertEqual(blocked.status_code, 429)
-        wrong = self.public.post(self.session_url, {'action': 'verify_email', 'email': data['contact']['email'], 'code': '000000'}, format='json')
-        self.assertEqual(wrong.status_code, 403)
-        invitation = RecruitmentFormInvitation.objects.get(token_hash=hashlib.sha256(first['token'].encode()).hexdigest())
-        invitation.refresh_from_db(); self.assertEqual(invitation.otp_attempts, 1)
-        verified = self.public.post(self.session_url, {'action': 'verify_email', 'email': data['contact']['email'], 'code': '123456'}, format='json')
-        self.assertEqual(verified.status_code, 200, verified.data)
-        changed = self.data(); changed['contact']['email'] = 'another@example.test'
-        self.assertEqual(self.public.post(self.session_url, {**payload, 'data': changed}, format='json').status_code, 400)
-        submitted = self.public.post(self.session_url, payload, format='json')
+        # A shared link opens a blank form and HR reviews every submission: no code is involved.
+        self.assertEqual(self.public.post(self.session_url, {'action': 'send_code', 'email': 'new@example.test'}, format='json').status_code, 400)
+        submitted = self.public.post(self.session_url, {'action': 'submit', 'revision': 0, 'data': self.data()}, format='json')
         self.assertEqual(submitted.status_code, 200, submitted.data)
-        invitation.refresh_from_db()
-        self.assertEqual(invitation.verified_email, 'new@example.test')
+        self.assertEqual(len(getattr(mail, 'outbox', [])), 0)
+        invitation = RecruitmentFormInvitation.objects.get(token_hash=hashlib.sha256(first['token'].encode()).hexdigest())
+        self.assertEqual((invitation.state, invitation.recipient), ('submitted', 'new@example.test'))
         self.assertIsNone(invitation.opening_id)
         self.assertEqual(invitation.candidate.name, 'New Applicant')
 
-    def test_expired_form_cannot_send_verification_mail(self):
+    def test_correction_emails_a_new_private_link_that_opens_without_a_code(self):
+        first, _ = self.start()
+        self.public.post(self.session_url, {'action': 'submit', 'revision': 0, 'data': self.data()}, format='json')
+        invitation = RecruitmentFormInvitation.objects.get(token_hash=hashlib.sha256(first['token'].encode()).hexdigest())
+        invitation.candidate.interview_outcome = 'suitable'; invitation.candidate.save()
+        review = f'/api/v1/hr/recruitment-forms/{invitation.pk}/review/'
+        corrected = self.hr_client.post(review, {'action': 'correction', 'version': 1, 'note': 'Please check the phone number.'}, format='json')
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        self.assertEqual(corrected.data['correction_email'], 'sent')
+        self.assertEqual(mail.outbox[-1].to, ['new@example.test'])
+        self.assertIn('Please check the phone number.', mail.outbox[-1].body)
+        link = corrected.data['correction_link']
+        self.assertIn(link, mail.outbox[-1].body)
+        # The old private link and the open session no longer work; the new link opens directly.
+        self.assertEqual(self.public.get(self.session_url).status_code, 403)
+        self.assertEqual(self.public.post('/api/v1/candidate-forms/access/', {'token': first['token']}, format='json').status_code, 403)
+        reopened = self.public.post('/api/v1/candidate-forms/access/', {'token': link.split('#invite=')[1]}, format='json')
+        self.assertIn('session', reopened.data)
+        self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {reopened.data['session']}")
+        form = self.public.get(self.session_url).data
+        self.assertEqual((form['state'], form['correction_note']), ('correction_requested', 'Please check the phone number.'))
+        resubmitted = self.public.post(self.session_url, {'action': 'submit', 'revision': form['revision'], 'data': self.data()}, format='json')
+        self.assertEqual(resubmitted.status_code, 200, resubmitted.data)
+        verified = self.hr_client.post(review, {'action': 'verify', 'version': 2}, format='json')
+        self.assertEqual(verified.status_code, 200, verified.data)
+
+    def test_failed_correction_email_still_gives_hr_the_link(self):
+        first, _ = self.start()
+        self.public.post(self.session_url, {'action': 'submit', 'revision': 0, 'data': self.data()}, format='json')
+        invitation = RecruitmentFormInvitation.objects.get(token_hash=hashlib.sha256(first['token'].encode()).hexdigest())
+        with patch('apps.hr_core.recruitment_forms.send_email', side_effect=RuntimeError('smtp down')):
+            corrected = self.hr_client.post(f'/api/v1/hr/recruitment-forms/{invitation.pk}/review/',
+                                            {'action': 'correction', 'version': 1, 'note': 'Fix it'}, format='json')
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        self.assertEqual(corrected.data['correction_email'], 'failed')
+        self.assertIn('#invite=', corrected.data['correction_link'])
+        invitation.refresh_from_db()
+        self.assertEqual(invitation.state, 'correction_requested')
+
+    def test_expired_form_refuses_every_action_and_sends_no_mail(self):
         self.start()
         RecruitmentFormInvitation.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
         result = self.public.post(self.session_url, {'action': 'send_code', 'email': 'new@example.test'}, format='json')

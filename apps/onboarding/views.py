@@ -799,7 +799,19 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
             try:
                 # Extract data from request
                 data = request.data
-                
+
+                # "Convert to Employee" from Talent Acquisition: check the candidate first,
+                # then link it to the new employee in this same transaction.
+                candidate_id = data.get('candidate_id') or None
+                if candidate_id:
+                    from apps.hr_core.models import RecruitmentCandidate
+                    from apps.hr_core.recruitment import conversion_block
+                    candidate = RecruitmentCandidate.objects.select_for_update().filter(pk=candidate_id).first() \
+                        if str(candidate_id).isdigit() else None
+                    block = conversion_block(candidate) if candidate else 'The candidate to convert no longer exists.'
+                    if block:
+                        return Response({'error': block, 'errors': {'candidate_id': block}}, status=400)
+
                 # Required fields
                 first_name = data.get('first_name', '').strip()
                 last_name = data.get('surname', '').strip()
@@ -927,6 +939,10 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
                     branch=data.get('branch', 'RAD'),  # RAD or RIN
                 )
                 
+                if candidate_id:
+                    from apps.hr_core.recruitment import link_converted_candidate
+                    link_converted_candidate(candidate_id, employee, actor=request.user, request=request)
+
                 # Create OnboardingRecord
                 onboarding_record = OnboardingRecord.objects.create(
                     canonical_employee=employee,
@@ -1015,6 +1031,7 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
                     'branch': employee.branch,
                     'photo_uploaded': bool(onboarding_record.photo_file_path),
                     'warnings': [photo_warning] if photo_warning else [],
+                    'candidate_id': int(candidate_id) if candidate_id else None,
                 }, status=status.HTTP_201_CREATED)
                 
             except Exception as e:

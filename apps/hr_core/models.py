@@ -59,7 +59,7 @@ class RecruitmentApplicationLink(TimeStampedModel):
 
 class RecruitmentCandidate(TimeStampedModel):
     """Pre-employment register. Never creates a User or EmployeeMaster."""
-    STATUS_CHOICES = [(value, value) for value in ('Invited', 'Applied', 'Interview', 'Selected', 'Pending docs', 'Rejected')]
+    STATUS_CHOICES = [(value, value) for value in ('Invited', 'Applied', 'Interview', 'Selected', 'Pending docs', 'Rejected', 'Hired')]
     name = models.CharField(max_length=200)
     email = models.EmailField()
     mobile = models.CharField(max_length=40, blank=True)
@@ -72,6 +72,9 @@ class RecruitmentCandidate(TimeStampedModel):
     skills = models.CharField(max_length=1000, blank=True)
     interview_notes = models.TextField(blank=True, max_length=8000)
     interview_outcome = models.CharField(max_length=20, blank=True, choices=[('suitable', 'Suitable'), ('not_proceeding', 'Not proceeding')])
+    # Set only by "Convert to Employee" (onboarding create_employee), together with status 'Hired'.
+    employee = models.ForeignKey('EmployeeMaster', null=True, blank=True, on_delete=models.SET_NULL,
+                                 related_name='recruitment_candidates')
 
 
 class RecruitmentFormInvitation(TimeStampedModel):

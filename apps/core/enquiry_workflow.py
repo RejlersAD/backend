@@ -374,7 +374,7 @@ def notify_enquiry_assignment(enquiry, *, sender=None, title=None):
         recipient, sender=sender,
         title=title or f'{"Approval required" if actionable else "Request assigned"}: {enquiry.reference}',
         message=f'{enquiry.get_inquiry_type_display()} assigned to you: {enquiry.subject}',
-        action_url=f'/admin/enquiries/{enquiry.pk}',
+        action_url=hr_help_desk.workspace_url(enquiry),
         priority='HIGH' if actionable or enquiry.urgency in ('high', 'urgent') else 'NORMAL',
         metadata={
             'enquiry_id': enquiry.pk, 'department': enquiry.department,
@@ -526,7 +526,7 @@ def escalate_enquiry(enquiry, *, actor=None, reason='SLA deadline exceeded'):
         _notify(
             recipient, sender=actor, title=f'Escalated request: {enquiry.reference}',
             message=f'Level {enquiry.escalation_level}: {enquiry.escalation_reason}',
-            action_url=f'/admin/enquiries/{enquiry.pk}', priority='HIGH',
+            action_url=hr_help_desk.workspace_url(enquiry), priority='HIGH',
             metadata={'enquiry_id': enquiry.pk, 'escalation_level': enquiry.escalation_level,
                       'event_type': 'enquiry_escalation_information', 'requires_action': False},
         )
@@ -602,7 +602,7 @@ def confirm_resolution(enquiry, *, actor=None, accepted=True, comment=''):
         _notify(
             enquiry.assigned_to, sender=actor,
             title=f'Resolution {"confirmed" if accepted else "rejected"}: {enquiry.reference}',
-            message=str(comment or enquiry.subject), action_url=f'/admin/enquiries/{enquiry.pk}',
+            message=str(comment or enquiry.subject), action_url=hr_help_desk.workspace_url(enquiry),
             priority='NORMAL' if accepted else 'HIGH', metadata={'enquiry_id': enquiry.pk},
         )
     return enquiry

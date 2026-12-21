@@ -68,7 +68,7 @@ class RecruitmentApplicationLinkRevokeView(HRFormsView):
     @transaction.atomic
     def post(self, request, pk):
         try:
-            link = RecruitmentApplicationLink.objects.select_for_update().select_related('opening').get(pk=pk)
+            link = RecruitmentApplicationLink.objects.select_for_update(of=('self',)).select_related('opening').get(pk=pk)
         except RecruitmentApplicationLink.DoesNotExist:
             raise NotFound()
         link.revoked_at = link.revoked_at or timezone.now()
@@ -120,11 +120,5 @@ class PublicApplicationAccessView(PublicFormView):
             'contact': {'email': data['email']}, 'beneficiary': {'candidate_name': data['name'], 'date': timezone.localdate().isoformat()}}
         invitation = RecruitmentFormInvitation.objects.create(application_link=link, opening=opening, owner=link.owner,
             kind=link.kind, recipient=data['email'], token_hash=digest(personal_token), expires_at=link.expires_at,
-            draft=draft, session_hash=digest(session) if link.kind == 'cv' else '',
-            session_expires_at=min(now + timedelta(hours=1), link.expires_at) if link.kind == 'cv' else None)
-        result = {'token': personal_token, 'resume_link': invitation_link(personal_token)}
-        if link.kind == 'pre_onboarding':
-            result['verification_required'] = True
-        else:
-            result['session'] = session
-        return Response(result, status=201)
+            draft=draft, session_hash=digest(session), session_expires_at=min(now + timedelta(hours=1), link.expires_at))
+        return Response({'token': personal_token, 'resume_link': invitation_link(personal_token), 'session': session}, status=201)

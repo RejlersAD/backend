@@ -113,16 +113,11 @@ class CareersSyncPublicLinksTests(TestCase):
         self.assertEqual(details.data['submitted_applications'], 1)
         self.assertEqual(details.data['applications'][0]['candidate_name'], 'New Applicant')
 
-    def test_public_pre_onboarding_requires_email_verification_but_not_candidate_selection(self):
+    def test_public_pre_onboarding_opens_without_email_code_or_candidate_selection(self):
         link, token = self.create_link('pre_onboarding')
         registered = self.register(token)
-        self.assertTrue(registered['verification_required'])
-        self.assertNotIn('session', registered)
-        with patch('apps.hr_core.recruitment_forms.secrets.randbelow', return_value=123456):
-            self.assertEqual(self.public.post(self.access, {'token': registered['token'], 'send_code': True}, format='json').status_code, 200)
-        unlocked = self.public.post(self.access, {'token': registered['token'], 'code': '123456'}, format='json')
-        self.assertEqual(unlocked.status_code, 200, unlocked.data)
-        self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {unlocked.data['session']}")
+        # Registration opens the form at once; the email address is not checked by code.
+        self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {registered['session']}")
         self.assertEqual(self.public.get(self.session_url).data['kind'], 'pre_onboarding')
         data = {'identity': {'first_name': 'New', 'family_name': 'Applicant', 'birth_date': '1990-01-01', 'nationality': 'Indian'},
                 'contact': {'phone': '+91 1234567890', 'email': 'new@example.test'},

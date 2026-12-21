@@ -14,6 +14,10 @@ from django.utils import timezone
 from apps.core.models import Enquiry, EnquiryActivity, EnquiryMessage
 
 HR_TYPE = 'hr'
+MANPOWER_TYPE = 'talent_requisition'
+# Everything raised under "Human Resource" in the request form is worked in the HR Help Desk,
+# never in the general enquiry queue: HR enquiries and Man Power Requests.
+HR_DESK_TYPES = (HR_TYPE, MANPOWER_TYPE)
 HR_MODULE = 'hr_management'
 HR_SLA_HOURS = 24
 
@@ -43,6 +47,19 @@ def is_hr_enquiry(enquiry):
     return enquiry.inquiry_type == HR_TYPE
 
 
+def is_hr_desk_enquiry(enquiry):
+    return enquiry.inquiry_type in HR_DESK_TYPES
+
+
+def is_manpower_request(enquiry):
+    return enquiry.inquiry_type == MANPOWER_TYPE
+
+
+def awaiting_approval(enquiry):
+    """A Man Power Request whose approval chain has not finished; its approver owns it until then."""
+    return is_manpower_request(enquiry) and enquiry.approval_status == 'pending'
+
+
 # ── Topics ──────────────────────────────────────────────────────────────────
 
 def service_for_topic(topic):
@@ -58,6 +75,8 @@ def topic_of(enquiry):
 
 
 def topic_label(enquiry):
+    if is_manpower_request(enquiry):
+        return 'Man Power Request'
     return TOPIC_LABELS.get(topic_of(enquiry), 'Not specified') if is_hr_enquiry(enquiry) else ''
 
 
@@ -104,6 +123,11 @@ def visible_enquiries(queryset, user):
     return queryset if can_use_help_desk(user) else queryset.exclude(inquiry_type=HR_TYPE)
 
 
+def general_queue(queryset):
+    """The general enquiry queue (/admin/enquiries) never holds HR Help Desk requests."""
+    return queryset.exclude(inquiry_type__in=HR_DESK_TYPES)
+
+
 def waiting_or_done():
     return (*COMPLETED_STATUSES, *WAITING_STATUSES)
 
@@ -117,7 +141,9 @@ def is_hr_overdue(enquiry, now=None):
 # ── Links and notifications ─────────────────────────────────────────────────
 
 def workspace_url(enquiry):
-    return f'/hr/help-desk/{enquiry.pk}' if is_hr_enquiry(enquiry) else f'/admin/enquiries/{enquiry.pk}'
+    if awaiting_approval(enquiry):
+        return f'/requisition-approvals/{enquiry.pk}'
+    return f'/hr/help-desk/{enquiry.pk}' if is_hr_desk_enquiry(enquiry) else f'/admin/enquiries/{enquiry.pk}'
 
 
 def notify_hr(enquiry, *, title, message, sender=None, priority='NORMAL', event='hr_enquiry', team=False):
@@ -177,6 +203,8 @@ def pass_to_team(enquiry, *, actor, inquiry_type, reason):
     """Re-route a misfiled HR enquiry. HR's internal notes stay with HR (see internal_note_cutoff)."""
     from apps.core.enquiry_workflow import _notify, route_enquiry
     reason = str(reason or '').strip()
+    if is_manpower_request(enquiry):
+        raise ValueError('A Man Power Request stays with Human Resources.')
     _check_movable(enquiry, reason)
     if not is_hr_enquiry(enquiry) or inquiry_type not in TRANSFER_TYPES:
         raise ValueError('Choose the team that should receive this enquiry.')

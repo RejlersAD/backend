@@ -2,6 +2,8 @@
 from django.db import transaction
 from django.db.models import Prefetch
 from rest_framework import filters, mixins, serializers, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.exceptions import ValidationError
@@ -17,6 +19,57 @@ RECRUITMENT_DELETE_ROLES = {'super_admin', 'hr_manager', 'hr_admin'}
 
 def can_delete_recruitment(user):
     return bool(user and user.is_authenticated and (user.is_superuser or role_codes(user) & RECRUITMENT_DELETE_ROLES))
+
+
+def conversion_block(candidate):
+    """Why this candidate cannot become an employee yet, or '' when HR may convert them.
+
+    Agreed rule: available once HR has verified the pre-onboarding form, or when HR has set the
+    status to Selected. A candidate converts once; afterwards the record links to the employee.
+    """
+    if candidate.employee_id or candidate.status == 'Hired':
+        return 'This candidate has already been converted to an employee.'
+    verified = any(item.kind == 'pre_onboarding' and item.state == 'verified' for item in candidate.form_invitations.all())
+    if not verified and candidate.status != 'Selected':
+        return 'Verify the pre-onboarding form, or set the status to Selected, before converting to an employee.'
+    return ''
+
+
+def employee_prefill(candidate):
+    """Create Employee wizard fields from the candidate and their latest verified pre-onboarding form."""
+    form = {}
+    for invitation in candidate.form_invitations.all():
+        if invitation.kind == 'pre_onboarding' and invitation.state == 'verified':
+            latest = max(invitation.submissions.all(), key=lambda item: item.version, default=None)
+            if latest:
+                form = latest.data
+    identity, contact = form.get('identity', {}), form.get('contact', {})
+    first, _, last = candidate.name.strip().partition(' ')
+    phone = ''.join(ch for ch in (contact.get('phone') or candidate.mobile or '') if ch.isdigit() or ch == '+')
+    return {
+        'first_name': identity.get('first_name') or first,
+        'surname': identity.get('family_name') or last,
+        'nationality': identity.get('nationality') or candidate.nationality,
+        'mobile_phone': phone,
+        'job_title_uae': candidate.position,
+        'notes': f'Converted from recruitment candidate CAN-{candidate.pk:04d}.',
+    }
+
+
+def link_converted_candidate(candidate_id, employee, *, actor, request=None):
+    """Called inside create_employee's transaction: mark the candidate Hired and link the employee."""
+    try:
+        candidate = RecruitmentCandidate.objects.select_for_update().get(pk=candidate_id)
+    except (RecruitmentCandidate.DoesNotExist, TypeError, ValueError):
+        raise ValidationError({'candidate_id': 'The candidate to convert no longer exists.'})
+    block = conversion_block(candidate)
+    if block:
+        raise ValidationError({'candidate_id': block})
+    candidate.employee, candidate.status = employee, 'Hired'
+    candidate.save(update_fields=['employee', 'status', 'updated_at'])
+    audit(actor=actor, action='recruitment.converted', object_type='recruitment_candidate', object_id=candidate.pk,
+          request=request, metadata={'label': 'Converted to employee', 'employee_number': employee.employee_number})
+    return candidate
 
 
 class RecruitmentHRPermission(BasePermission):
@@ -62,14 +115,30 @@ class CandidateSerializer(serializers.ModelSerializer):
     documents = serializers.SerializerMethodField()
     photo = serializers.SerializerMethodField()
     cv_details = serializers.SerializerMethodField()
+    conversion = serializers.SerializerMethodField()
 
     class Meta:
         model = RecruitmentCandidate
         fields = ['id', 'reference', 'name', 'email', 'mobile', 'nationality',
                   'position', 'department', 'status', 'education', 'experience',
                   'skills', 'interview_notes', 'interview_outcome', 'created_at', 'updated_at', 'timeline',
-                  'submitted_forms', 'documents', 'photo', 'cv_details']
+                  'submitted_forms', 'documents', 'photo', 'cv_details', 'conversion']
         read_only_fields = ['id', 'reference', 'created_at', 'updated_at', 'timeline']
+
+    def get_conversion(self, obj):
+        employee = obj.employee
+        return {'allowed': not conversion_block(obj), 'reason': conversion_block(obj),
+                'employee': {'id': str(employee.pk), 'user_id': employee.user_id, 'employee_number': employee.employee_number,
+                             'name': employee.get_full_name()} if employee else None}
+
+    def validate_status(self, value):
+        current = self.instance.status if self.instance else None
+        # 'Hired' is reached only by converting the candidate, and is then final.
+        if value == 'Hired' and current != 'Hired':
+            raise serializers.ValidationError('Use "Convert to Employee" to hire a candidate.')
+        if current == 'Hired' and value != 'Hired':
+            raise serializers.ValidationError('This candidate is already an employee; the status cannot change.')
+        return value
 
     def submitted_source(self, obj):
         if not hasattr(obj, '_submitted_source'):
@@ -132,7 +201,7 @@ class RegisterViewSet(mixins.ListModelMixin, mixins.CreateModelMixin,
 
 
 class RecruitmentCandidateViewSet(RegisterViewSet):
-    queryset = RecruitmentCandidate.objects.all().order_by('-created_at', '-pk').prefetch_related(
+    queryset = RecruitmentCandidate.objects.select_related('employee').order_by('-created_at', '-pk').prefetch_related(
         'form_invitations', Prefetch('form_invitations__submissions',
             queryset=RecruitmentFormSubmission.objects.order_by('-created_at', '-pk').prefetch_related(
                 Prefetch('attachments', queryset=RecruitmentFormAttachment.objects.defer('content')))))
@@ -144,6 +213,8 @@ class RecruitmentCandidateViewSet(RegisterViewSet):
         """Erase the candidate with their online forms, CV and photo (agreed: permanent)."""
         candidate = RecruitmentCandidate.objects.select_for_update().get(pk=instance.pk)
         invitations = RecruitmentFormInvitation.objects.filter(candidate=candidate)
+        if candidate.employee_id or candidate.status == 'Hired':
+            raise ValidationError({'detail': 'This candidate has been converted to an employee, so the record is kept.'})
         if invitations.filter(kind='pre_onboarding', state='verified').exists():
             # Verified pre-onboarding data is the hand-off into employee onboarding.
             raise ValidationError({'detail': 'This candidate\'s pre-onboarding form has been verified and handed '
@@ -160,6 +231,16 @@ class RecruitmentCandidateViewSet(RegisterViewSet):
         audit(actor=self.request.user, action='recruitment.deleted', object_type='recruitment_candidate',
               object_id=pk, request=self.request,
               metadata={'label': 'Candidate deleted', 'reference': reference, **counts})
+
+
+    @action(detail=True, methods=['get'], url_path='employee-prefill')
+    def employee_prefill(self, request, pk=None):
+        candidate = self.get_object()
+        block = conversion_block(candidate)
+        if block:
+            raise ValidationError({'detail': block})
+        return Response({'candidate': {'id': candidate.pk, 'reference': f'CAN-{candidate.pk:04d}', 'name': candidate.name},
+                         'employee': employee_prefill(candidate)})
 
 
 class RecruitmentOpeningViewSet(RegisterViewSet):

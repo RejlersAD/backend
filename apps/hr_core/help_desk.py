@@ -1,4 +1,6 @@
-"""4.7 HR Help Desk API: HR's workspace over the existing enquiries of type 'hr'.
+"""4.7 HR Help Desk API: HR's workspace over the existing enquiries of type 'hr' and
+Man Power Requests ('talent_requisition'). A Man Power Request keeps its own approval chain
+(/requisition-approvals/<id>); the desk shows it, and HR follows it up once it is decided.
 
 Every view needs the Human Resources module action (route guard) and the stricter
 HR Help Desk check below. Employees keep using /enquiry/mine/.
@@ -27,6 +29,9 @@ from apps.hr_core.governance import audit
 
 logger = logging.getLogger(__name__)
 
+# Man Power Requests are filtered as one more topic on the desk.
+MANPOWER_TOPIC = 'manpower'
+
 # 'resolved' and 'closed' are only reached through the resolution workflow.
 EDITABLE_STATUSES = ('in_progress', 'waiting_user', 'spam')
 
@@ -39,7 +44,7 @@ class IsHRHelpDesk(BasePermission):
 
 
 def _queue():
-    return Enquiry.objects.filter(inquiry_type=desk.HR_TYPE).select_related(
+    return Enquiry.objects.filter(inquiry_type__in=desk.HR_DESK_TYPES).select_related(
         'requester', 'requester__rbac_profile', 'assigned_to', 'approved_by')
 
 
@@ -77,8 +82,10 @@ def _row(enquiry):
 
 def _detail(enquiry):
     data = _serialize_enquiry(enquiry, detail=True, include_internal=True)
-    for key in ('source_ip', 'user_agent', 'requisition'):
+    for key in ('source_ip', 'user_agent') if desk.is_manpower_request(enquiry) else ('source_ip', 'user_agent', 'requisition'):
         data.pop(key, None)
+    data['is_manpower'] = desk.is_manpower_request(enquiry)
+    data['awaiting_approval'] = desk.awaiting_approval(enquiry)
     profile = getattr(enquiry.requester, 'rbac_profile', None) if enquiry.requester else None
     data['employee'] = {
         'employee_id': profile.employee_id, 'department': profile.department, 'job_title': profile.job_title,
@@ -97,7 +104,7 @@ class HelpDeskView(APIView):
 
     def enquiry(self, pk, *, lock=False):
         queryset = Enquiry.objects.select_for_update(of=('self',)) if lock else _queue()
-        return get_object_or_404(queryset, pk=pk, inquiry_type=desk.HR_TYPE)
+        return get_object_or_404(queryset, pk=pk, inquiry_type__in=desk.HR_DESK_TYPES)
 
     def result(self, enquiry):
         return Response({'success': True, 'enquiry': _detail(self.enquiry(enquiry.pk))})
@@ -115,14 +122,17 @@ class HelpDeskSummaryView(HelpDeskView):
     def get(self, request):
         queues = _views(_queue(), request.user, timezone.now())
         topics = {}
-        for service, count in queues['open'].order_by().values_list('service').annotate(Count('id')):
+        for kind, service, count in (queues['open'].order_by().values_list('inquiry_type', 'service')
+                                     .annotate(Count('id'))):
             topic = str(service or '').removeprefix(desk.TOPIC_PREFIX)
-            topic = topic if topic in desk.TOPIC_LABELS else 'unspecified'
+            topic = MANPOWER_TOPIC if kind == desk.MANPOWER_TYPE else (
+                topic if topic in desk.TOPIC_LABELS else 'unspecified')
             topics[topic] = topics.get(topic, 0) + count
         return Response({
             'counts': {name: queryset.count() for name, queryset in queues.items()},
             'open_by_topic': topics,
-            'topics': [{'value': value, 'label': label} for value, label in desk.HR_TOPICS],
+            'topics': [{'value': value, 'label': label} for value, label in desk.HR_TOPICS]
+                      + [{'value': MANPOWER_TOPIC, 'label': 'Man Power Request'}],
             'team': [{**_person(user), 'job_title': user.rbac_profile.job_title} for user in desk.hr_team()],
             'transfer_teams': [{'value': value, 'label': label} for value, label in Enquiry.TYPE_CHOICES
                                if value in desk.TRANSFER_TYPES],
@@ -180,8 +190,11 @@ class HelpDeskListView(HelpDeskView):
         if params.get('urgency'):
             queryset = queryset.filter(urgency=params['urgency'])
         topic = params.get('topic')
-        if topic == 'unspecified':
-            queryset = queryset.exclude(service__in=[desk.service_for_topic(value) for value in desk.TOPIC_LABELS])
+        if topic == MANPOWER_TOPIC:
+            queryset = queryset.filter(inquiry_type=desk.MANPOWER_TYPE)
+        elif topic == 'unspecified':
+            queryset = queryset.filter(inquiry_type=desk.HR_TYPE).exclude(
+                service__in=[desk.service_for_topic(value) for value in desk.TOPIC_LABELS])
         elif topic:
             queryset = queryset.filter(service=f'{desk.TOPIC_PREFIX}{topic}')
         assignee = params.get('assigned_to') or ''
@@ -243,6 +256,11 @@ class HelpDeskDetailView(HelpDeskView):
             if data['urgency'] not in dict(Enquiry.URGENCY_CHOICES):
                 return Response({'detail': 'Choose a valid priority.'}, status=400)
             change('urgency', data['urgency'])
+        if desk.is_manpower_request(enquiry) and 'topic' in data:
+            return Response({'detail': 'A Man Power Request has no HR topic.'}, status=400)
+        if desk.awaiting_approval(enquiry) and ('assigned_to' in data or 'status' in data):
+            return Response({'detail': 'This Man Power Request is still in its approval chain. '
+                                       'Its approver is set by that chain.'}, status=400)
         if 'topic' in data:
             if data['topic'] not in desk.TOPIC_LABELS:
                 return Response({'detail': 'Choose a valid HR topic.'}, status=400)
@@ -308,7 +326,7 @@ class HelpDeskReplyView(HelpDeskCommandView):
         if not internal and enquiry.status == 'pending_confirmation':
             raise ValueError('The employee has been asked to confirm the resolution. Set the status back to '
                              'In progress to continue the conversation.')
-        if not internal and not enquiry.assigned_to_id and any(
+        if not internal and not enquiry.assigned_to_id and not desk.awaiting_approval(enquiry) and any(
                 user.pk == request.user.pk for user in desk.hr_team()):
             # Answering an unassigned enquiry takes ownership of it.
             enquiry.assigned_to, enquiry.assigned_by, enquiry.assigned_at = request.user, request.user, timezone.now()
