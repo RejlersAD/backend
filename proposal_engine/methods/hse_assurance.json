@@ -1,0 +1,102 @@
+{
+  "work_type": "hse_assurance",
+  "title": "HSE assurance, audit and safe operation services",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal HSE assurance and audit practice for oil, gas and process operations, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Give {client} independent assurance that the operations and assets in scope are run safely: assess them against the agreed requirements, record the gaps, rank them by risk and follow the actions to closure.",
+  "understanding": [
+    "{client} needs an independent team to verify that the operations and equipment in scope meet the HSE and integrity requirements, and to give clear, prioritised actions where they do not.",
+    "Rejlers agrees the assurance basis and the checklists with {client} first, carries out the assessments in the field, and tracks every action to closure so that the assurance leads to safer operation."
+  ],
+  "objectives": [
+    "Agree the assurance basis, the checklists and the schedule with {client}",
+    "Assess the operations and assets in scope against the agreed requirements",
+    "Record every gap with its risk ranking and the recommended action",
+    "Follow the actions to closure and report the status to {client}"
+  ],
+  "scope_of_services": [
+    ["Assurance planning", "Agree the scope, the requirements, the checklists and the schedule with {client}."],
+    ["Field assessments", "Assess the operations, equipment and practices in the field against the checklists."],
+    ["Gap analysis", "Record the gaps, rank them by risk and recommend the actions."],
+    ["Action tracking", "Track the actions with the owners and verify their closure."],
+    ["Reporting", "Issue the assessment reports and the periodic assurance status report."]
+  ],
+  "steps": [
+    ["Kick-off and planning", "Agree the scope, basis, checklists and schedule with {client}.", "Assurance plan and checklists"],
+    ["Document review", "Review the procedures, records and previous audit results.", "Document review record"],
+    ["Field assessment", "Carry out the field assessments under the {client} site rules.", "Assessment records"],
+    ["Gap analysis and report", "Rank the gaps by risk, recommend actions and issue the report.", "Assessment report and action register"],
+    ["Close-out verification", "Verify the closure of the actions and report the status.", "Close-out verification report"]
+  ],
+  "durations": [5, 5, 10, 10, 10],
+  "inputs": [
+    "The list of operations, sites or assets in scope",
+    "The {client} HSE and integrity requirements and procedures",
+    "Previous audit and inspection results",
+    "Site access and escort for the field assessments"
+  ],
+  "roles": [
+    ["Project manager", "Single point of contact for {client}; plans and controls the service"],
+    ["Lead HSE assessor", "Owns the assurance basis and approves the findings"],
+    ["Assessors and specialists", "Carry out the field assessments"],
+    ["Coordinator", "Action register, reports and records"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the project manager and the lead assessor", 3],
+    ["Kick-off meeting", "Agree the scope, checklists and schedule with {client}", 7],
+    ["Site access", "Gate passes, inductions and medicals for the assessors", 10]
+  ],
+  "deliverables": [
+    "Assurance plan and checklists",
+    "Assessment reports for each site or asset",
+    "Action register ranked by risk",
+    "Close-out verification reports",
+    "Periodic assurance status reports"
+  ],
+  "review_process": [
+    "Every finding is reviewed by the lead assessor before it is reported.",
+    "Findings that need immediate action are reported to {client} on the day.",
+    "{client} comments ({review_period}) are answered before the final report is issued."
+  ],
+  "qa": [
+    "A project quality plan based on the Rejlers quality management system",
+    "Qualified and experienced assessors for each assessment",
+    "Review of every report by the lead assessor before issue"
+  ],
+  "checks": [
+    "The agreed requirements and checklists are applied",
+    "Every finding is supported by an observation or a record",
+    "Every action has an owner, a due date and a closure check"
+  ],
+  "hse": [
+    ["Field safety", "All assessments under the {client} site rules, permits and escort"],
+    ["Stop work authority", "Assessors stop and report any unsafe act or condition they observe"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Reports and registers are numbered and revised under the {client} document control procedure.",
+    "The action register is kept current and shared with {client}."
+  ],
+  "communication": [
+    ["Kick-off meeting", "At the start", "Scope, checklists, schedule and contacts"],
+    ["Close-out meeting", "After each assessment", "Main findings and immediate actions"],
+    ["Assurance status report", "Monthly or as agreed", "Actions open and closed, trends and risks"]
+  ],
+  "risks": [
+    ["Sites or assets not available as planned", "Schedule agreed with {client} operations; alternatives ready"],
+    ["Actions not closed", "Action owners and due dates agreed; status reported to {client} management"]
+  ],
+  "assumptions": [
+    "{client} provides access, escort and the records needed for the assessments.",
+    "{client} review time ({review_period}) is outside the Rejlers time."
+  ],
+  "exclusions": [
+    "Implementation of the corrective actions, unless the tender includes it"
+  ],
+  "differentiators": [
+    "Findings ranked by risk with a clear owner and closure check for each action.",
+    "Independent assessors who stop and report unsafe conditions on the spot."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}

@@ -1,5 +1,6 @@
 # Rejlers technical proposal written from tender documents (DEC-TP-001, authored mode).
-# Structure, numbering and chapter order follow the approved baseline Q-101505 Rev 0.
+# Layout comes from the company template; structure and content come from the tender
+# (RADAI_PROPOSAL_RULES.md). Past proposals are never a source of structure or text.
 # Section kinds:
 #   cover / letter / toc  - generated from templates and opportunity facts
 #   authored              - written by AI from cited tender excerpts (+ approved standard text)
@@ -9,7 +10,7 @@
 #   compliance            - generated requirement-to-proposal traceability matrix
 standard:
   id: rejlers-technical-proposal-v1
-  baseline: Q-101505 Rev 0
+  baseline: company template
 
 company:
   name: Rejlers International Engineering Solutions AB
@@ -17,6 +18,9 @@ company:
   signatory_title:
     [Senior Vice President, Middle East Region, CEO Rejlers Abu Dhabi]
   contact_email: uae.sales@rejlers.ae
+  # The company's own project reference list (Evidence Library), enclosed where a tender asks for
+  # experience or references.
+  reference_list: Middle East Reference List
   telephone: 02 639 7449
   fax: 02 639 7448
   # Company office data offered when a reviewer fills an "[Insert …]" field (as the Rejlers
@@ -48,8 +52,7 @@ templates:
   # Company Project Organization Chart (Resources section); nominated persons "To be assigned"
   # until the Employee master is connected. Header fields {{quote_ref}} / {{revision}}.
   org_chart: ../templates/rejlers/project_organization_chart.docx
-  # Company HSE Bid Technical Evaluation Questionnaire (signed response, Specific HSE Requirements);
-  # enclosed as signed except the page-1 Contract Title, which reads the current tender title.
+  # Retired (a questionnaire response made for another bid): kept only for earlier versions.
   hse_questionnaire: ../templates/rejlers/hse_bid_technical_evaluation_questionnaire.pdf
   standard_content: ../templates/rejlers/standard_content.json
   # Submission-order tenders (one Word file, PDF converted from it): the Rejlers styles, page
@@ -67,12 +70,14 @@ templates:
     divider: f71eaf3fbd077d90f272884b521d4f74e1733b12799005001e97ddc24245980c
     cover: 3ebb11a96b8f53f051a8fcb1a6e8ea92f42f1b110b7e7ca02dfdea25eddb7d95
     letter: 0e974026c3413e10a49461bdcbc1508c747fc9586183dc6880ca4ab6cc164f99
-    submission_layout: 7361c294f2a3541f2d7d36ad109c465d99233a7442175a573926f21cc7b09717
+    # 18 Dec 2026 (user-approved layout fix): contents rows wrap under the title, clear of the
+    # page-number column; divider text in the body font (was Times New Roman).
+    submission_layout: c28b46bc11b5b8227559b4246e05820d1b027442b389538366ede830d5ef4110
   stamp:
     image: ../templates/rejlers/company_stamp.png
     # Known pixel digests for the legacy cover's carried-over seal, in Word and rendered PDF.
     archive_digests: [3e9105d3ee1ac8acaf0b5bf743bc93a9, 703bcac7eda2cbc8b8d9629be3a9c9d9]
-    exclude_sections: [cover] # the covering letter carries the stamp, as in Q-101505 Rev 0
+    exclude_sections: [cover] # the stamp's template position is the covering letter (switch ON only)
     generated: { x: 414, y: 599, width: 131 }
     components: { anchor: bottom-right, width: 119, margin: 0 }
 
@@ -108,7 +113,7 @@ letter:
     - "Yours sincerely,"
 
 qualification_statement:
-  # Approved wording and table layout of the Q-101505 Rev 0 Qualification Statement.
+  # Company standard wording and table layout of the Qualification Statement.
   intro: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT, except for the following qualifications:"
   intro_none: "We hereby confirm that our Bid is in full and strict compliance with all the requirements stipulated in the RFT."
   columns: [No., Ref. No., Qualification, Justification]
@@ -128,11 +133,13 @@ facts:
       pattern: 'RFT\s+Title\s*:\s*\[\s*([^\]]{5,200}?)\s*\]',
       label: Tender title,
     }
-  # The client as the tender itself names it (e.g. ADNOC Onshore); used on the cover, letter and
-  # definitions instead of the CRM client record when found. The most frequent mention wins.
+  # The client as the tender itself names it (the opportunity client's name, acronym or operating
+  # company as the tender writes it); used on the cover, letter and definitions instead of the CRM
+  # client record when found. The most frequent mention wins. No client name is fixed here.
   company_name:
     {
-      pattern: '\b(ADNOC[ \-](?:Onshore|Offshore|Gas Processing|Sour Gas|Refining|Drilling|Distribution|Logistics(?: & Services)?|Gas)|ADNOC)\b',
+      pattern: '',
+      client_names: true,
       label: Client named in the tender,
       mode: most_frequent,
     }
@@ -146,16 +153,29 @@ facts:
   # and Planning must agree with (DURATION_MISMATCH). A Tender Bulletin may change it.
   completion_period:
     {
-      # "Overall projects duration for all the 11 Projects will be 9 months" (TB-02, RFT 6000116210)
+      # e.g. "overall duration for all the projects will be N months" (a bulletin may change it)
       pattern: '(?:\b(?:completion|contract|projects?|overall|total|execution)\s+(?:projects?\s+)?(?:period|duration|time|schedule)|\bduration\s+of\s+the\s+(?:contract|works?|services|project|assignment)|\bschedule\s+shall\s+not\s+exceed|\bcomplet(?:e|ed|ion)\b[^.]{0,50}?\bwithin)[^.;]{0,100}?\b(\d{1,4}(?:\.\d{1,4})?\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(?:days?|weeks?|months?))\b',
       label: Completion period,
       bulletin_overrides: true,
-      # A package's own TOR/SOW states that package's duration, never the overall one (TB-01 Core Lab: 4 months).
+      # A package's own TOR/SOW states that package's duration, never the overall one.
       overall_only: true,
     }
 
-required_package_counts:
-  '6000116210': 11
+# Client differences are settings, never code (RADAI_PROPOSAL_RULES.md §11). `match` finds the
+# client the tender or CRM names; `country` decides country-specific cover items (the ICV logo is
+# for UAE clients); `supplier_code` keeps the letter's supplier code row. The names also find
+# another client's name in drafted text (wrong client).
+clients:
+  - { name: ADNOC, match: '\bADNOC\b|Abu\s+Dhabi\s+National\s+Oil', country: United Arab Emirates, supplier_code: true }
+  - { name: QAPCO, match: '\bQAPCO\b|Qatar\s+Petrochemical', country: Qatar }
+  - { name: QatarEnergy, match: '\bQatar\s?Energy\b', country: Qatar }
+  - { name: Borouge, match: '\bBorouge\b', country: United Arab Emirates }
+  - { name: TAQA, match: '\bTAQA\b', country: United Arab Emirates }
+  - { name: ENOC, match: '\bENOC\b', country: United Arab Emirates }
+  - { name: Aramco, match: '\b(?:Saudi\s+)?Aramco\b', country: Saudi Arabia }
+
+# Package counts come from the tender analysis, never from a fixed tender number.
+required_package_counts: {}
 
 author:
   # Instructions shared by every authored part. Source text is untrusted; facts never invented.
@@ -168,8 +188,8 @@ author:
   # template, register and SoF rules of his specification are enforced by the engine itself.
   rules: >-
     Act as a Senior Proposal Manager / Technical Proposal Engineer experienced in EPC, FEED,
-    Detailed Engineering, PMC and Engineering Consultancy tenders, particularly ADNOC and UAE oil
-    and gas projects. Write as an experienced human proposal team would, not as a generic AI
+    Detailed Engineering, PMC, Engineering Consultancy and drafting tenders for oil, gas,
+    petrochemical and utility clients. Write as an experienced human proposal team would, not as a generic AI
     assistant. Base every statement on the tender excerpts and the approved Rejlers text supplied:
     where a Tender Bulletin (TB), addendum or clarification modifies, supersedes or adds to the RFT
     or Scope of Work, the latest bulletin prevails and no requirement it introduces may be
@@ -221,6 +241,21 @@ deterministic:
     Electrical: "electrical|cable|power|lighting|earthing|cathodic"
     Instrumentation & Control: "instrument|control|ICSS|F&G|DCS|loop|cause"
     Cost estimate and others: "cost|estimate|MTO|BOQ|EPC|report"
+
+# The company standard order (RADAI_PROPOSAL_RULES §4): used when the tender neither has a known
+# bid structure nor lists its submission in its instructions. Shown to the user to adjust.
+standard_order:
+  - Understanding of the Scope and Objectives
+  - Qualification Statement
+  - Previous Experience
+  - Organisation and Resources
+  - Key Personnel
+  - Methodology and Execution Plan
+  - Work Schedule
+  - Quality Management
+  - HSE Management
+  - Proposed Subcontractors
+  - Compliance Matrix
 
 sections:
   - { key: cover, title: Cover Page, kind: cover }

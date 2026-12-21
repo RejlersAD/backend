@@ -10,12 +10,13 @@ class PackageMappingError(ValueError):
     """A frozen tender citation no longer resolves."""
 
 
-_DOCUMENT_NUMBER = re.compile(r'\b\d{2}-\d{2}-\d{2}-\d{4}\b')
-_PROJECT_NUMBER = re.compile(r'\bproject\s+(?:no\.?|number)\s*[:.]?\s*(P\d{4,6}[A-Z]?)\b', re.I)
+_DOCUMENT_NUMBER = re.compile(r'(?<!\d)\d{2,4}(?:-\d{2,4}){2,}(?!\d)')
+_PROJECT_NUMBER = re.compile(r'\bproject\s+(?:no\.?|number)\s*[:.]?\s*([A-Z]{0,4}\d{3,8}[A-Z]?)\b', re.I)
 
 
 def _document_number(name):
-    """The ADNOC document number in a file name ('P14460B-30-99-93-0601-...' -> '30-99-93-0601')."""
+    """The document number a file name carries ('XY14460B-30-99-93-0601-...' -> '30-99-93-0601'),
+    whatever the tender's numbering; None when the name has none."""
     match = _DOCUMENT_NUMBER.search(name)
     return match.group(0) if match else None
 

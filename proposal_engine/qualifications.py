@@ -1,4 +1,4 @@
-"""The Qualification Statement laid out as the approved baseline Q-101505 Rev 0.
+"""The Qualification Statement in the company form's layout.
 
 RFT title and number, the centred title, the confirmation sentence, a Technical and a Commercial
 Qualifications table (RFT No / RFT Title banner rows; No., Ref. No., Qualification, Justification)
@@ -44,11 +44,14 @@ def _label_line(label, value, **extra):
             'runs': [{'text': f'{label} ', 'bold': True}, {'text': value, 'bold': True}]}
 
 
+OPEN_ROW = ['1.', '[Insert reference]', '[Insert qualification]', '[Insert justification]']
+
+
 def _table(kind_title, items, rft_number, title, settings):
     rows = [[f'{number}.', item['reference'] or '-', item['qualification'], item['justification'] or '-']
             for number, item in enumerate(items, 1)]
-    if not rows:
-        rows = [['-', '-', settings['none'], '-']]
+    if not rows:   # never "None" automatically (RADAI_PROPOSAL_RULES §7): a person completes it
+        rows = [list(OPEN_ROW)]
     return [
         {'type': 'paragraph', 'text': kind_title, 'align': 'left', 'runs': [{'text': kind_title, 'bold': True}]},
         {'type': 'table', 'text': '', 'columns': list(settings['columns']), 'rows': rows,
@@ -65,13 +68,14 @@ def qualification_blocks(facts, config, technical=(), commercial=()):
     rft_number = facts.get('rft_number') or 'To be confirmed'
     title = str(facts.get('tender_title') or '').upper()
     items = {'technical': list(technical)[:MAX_ITEMS], 'commercial': list(commercial)[:MAX_ITEMS]}
-    any_items = bool(items['technical'] or items['commercial'])
+    # Full compliance is never stated automatically (RADAI_PROPOSAL_RULES §7): the statement keeps
+    # its qualifications tables, with open fields when none were found, for a person to complete.
     blocks = [
         _label_line('RFT Title:', title),
         _label_line('RFT Number:', rft_number),
         {'type': 'paragraph', 'text': 'QUALIFICATION STATEMENT', 'align': 'center', 'space_before': 12,
          'runs': [{'text': 'QUALIFICATION STATEMENT', 'bold': True, 'size': 12}]},
-        {'type': 'paragraph', 'text': settings['intro'] if any_items else settings['intro_none']},
+        {'type': 'paragraph', 'text': settings['intro']},
     ]
     for kind, kind_title in KINDS:
         blocks += _table(kind_title, items[kind], rft_number, title, settings)

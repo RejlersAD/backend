@@ -57,6 +57,10 @@ class ProposalSupportingDefaultsTests(PrivateFixtures, TestCase):
         self.assertIn('Registered 0', repeated.getvalue())
         folders = self.api.get(self.url + 'folders/proposal/files/', {'storage': 'radai'})
         self.assertEqual(folders.status_code, 200, folders.data)
+        # Opening the folder adds only Company Evidence Library files, never past-bid defaults.
+        self.assertFalse(OpportunityWorkspaceUpload.objects.filter(workspace__opportunity=self.opportunity).exists())
+        ensure_defaults(self.opportunity, self.actor)   # the default collection, provisioned explicitly
+        folders = self.api.get(self.url + 'folders/proposal/files/', {'storage': 'radai'})
         self.assertIn('2. Technical Proposal', [row['name'] for row in folders.data['files']])
         self.assertNotIn('Supporting Documents', [row['name'] for row in folders.data['files']])
         first = OpportunityWorkspaceUpload.objects.get(workspace__opportunity=self.opportunity)

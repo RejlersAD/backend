@@ -49,6 +49,64 @@ class FillBlocksTests(SimpleTestCase):
         self.assertIs(fill_blocks(blocks), blocks)
 
 
+class SigningSettingTests(SimpleTestCase):
+    def setUp(self):
+        self.cfg = svc.version_config({'sections': []})
+        self.places = {'1 Covering Letter': 'Signed [Insert CEO signature] [Insert company stamp]',
+                       '5 Declaration Form': 'witness [Insert CEO signature]', '6 Scope': 'No signing here'}
+
+    def findings(self, facts):
+        from proposal_engine.submission_document import signing_findings
+
+        return signing_findings(self.cfg, facts, self.places)
+
+    def test_on_lists_the_documents_and_any_asset_not_stored(self):
+        self.assertEqual([f[1] for f in self.findings({})],
+                         ['SIGNING_REQUIRED', 'SIGNATURE_NOT_STORED', 'STAMP_NOT_STORED'])
+        found = self.findings({'signature_image': 's.png', 'stamp_image': 't.png'})
+        self.assertEqual([f[1] for f in found], ['SIGNING_REQUIRED'])
+        self.assertEqual(found[0][2], 'Documents to be signed or stamped: 1 Covering Letter (signature and company '
+                                      'stamp); 5 Declaration Form (signature).')
+
+    def test_off_still_lists_the_documents_without_asking_for_assets(self):
+        self.assertEqual([f[1] for f in self.findings({'signing_off': True})], ['SIGNING_REQUIRED', 'SIGNING_OFF'])
+
+    def test_no_signing_places_no_findings(self):
+        from proposal_engine.submission_document import signing_findings
+
+        self.assertEqual(signing_findings(self.cfg, {}, {'6 Scope': 'No signing here'}), [])
+
+    def test_the_switch_is_off_by_default_and_records_who_and_when(self):
+        from apps.sales.proposal_workspace import _validate_content
+        from rest_framework.exceptions import ValidationError
+
+        self.assertFalse(svc.signing_placed({}))
+        self.assertFalse(svc.signing_placed({'signing': None}))
+        self.assertTrue(svc.signing_placed({'signing': {'place': True, 'by': '7', 'at': '2030-03-01T09:00:00Z'}}))
+        with self.assertRaises(ValidationError):
+            _validate_content({'signing': {'place': True, 'by': 7, 'at': 'x'}})
+
+    def test_off_lets_finalize_leave_signing_places_for_hand_signing(self):
+        content = {'sections': [], 'signing': {'place': False}, 'build_meta': {'open_fields': [
+            {'number': '8', 'section': 'Letter', 'field': '[Insert CEO signature]'},
+            {'number': '8', 'section': 'Letter', 'field': '[Insert company stamp]'},
+            {'number': '9', 'section': 'Form', 'field': '[Insert name]'}]}}
+        self.assertEqual(svc.finalize_blockers(content), ['Field 9 Form: [Insert name]'])
+        self.assertFalse(svc.signing_placed(content))
+
+    def test_off_signs_no_original_form_copy(self):
+        from proposal_engine.submission_document import sign_original_forms
+
+        self.assertEqual(sign_original_forms(self.cfg, {'signing_off': True}, [('Form A', b'%PDF')]), ([], []))
+
+    def test_the_setting_is_a_true_or_false_choice_with_a_reason(self):
+        from rest_framework.exceptions import ValidationError
+
+        for payload in ({'expected_version': 1, 'reason': 'x'}, {'expected_version': 1, 'reason': 'x', 'place': 'off'}):
+            with self.assertRaises(ValidationError):
+                svc.request_signing_setting(None, 'q', payload)
+
+
 class FieldCatalogueTests(SimpleTestCase):
     def content(self):
         return {'sections': [
@@ -92,6 +150,33 @@ class FieldCatalogueTests(SimpleTestCase):
         self.assertEqual(out['text'], 'Tel. +00 0 000 0000 (office)')
         self.assertEqual(out['rich']['runs'][0]['rpr'], '<w:rPr><w:b/></w:rPr>')
 
+    def test_drafted_tailored_blocks_are_listed_and_filled(self):
+        # A tailored build stores drafted (plain) blocks: tables of strings, paragraphs and headings.
+        content = {'sections': [{'key': 'rft-7', 'number': '7', 'title': 'Contacts', 'blocks': [
+            {'type': 'table', 'columns': ['Item', 'Details'],
+             'rows': [['Name', '[Insert name]'], ['Position', '[Insert position]'], ['Mobile', '[Insert mobile]']]},
+            {'type': 'heading', 'level': 3, 'text': 'This Agreement takes effect from [Insert date]'},
+            {'type': 'paragraph', 'text': 'Purpose [Insert purpose] and [Insert purpose]'},
+            {'type': 'bullets', 'items': ['Plotter [Insert plotter model]']}]}]}
+        fields = proposal_fields.catalogue(content)
+        by_label = {f['label']: f for f in fields}
+        self.assertEqual(by_label['[Insert name]']['kind'], 'person')
+        self.assertEqual(by_label['[Insert position]']['group'], by_label['[Insert name]']['group'])
+        self.assertEqual(by_label['[Insert date]']['kind'], 'finalize')
+        self.assertEqual(by_label['[Insert plotter model]']['kind'], 'software')
+        settings = proposal_fields._settings(svc.version_config(content))
+        blocks = copy.deepcopy(content['sections'][0]['blocks'])
+        chosen = {by_label['[Insert name]']['id']: 'Jane Doe', by_label['[Insert plotter model]']['id']: 'X-100',
+                  next(f['id'] for f in fields if f['label'] == '[Insert purpose]' and f['id'].endswith('|1')): 'Audit'}
+        for fid in sorted(chosen, key=lambda fid: (fid.rsplit('|', 1)[0], -int(fid.rsplit('|', 1)[1]))):
+            _, path, occurrence = fid.split('|')
+            target = proposal_fields._block_at(blocks, tuple(int(i) for i in path.split('.')))
+            proposal_fields._replace_plain(target, settings['pattern'], int(occurrence), chosen[fid])
+        self.assertEqual(blocks[0]['rows'][0], ['Name', 'Jane Doe'])
+        self.assertEqual(blocks[0]['rows'][1], ['Position', '[Insert position]'])
+        self.assertEqual(blocks[2]['text'], 'Purpose [Insert purpose] and Audit')
+        self.assertEqual(blocks[3]['items'], ['Plotter X-100'])
+
     def test_values_cannot_hold_another_field(self):
         with self.assertRaises(Exception):
             proposal_fields._check_value('[Insert name]')
@@ -99,6 +184,26 @@ class FieldCatalogueTests(SimpleTestCase):
 
 
 class FinalizeTests(SimpleTestCase):
+    def test_missing_reference_claims_are_rechecked_after_an_edit(self):
+        content = self.content([], [{'title': 'Company reference list'}])
+        content['build_findings'] = []
+        with mock.patch('proposal_engine.client_content.file_text', side_effect=[
+                'Reference list is attached.', 'Reference list enclosed.', 'Upload Document', 'Upload Document']):
+            svc._check_technical_output(content, 'draft.pdf', 'draft.docx')
+            self.assertEqual(len(content['build_meta']['technical_issues']), 2)
+            svc._check_technical_output(content, 'edit.pdf', 'edit.docx')
+        self.assertEqual(content['build_meta']['technical_issues'], [])
+        self.assertEqual(content['build_findings'], [])
+        self.assertTrue(svc.finalize_blockers(content))
+
+    def test_technical_conflicts_and_pending_decisions_block_finalization(self):
+        content = self.content([])
+        content['build_meta'].update(tailored=True, technical_issues=['Word: contradictory duration'])
+        content['compliance_matrix'] = [{'requirement_id': 'R1', 'release_required': True, 'release_resolved': False},
+                                        {'requirement_id': 'R2', 'release_required': True, 'release_resolved': True}]
+        self.assertEqual(svc.finalize_blockers(content),
+                         ['Word: contradictory duration', 'Review requirement R1: unresolved'])
+
     def content(self, open_fields, missing=(), forms=()):
         return {'sections': [], 'build_meta': {'open_fields': list(open_fields), 'missing_sections': list(missing),
                                                'open_forms': list(forms)}}
@@ -109,19 +214,24 @@ class FinalizeTests(SimpleTestCase):
              {'field': '[Insert date]', 'section': 'Letter', 'number': ''},
              {'field': '[Insert name]', 'section': 'Contacts', 'number': '7'}],
             [{'title': 'Tax Card', 'items': ['4']}], [{'form': 'F1 NDA', 'reason': 'no stored signature'}])
+        content['signing'] = {'place': True, 'by': '7', 'at': '2030-03-01T09:00:00Z'}   # switched ON
         with mock.patch.object(svc, '_signatory_artwork', return_value=(None, None)):
             blockers = svc.finalize_blockers(content)
-        self.assertEqual(len(blockers), 4, blockers)
-        self.assertTrue(any('[Insert name]' in b for b in blockers))
-        self.assertTrue(any('Tax Card' in b for b in blockers))
-        self.assertTrue(any('F1 NDA' in b for b in blockers))
-        self.assertTrue(any('No company stamp' in b for b in blockers))
-        self.assertFalse(any('[Insert date]' in b or '[Insert company stamp]' in b.split(':')[-1] for b in blockers))
+            self.assertEqual(len(blockers), 5, blockers)
+            self.assertTrue(any('[Insert name]' in b for b in blockers))
+            self.assertTrue(any('Tax Card' in b for b in blockers))
+            self.assertTrue(any('F1 NDA' in b for b in blockers))
+            self.assertTrue(any('No company stamp' in b for b in blockers))
+            self.assertTrue(any('No signature' in b for b in blockers))
+            self.assertFalse(any('[Insert date]' in b or '[Insert company stamp]' in b.split(':')[-1] for b in blockers))
+            content['signing'] = {'place': False}   # OFF: nothing to place, nothing missing
+            self.assertEqual(len(svc.finalize_blockers(content)), 3)
 
     def test_only_the_fields_finalize_fills_itself_do_not_stop_it(self):
         content = self.content([{'field': '[Insert company stamp]', 'section': 'Letter'},
                                 {'field': '[Insert date]', 'section': 'Letter'}])
-        with mock.patch.object(svc, '_signatory_artwork', return_value=(None, '/tmp/stamp.png')):
+        content['signing'] = {'place': True}
+        with mock.patch.object(svc, '_signatory_artwork', return_value=('/tmp/sign.png', '/tmp/stamp.png')):
             self.assertEqual(svc.finalize_blockers(content), [])
 
     def test_issue_setting_draft_and_final(self):

@@ -1,0 +1,114 @@
+{
+  "work_type": "study",
+  "title": "Engineering studies (feasibility, conceptual, pre-FEED and technical assessments)",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal practice for engineering studies and technical assessments of oil, gas, petrochemical and utility facilities, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Give {client} a clear, checked answer to the question each study asks: the existing situation, the options, their assessment against agreed criteria and a recommendation {client} can decide on.",
+  "understanding": [
+    "{client} needs a study that establishes the facts of the existing facility, identifies the options and recommends the one that best meets the agreed criteria.",
+    "The value of a study lies in reliable data and transparent assessment, so Rejlers agrees the study basis and the assessment criteria with {client} before the options are developed."
+  ],
+  "objectives": [
+    "Establish the existing situation from {client} data, site visits and the study basis",
+    "Identify the technical options and screen them against the agreed criteria",
+    "Assess the short-listed options in enough detail for {client} to decide",
+    "Recommend a solution with its risks, cost order and next steps"
+  ],
+  "scope_of_services": [
+    ["Data collection and site visit", "Collect and review the {client} data and drawings; confirm the existing conditions on site."],
+    ["Study basis", "Record the design data, criteria, standards and assumptions of the study for {client} agreement."],
+    ["Analysis and calculations", "Carry out the calculations, simulations and checks the study question needs."],
+    ["Options and assessment", "Develop the options and compare them on safety, technical merit, operability, cost and schedule."],
+    ["Recommendation and report", "Recommend the preferred option and set out the next steps in the study report."]
+  ],
+  "disciplines": [
+    ["Process", "Data review, simulations, hydraulic and capacity checks, option development"],
+    ["Mechanical and piping", "Equipment and piping checks, layout and integrity aspects of the options"],
+    ["HSE", "Safety and environmental screening of the options"],
+    ["Cost and planning", "Cost order and schedule of the recommended option"]
+  ],
+  "steps": [
+    ["Kick-off and data review", "Hold the kick-off with {client}; collect drawings, operating data and previous reports; list the data gaps.", "Kick-off minutes and data gap register"],
+    ["Site visit", "Visit the site with {client} operations under the site permit rules; confirm the existing conditions.", "Site visit report"],
+    ["Study basis", "Prepare the study basis: data, criteria, standards and assumptions; agree it with {client}.", "Agreed study basis"],
+    ["Analysis", "Carry out the calculations, simulations and technical checks.", "Calculation notes"],
+    ["Options and assessment", "Develop and compare the options against the agreed criteria; hold an options review with {client}.", "Options assessment and review record"],
+    ["Draft report", "Prepare the draft study report with the recommendation.", "Draft study report"],
+    ["Final report", "Answer {client} comments and issue the final study report.", "Final study report"]
+  ],
+  "durations": [5, 5, 10, 20, 15, 10, 10],
+  "inputs": [
+    "As-built drawings, data sheets and operating data of the facilities studied",
+    "Previous studies and reports that {client} holds on the subject",
+    "{client} standards and specifications that apply",
+    "Access to the site and to {client} operations staff"
+  ],
+  "roles": [
+    ["Project manager", "Single point of contact for {client}; plans and controls the study and reports progress"],
+    ["Lead study engineer", "Owns the study basis, the analysis and the recommendation"],
+    ["Discipline engineers", "Carry out the discipline checks and calculations"],
+    ["Document controller", "Registers, transmittals and the report numbering"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the project manager and the lead study engineer", 3],
+    ["Kick-off meeting", "Agree contacts, data requests and the study schedule with {client}", 7],
+    ["Site access", "Apply for gate passes and inductions for the site visit", 10]
+  ],
+  "deliverables": [
+    "Kick-off minutes and data gap register",
+    "Site visit report",
+    "Study basis",
+    "Calculation notes and simulation results",
+    "Options assessment",
+    "Draft and final study report with the recommendation"
+  ],
+  "review_process": [
+    "Calculations are checked by a second engineer before the results are used.",
+    "The study basis and the options are reviewed with {client} before the report is written.",
+    "{client} comments ({review_period}) on the draft report are answered on the comment sheet before the final issue."
+  ],
+  "qa": [
+    "A project quality plan for the study, based on the Rejlers quality management system",
+    "Independent check of the calculations and simulations",
+    "Review of the report by a senior engineer before issue"
+  ],
+  "checks": [
+    "The study basis agreed with {client} is applied throughout",
+    "Input data is traced to its source and its date",
+    "Calculations and simulations are independently checked",
+    "The recommendation follows from the assessment and the agreed criteria"
+  ],
+  "hse": [
+    ["Site visits", "Permits, inductions, PPE and a job safety analysis before each visit; work under the {client} site rules"],
+    ["Safety in the options", "Each option is screened for safety and environmental aspects before it is recommended"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Report numbering and revisions follow the {client} document control procedure.",
+    "Every issue goes with a transmittal; comment sheets are logged and closed."
+  ],
+  "communication": [
+    ["Kick-off meeting", "At the start", "Study question, data, criteria and schedule"],
+    ["Progress meeting", "Every two weeks or as agreed", "Progress, findings so far and open data"],
+    ["Options review", "Before the draft report", "Options, assessment and the preferred solution"]
+  ],
+  "risks": [
+    ["Incomplete or outdated plant data", "Data gap register at kick-off; site verification; assumptions recorded and confirmed"],
+    ["Criteria not agreed early", "Study basis and assessment criteria agreed with {client} before the options are assessed"],
+    ["Recommendation not accepted", "Options review with {client} before the report is written"]
+  ],
+  "assumptions": [
+    "{client} provides the drawings, data and previous reports at kick-off.",
+    "{client} review time ({review_period}) is outside the Rejlers study time.",
+    "Field measurements and surveys by others are outside the scope unless the tender includes them."
+  ],
+  "exclusions": [
+    "Detailed design of the recommended option, unless the tender includes it"
+  ],
+  "differentiators": [
+    "The study basis and criteria are agreed first, so the recommendation is traceable to what {client} asked for.",
+    "Calculations are independently checked before they are used in the assessment."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}

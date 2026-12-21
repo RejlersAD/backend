@@ -173,14 +173,13 @@ class SubmissionOrderOutlineTests(SimpleTestCase):
         self.assertEqual(by_key['rft-2-b']['shared_from'], ['rft-4-a', 'rft-4-b', 'rft-4-c', 'rft-4-d', 'rft-4-e'])
         self.assertEqual(by_key['rft-2-b']['parts'], [])          # drafted once, at item 4
         execution = by_key['rft-4-a']
-        self.assertEqual(len(execution['parts']), 1)               # no company FEED methodology
-        self.assertIn('awaiting review', execution['parts'][0]['rft_row']['position'])
-        self.assertIn('blocks publication', execution['blocking'])
+        self.assertEqual(len(execution['parts']), 1)               # written new for this tender's scope
+        self.assertNotIn('position', execution['parts'][0]['rft_row'])   # no fixed text for one project
+        self.assertNotIn('blocking', execution)
         from apps.sales.deterministic_authoring import applicability_part
-        blocks, _, _ = applicability_part(execution['parts'][0], [], {'rft_number': 'P05-01-216'})
-        self.assertTrue(blocks[0]['text'].startswith('Item 4 of the Notes to Tenderer – Tenderer Data Requirement '
-                                                     'of RFQ P05-01-216 requires'))
-        self.assertTrue(blocks[1]['text'].startswith('[Insert the reviewed project execution plan text'))
+        blocks, _, _ = applicability_part(execution['parts'][0], [], {'rft_number': 'X-00-001', 'rft_kind': 'RFQ'})
+        self.assertTrue(blocks[0]['text'].startswith('Item 4 of the technical submission table of RFQ X-00-001 requires'))
+        self.assertTrue(blocks[1]['text'].startswith("[Insert Rejlers' response"))
         self.assertNotIn('shared_from', by_key['rft-5'])          # the standalone item owns it
         self.assertTrue(by_key['rft-3']['unsigned'])
         self.assertEqual(by_key['rft-3']['approval'], 'management')
@@ -238,7 +237,7 @@ class SubmissionOrderOutlineTests(SimpleTestCase):
         import tempfile
         from pathlib import Path
 
-        from proposal_engine.authored import adnoc_tender
+        from proposal_engine.authored import client_profile, other_client_names
         from proposal_engine.client_content import scan_technical_files
 
         cfg = {'submission_form': True, 'sections': [
@@ -278,16 +277,18 @@ class SubmissionOrderOutlineTests(SimpleTestCase):
             cfg['sections'].append({'key': 'rft-24-c', 'number': '24.c', 'title': 'Project-specific HSE plan'})
             pages2 = [{'section': 'rft-24-c', 'page': 1, 'editable': True},
                       {'section': 'rft-12', 'page': 2, 'editable': True}]
+            # Any configured client other than this tender's is wrong-client text (settings, not code).
             other = []
-            scan_technical_files(path2, pages2, cfg, other, foreign_client=True)
+            scan_technical_files(path2, pages2, cfg, other, other_clients=other_client_names({'client': 'TAQA'}))
             self.assertEqual([(code, text.split(':')[0]) for _, code, text in other],
-                             [('OTHER_CLIENT_TEXT', '24.c Project-specific HSE plan')])   # references may name ADNOC
+                             [('OTHER_CLIENT_TEXT', '24.c Project-specific HSE plan')])   # references may name others
             own = []
-            scan_technical_files(path2, pages2, cfg, own, foreign_client=False)
+            scan_technical_files(path2, pages2, cfg, own, other_clients=other_client_names({'client': 'ADNOC Onshore'}))
             self.assertEqual(own, [])
-        self.assertTrue(adnoc_tender({'company_name': 'ADNOC Onshore'}))
-        self.assertTrue(adnoc_tender({'client': 'Abu Dhabi National Oil Company'}))
-        self.assertFalse(adnoc_tender({'client': 'Qatar Petrochemical Company (QAPCO)'}))
+        self.assertEqual(client_profile({'company_name': 'ADNOC Onshore'})['name'], 'ADNOC')
+        self.assertEqual(client_profile({'client': 'Abu Dhabi National Oil Company'})['name'], 'ADNOC')
+        self.assertEqual(client_profile({'client': 'Unlisted Client Ltd'}), {})
+        self.assertIsNotNone(other_client_names({'client': 'Unlisted Client Ltd'}).search('TAQA'))
 
     def test_sections_archive_has_one_file_per_item_and_leaves_out_missing_ones(self):
         import io
@@ -356,13 +357,22 @@ class SubmissionOrderOutlineTests(SimpleTestCase):
         row['title'] = 'HSE Questionnaire and HSE Plans'
         row['sub_parts'] = _sub_parts(row)
         row['handler'] = 'parts'
-        cfg = structure_config(load_authored_config(), {'form': 'submission_order', 'sections': [row], 'front': []})
+        # Without folders in the tender data the questionnaire is one enclosed document.
+        plain = structure_config(load_authored_config(), {'form': 'submission_order', 'sections': [row], 'front': []})
+        plain_children = [s for s in plain['sections'] if s.get('parent') == 'rft-24']
+        self.assertEqual([s['number'] for s in plain_children], ['24.a', '24.b', '24.c'])
+        self.assertNotIn('hse_folder', plain_children[-1])
+        # The folders the tender's questionnaire lists (recorded in the reviewed correction).
+        folders = [{'name': 'Policy', 'items': ['A. Policy statement']},
+                   {'name': 'Organisation', 'items': ['A. Organisation chart', 'B. CVs']},
+                   {'name': 'Incident Reporting', 'items': ['A. Investigation procedure', 'B. Sample reports']}]
+        cfg = structure_config(load_authored_config(), {'form': 'submission_order', 'sections': [row], 'front': [],
+                                                        'hse_folders': folders})
         children = [s for s in cfg['sections'] if s.get('parent') == 'rft-24']
-        self.assertEqual([s['number'] for s in children],
-                         ['24.a', *[f'24.a.{i}' for i in range(1, 11)], '24.b', '24.c'])
+        self.assertEqual([s['number'] for s in children], ['24.a', '24.a.1', '24.a.2', '24.a.3', '24.b', '24.c'])
         self.assertEqual(children[3]['title'], 'HSE Folder 03 - Incident Reporting')
-        self.assertEqual(children[3]['checklist'][1], 'B. Samples of near-miss and incident investigation reports')
-        self.assertEqual(children[-1]['hse_folder'], [11, 'Preliminary HSE Plan'])
+        self.assertEqual(children[3]['checklist'][1], 'B. Sample reports')
+        self.assertEqual(children[-1]['hse_folder'], [4, 'Preliminary HSE Plan'])
         from proposal_engine.authored import missing_sections
         procedure_only = missing_sections(cfg, {'rft-24-a-folder-03': ['p.pdf']}, {'rft-24-a-folder-03': ['p.pdf']})
         folder3 = next(m for m in procedure_only if m['key'] == 'rft-24-a-folder-03')
@@ -381,7 +391,7 @@ class SubmissionOrderOutlineTests(SimpleTestCase):
                 names = archive.namelist()
         top = '24 HSE Questionnaire and HSE Plans'
         self.assertIn(f'{top}/Folder 03 Incident Reporting/24.a.3 HSE Folder 03 - Incident Reporting.pdf', names)
-        self.assertIn(f"{top}/Folder 11 Preliminary HSE Plan/24.c {children[-1]['title']}.pdf", names)
+        self.assertIn(f"{top}/Folder 04 Preliminary HSE Plan/24.c {children[-1]['title']}.pdf", names)
         self.assertIn(f"{top}/24.c {children[-1]['title']}.pdf", names)       # printed in both places
         self.assertFalse(any('Folder 01' in name for name in names))          # empty folders left out
 
@@ -488,13 +498,16 @@ class SubmissionOrderOutlineTests(SimpleTestCase):
         self.assertEqual(_client_neutral("ADNOC/COMPANY specifications and COP's", {'client': 'QAPCO'}),
                          "COMPANY specifications and COP's")
         self.assertIn('ADNOC/COMPANY', _client_neutral('ADNOC/COMPANY specifications', {'client': 'ADNOC Onshore'}))
-        blocks, _, _ = bid_input_part({'key': 'schedule', 'heading': 'MASTER SCHEDULE'}, [],
-                                      {'client': 'QAPCO', '_submission_form': True})
-        rows = [row[0] for row in blocks[-1]['rows']]
-        self.assertEqual(rows, list(CALL_OFF_SCHEDULE_ITEMS))
-        self.assertFalse(any(re.search(r'FEED|EPC|HAZ', row) for row in rows))
-        adnoc, _, _ = bid_input_part({'key': 'schedule', 'heading': 'WORK SCHEDULE'}, [], {'client': 'ADNOC Onshore'})
-        self.assertIn('Final study / FEED dossiers and EPC tender packages', [row[0] for row in adnoc[-1]['rows']])
+        # The schedule rows follow the tender's work type (its title), for any client.
+        for client in ('QAPCO', 'ADNOC Onshore'):
+            blocks, _, _ = bid_input_part({'key': 'schedule', 'heading': 'MASTER SCHEDULE'}, [],
+                                          {'client': client, 'tender_title': 'Provision of Design & Drafting Services'})
+            rows = [row[0] for row in blocks[-1]['rows']]
+            self.assertEqual(rows, list(CALL_OFF_SCHEDULE_ITEMS))
+            self.assertFalse(any(re.search(r'FEED|EPC|HAZ', row) for row in rows))
+            study, _, _ = bid_input_part({'key': 'schedule', 'heading': 'WORK SCHEDULE'}, [],
+                                         {'client': client, 'tender_title': 'Study & FEED for Miscellaneous Works'})
+            self.assertIn('Final study / FEED dossiers and EPC tender packages', [row[0] for row in study[-1]['rows']])
 
     def test_interview_results_accept_the_reviewer_statement(self):
         from proposal_engine.authored import load_authored_config, missing_sections

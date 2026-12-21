@@ -45,20 +45,47 @@ def _settings(cfg):
     return field_settings(cfg)
 
 
+def _rich(block):
+    return isinstance(block.get('rich'), dict)
+
+
+def _plain_cells(block):
+    """(row, column, text) of a drafted (plain) table or list: header row -1, items as rows."""
+    if block.get('type') == 'table':
+        for c, value in enumerate(block.get('columns') or []):
+            yield -1, c, value
+        for r, row in enumerate(block.get('rows') or []):
+            for c, value in enumerate(row):
+                yield r, c, value
+    else:
+        for r, value in enumerate(block.get('items') or []):
+            yield r, 0, value
+
+
 def _walk(blocks, path=()):
+    """(path, block, cell) of every text-bearing block. Rich tables nest blocks in cells (path
+    continues inside the cell); a drafted (plain) table or list ends its path at the cell."""
     for index, block in enumerate(blocks):
-        if block.get('type') == 'table':
+        if block.get('type') == 'table' and _rich(block):
             for r, row in enumerate(block['rich']['rows']):
                 first = ' '.join((row['cells'][0]['blocks'][0].get('text') or '').split()) \
                     if row['cells'] and row['cells'][0]['blocks'] else ''
                 for c, cell in enumerate(row['cells']):
                     for item in _walk(cell['blocks'], path + (index, r, c)):
                         yield item[0], item[1], {'table': path + (index,), 'row': r, 'column': c, 'row_label': first}
+        elif not _rich(block) and (block.get('type') == 'table' or block.get('items')):
+            rows = block.get('rows') or []
+            for r, c, value in _plain_cells(block):
+                first = ' '.join(str(rows[r][0] if r >= 0 and rows[r] else '').split()) \
+                    if block.get('type') == 'table' else ''
+                yield (path + (index, r, c), {'text': value if isinstance(value, str) else ''},
+                       {'table': path + (index,), 'row': r, 'column': c, 'row_label': first})
         else:
             yield path + (index,), block, None
 
 
 def _block_at(blocks, path):
+    """The block a field path names, or (plain table or list, row, column) for a drafted cell."""
     block, rest = None, list(path)
     current = blocks
     while rest:
@@ -66,6 +93,8 @@ def _block_at(blocks, path):
         block = current[index]
         if rest:
             r, c = rest.pop(0), rest.pop(0)
+            if not _rich(block):
+                return block, r, c
             current = block['rich']['rows'][r]['cells'][c]['blocks']
     return block
 
@@ -236,29 +265,60 @@ def search_people(actor, quote_id, query):
 
 # --- filling --------------------------------------------------------------------------------
 
-def _replace_occurrence(block, pattern, occurrence, value):
-    """The block with its n-th field replaced by `value` (runs keep their formatting)."""
-    runs = block['rich'].get('runs') or []
-    text = ''.join(run['t'] for run in runs)
+def _replace_text(text, pattern, occurrence, value):
+    matches = list(pattern.finditer(text or ''))
+    if occurrence >= len(matches):
+        raise ValidationError({'fields': 'A field changed since the list was loaded. Refresh and try again.'})
+    start, end = matches[occurrence].span()
+    return text[:start] + value + text[end:]
+
+
+def _replace_plain(target, pattern, occurrence, value):
+    """A drafted (plain) block or cell with its n-th field replaced, in place."""
+    if isinstance(target, tuple):
+        block, r, c = target
+        if block.get('type') == 'table':
+            row = block['columns'] if r < 0 else block['rows'][r]
+            row[c] = _replace_text(row[c], pattern, occurrence, value)
+        else:
+            block['items'][r] = _replace_text(block['items'][r], pattern, occurrence, value)
+        return
+    runs = target.get('runs') or []
+    if runs and ''.join(str(run.get('text') or '') for run in runs) == (target.get('text') or ''):
+        # drafted runs show the text: they change with it, keeping their look
+        target['runs'] = _replace_runs(runs, 'text', pattern, occurrence, value)
+        target['text'] = ''.join(run['text'] for run in target['runs'])
+    else:
+        target['text'] = _replace_text(target.get('text') or '', pattern, occurrence, value)
+
+
+def _replace_runs(runs, key, pattern, occurrence, value):
+    """Runs with their n-th field replaced by `value`: the first run the field touches takes the
+    value (and its look); later ones keep only their text after the field."""
+    text = ''.join(run[key] for run in runs)
     matches = list(pattern.finditer(text))
     if occurrence >= len(matches):
         raise ValidationError({'fields': 'A field changed since the list was loaded. Refresh and try again.'})
     start, end = matches[occurrence].span()
     out, position, inserted = [], 0, False
     for run in runs:
-        run_start, run_end = position, position + len(run['t'])
+        run_start, run_end = position, position + len(run[key])
         position = run_end
         if run_end <= start or run_start >= end:
             out.append(dict(run))
             continue
-        # The first run the field touches takes the value (and its look); later ones keep only
-        # their text after the field.
-        before = run['t'][:max(0, start - run_start)]
-        after = run['t'][end - run_start:] if run_end > end else ''
+        before = run[key][:max(0, start - run_start)]
+        after = run[key][end - run_start:] if run_end > end else ''
         piece = before + ('' if inserted else value) + after
         inserted = True
         if piece:
-            out.append({'t': piece, 'rpr': run.get('rpr')})
+            out.append({**run, key: piece})
+    return out
+
+
+def _replace_occurrence(block, pattern, occurrence, value):
+    """The block with its n-th field replaced by `value` (runs keep their formatting)."""
+    out = _replace_runs(block['rich'].get('runs') or [], 't', pattern, occurrence, value)
     result = copy.deepcopy(block)
     result['rich']['runs'] = out
     result['text'] = ''.join(run['t'] for run in out)
@@ -360,10 +420,13 @@ def request_fill(actor, quote_id, payload):
             key, path, occurrence = fid.split('|')
             indices = tuple(int(i) for i in path.split('.'))
             blocks = sections[key]
-            block = _block_at(blocks, indices)
-            replaced = _replace_occurrence(block, pattern, int(occurrence), chosen[fid])
-            block.clear()
-            block.update(replaced)
+            target = _block_at(blocks, indices)
+            if isinstance(target, tuple) or not _rich(target):   # drafted (tailored) text
+                _replace_plain(target, pattern, int(occurrence), chosen[fid])
+            else:
+                replaced = _replace_occurrence(target, pattern, int(occurrence), chosen[fid])
+                target.clear()
+                target.update(replaced)
             touched[key] = blocks
         from proposal_engine.rich_blocks import RichBlockError, validate_block
 
@@ -371,7 +434,7 @@ def request_fill(actor, quote_id, payload):
             for block in blocks:
                 _reproject(block)
         try:
-            checked = {key: [validate_block(b) for b in blocks] for key, blocks in touched.items()}
+            checked = {key: [validate_block(b) if _rich(b) else b for b in blocks] for key, blocks in touched.items()}
         except RichBlockError as error:
             raise ValidationError({'values': str(error)}) from None
         record = [{'id': fid, 'label': fields[fid]['label'], 'section': fields[fid]['section_key']} for fid in chosen]

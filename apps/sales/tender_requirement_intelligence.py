@@ -7,7 +7,8 @@ import re
 _MODAL = re.compile(r'\b(?:shall|must|(?:is|are) required to|mandatory)\b', re.I)
 _IMPERATIVE = re.compile(r'^\s*(?:[•▪●\uf0b7]\s*)?(?:submit|provide|enclose|attach|complete|sign|include)\b', re.I)
 _CONDITION = re.compile(r'\b(?:if|unless|where applicable|where required|as applicable|when required|'
-                        r'as required|subject to|in the event)\b', re.I)
+                        r'as required|subject to|in the event|on request|upon request|may request|'
+                        r'when requested|where requested|at the request of)\b', re.I)
 _DELIVERABLE = re.compile(r'\b(?:deliverables?|reports?|drawings?|calculations?|registers?|models?|'
                           r'datasheets?|specifications?|studies|schedules?)\b', re.I)
 _PARTIAL = re.compile(r'\b(?:shall|must|should|will|and|or|the|a|an|of|for|to|with|by|from|'
@@ -15,8 +16,12 @@ _PARTIAL = re.compile(r'\b(?:shall|must|should|will|and|or|the|a|an|of|for|to|wi
 _POST_AWARD = re.compile(r'\b(?:after|following|from|upon) (?:the )?(?:contract award|award of (?:the )?contract|'
                          r'notice to proceed|contract execution|effective date)\b', re.I)
 _SCOPE = re.compile(r'\b(?:consultant|bidder|tenderer|contractor|supplier|proposer|vendor)\b', re.I)
-_REFERENCE = re.compile(r'/attach(?:ment|ments)\b|/hse requirements/|\b(?:AGES|GPE|SPEC|MASTER)[-_]|'
-                        r'\bHSE-[A-Z]{2}-ST\d', re.I)
+# Reference material enclosed with a tender: its attachment / HSE folders, and files named by a
+# client standard code ("XXXX-GL-13-002", "XXX-OH-ST07", "XXXX-SD-QAQC-001") or by a drawing /
+# document number alone ("XXXXX-03-80-08-0104"). Read from the names, no client prefixes fixed.
+_REFERENCE = re.compile(r'(?:^|/)attach(?:ment|ments)\b|(?:^|/)hse requirements/', re.I)
+_REFERENCE_CODE = re.compile(r'(?:^|/)(?:[A-Z]{2,6}-){2,3}[A-Z]{0,4}\d{2,4}\b|(?:^|/)[A-Z]{2,8}[-_]\d{2}-\d{2}-\d{2}-\d{4}', re.I)
+_SCOPE_FILE = re.compile(r'\b(?:tor|sow|scope of work|terms of reference)\b', re.I)   # a package's own scope document
 _ROLES = {
     'qs': r'qualification statement|deviation|exception|reservation',
     'personnel': r'curriculum vitae|\bcvs?\b|key personnel|minimum qualification',
@@ -33,7 +38,8 @@ _POSITIVE = {
     'engineering_deliverable': 'Addressed through an engineering deliverable',
     'schedule_commitment': 'Addressed through a schedule commitment',
 }
-_OTHER = {'commercial_workflow': 'Commercial workflow', 'post_award': 'Post-award obligation',
+_OTHER = {'confirmed_gap': 'Confirmed missing technical response',
+          'commercial_workflow': 'Commercial workflow', 'post_award': 'Post-award obligation',
           'not_applicable': 'Not applicable with justification', 'pending_clarification': 'Pending clarification',
           'unresolved_mandatory': 'Unresolved mandatory requirement', 'advisory': 'Advisory requirement'}
 DISPOSITIONS = _POSITIVE | _OTHER
@@ -49,7 +55,9 @@ def _classification(row, governing, reference_material, role_keys, disciplines, 
     value = row['requirement_text']
     condition = _CONDITION.search(value)
     mandatory = bool(_MODAL.search(value) or (governing and _IMPERATIVE.search(value)))
-    applicability = 'conditional' if condition else 'mandatory' if mandatory else 'advisory'
+    optional = re.search(r'\b(?:optional|at (?:the )?(?:bidder|tenderer).s option)\b', value, re.I)
+    applicability = ('conditional' if condition else 'mandatory' if mandatory else
+                     'optional' if optional else 'advisory')
     if re.search(r'\b(?:invoice|payment terms?|price schedule|pricing|liquidated damages|bid bond)\b', value, re.I):
         kind = 'commercial'
     elif re.search(r'\b(?:submit|enclose|upload|attach|sign)\b.{0,100}\b(?:bid|tender|proposal|submission)\b', value, re.I):
@@ -73,11 +81,15 @@ def _classification(row, governing, reference_material, role_keys, disciplines, 
     for code in package_paths.get(None, ()):
         if re.search(rf'(?<!\w){re.escape(code)}(?!\w)', value, re.I):
             packages.add(code)
-    fragments = len(re.findall(r'\b\w+\b', value)) < 5 or bool(_PARTIAL.search(value.rstrip('.')))
-    context = re.search(r'\b(?:COMPANY|ADNOC(?: ONSHORE)?)\s+(?:shall|will|must)\b', value, re.I)
+    revision = re.search(r'\brev(?:ision)?\.?\s+[A-Z]\.?$', value, re.I)
+    fragments = len(re.findall(r'\b\w+\b', value)) < 5 or bool(not revision and _PARTIAL.search(value.rstrip('.')))
+    # A statement of what the client does ("COMPANY shall …"), whatever the tender calls the client.
+    context = re.search(r'\b(?:COMPANY|OWNER|EMPLOYER|CLIENT|PURCHASER)\s+(?:shall|will|must)\b', value)
     subject = _SCOPE.search(value)
     if not row.get('source_id') or not row.get('source_identity'):
         outcome = 'unlinked_candidate'
+    elif row.get('client_answer'):
+        outcome = 'validated' if not fragments else 'incomplete_fragment'
     elif reference_material and not governing:
         outcome = 'reference_applicability_pending'
     elif fragments:
@@ -96,7 +108,8 @@ def _classification(row, governing, reference_material, role_keys, disciplines, 
             'disciplines': matched_disciplines, 'responsible_functions': functions,
             'engineering_deliverable': kind == 'engineering_deliverable', 'package_keys': sorted(packages),
             'suggested_sections': sorted(sections), 'candidate_outcome': outcome,
-            'release_required': (mandatory or bool(condition)) and (governing or outcome == 'validated'),
+            'release_required': bool(row.get('client_answer') or (outcome == 'incomplete_fragment' and mandatory) or (
+                (mandatory or condition or optional) and (governing or outcome == 'validated'))),
             'governing_source': governing}
 
 
@@ -122,7 +135,9 @@ def catalogue(active, superseded, config, packages, primary):
     groups, rows, audit = {}, [], []
     for row in active:
         pathname = row.get('source_path') or row.get('source_file') or ''
-        reference = bool(_REFERENCE.search(pathname.replace('\\', '/')))
+        posix = pathname.replace('\\', '/')
+        reference = bool(_REFERENCE.search(posix) or (_REFERENCE_CODE.search(posix)
+                                                      and not _SCOPE_FILE.search(PurePosixPath(posix).name)))
         # Preserve every standard directive for applicability review. A scope attachment that
         # itself sets bid instructions, or is used by the governing RFT structure, stays binding.
         governing = pathname in governing_paths or (primary(row) and not reference)
@@ -183,7 +198,7 @@ def source_coverage(sources):
 
 def _default_disposition(requirement):
     kind = requirement['kind']
-    if requirement['candidate_outcome'] != 'validated' or requirement['applicability'] == 'conditional':
+    if requirement['candidate_outcome'] != 'validated' or requirement['applicability'] in ('conditional', 'optional'):
         return 'pending_clarification'
     if kind == 'commercial':
         return 'commercial_workflow'
@@ -203,7 +218,7 @@ def valid_review(requirement, review, sections):
     if section.get('kind') not in {'authored', 'evidence', 'not_applicable'}:
         return False
     if disposition == 'not_applicable':
-        return requirement['applicability'] == 'conditional' and basis == requirement['id']
+        return requirement['applicability'] in ('conditional', 'optional') and basis == requirement['id']
     if disposition in {'pending_clarification', 'unresolved_mandatory'}:
         return basis == requirement['id']
     if disposition in {'commercial_workflow', 'post_award'}:
@@ -217,20 +232,123 @@ def valid_review(requirement, review, sections):
         return False
     if disposition == 'engineering_deliverable' and not requirement['engineering_deliverable']:
         return False
-    return disposition in _POSITIVE and any(basis == item.get('id') and item.get('kind') != 'generated'
-                                            and str(item.get('text') or '').strip()
-                                            for item in section.get('paragraphs') or [])
+    paragraph = next((item for item in section.get('paragraphs') or []
+                      if basis == item.get('id') and item.get('kind') != 'generated'), None)
+    text = str((paragraph or {}).get('text') or '').strip()
+    if disposition not in _POSITIVE or not text:
+        return False
+    if disposition == 'approved_qualification':
+        return True
+    from proposal_engine.response_check import compatible_constraints
+
+    return compatible_constraints(requirement['requirement_text'], text)
 
 
-def update_matrix(content, traceability, previous=()):
+_CLIENT_DUTY = re.compile(r'^(?:the\s+)?(?:company|client|employer|purchaser|owner)\s+'
+                          r'(?:shall|will|must|is responsible for)\b', re.I)
+
+
+def reconcile_analysis(requirements, analysis, sections, client=''):
+    """Bring the selected analysis's source roles and targets into the version, not its decisions."""
+    from .tailored_authoring import annual_staff_statement, clarification_controls
+
+    annual = clarification_controls(requirements).get('annual_staff')
+    annual_sources = [r for r in requirements if annual and annual['text'] and r['id'] in annual['answers']]
+    by_id = {r['id']: r for r in analysis.get('matrix') or [] if r.get('id')}
+    targets = {str(s['number']): s['key'] for s in sections if s.get('number')}
+    client = ' '.join(str(client or '').split())
+    actor = re.compile(rf'(?:^|,\s+|\d+\)\s+)(?:the\s+)?{re.escape(client)}\s+(?:end user\s+)?'
+                       r'(?:shall|will|must)\b', re.I) if client else None
+    conditional_clauses = set()
+    for requirement in requirements:
+        text = requirement['requirement_text']
+        if actor and actor.search(text) and not _SCOPE.search(text):
+            requirement['client_responsibility'] = True
+        item = by_id.get(requirement['id'])
+        if not item or (item.get('source'), item.get('page')) != (
+                requirement.get('source_path') or requirement.get('source_file'), requirement.get('page')):
+            continue
+        requirement['source_role'] = item.get('part')
+        clause = (item.get('source'), item.get('page'), requirement.get('clause_location'))
+        if item.get('part') == 'scope' and all(clause):
+            if requirement.get('applicability') == 'conditional':
+                conditional_clauses.add(clause)
+            elif clause in conditional_clauses and re.search(r'\b(?:such|these|those|said)\s+'
+                                                             r'(?:personnel|staff|services|works?|activities)\b', text, re.I):
+                requirement['conditional_context'] = True
+        if annual_sources and item.get('part') == 'scope' and annual_staff_statement(text):
+            packages = set(requirement.get('package_keys') or [])
+            related = [r['id'] for r in annual_sources if not r.get('package_keys')
+                       or packages.intersection(r['package_keys'])]
+            if related:
+                requirement['clarification_review'] = related
+        requirement['evidence_needed'] = item.get('evidence_needed') or []
+        key = targets.get(str(item.get('section_number') or ''))
+        if key:
+            requirement['suggested_sections'] = list(dict.fromkeys([key, *requirement['suggested_sections']]))
+
+
+def _review_group(requirement, row):
+    if row['release_resolved']:
+        return 'Reviewed'
+    if (requirement.get('candidate_outcome') == 'possible_obligation'
+            and requirement['applicability'] == 'optional' and not row['review']):
+        return 'Optional services'
+    if (requirement.get('candidate_outcome') != 'validated'
+            or (row['disposition'] == 'pending_clarification' and row['review'])):
+        return 'Check source and applicability'
+    if requirement.get('client_answer') or requirement.get('amended_by_authority') or requirement.get('clarification_review'):
+        return 'Client clarifications and amendments'
+    text = requirement['requirement_text']
+    if requirement.get('client_responsibility') or (_CLIENT_DUTY.match(text) and not _SCOPE.search(text)):
+        return 'Client responsibilities'
+    role = requirement.get('source_role')
+    if role in ('contract', 'commercial', 'client_standard'):
+        return {'contract': 'Contract review', 'commercial': 'Commercial review',
+                'client_standard': 'Client procedures and standards'}[role]
+    kind = requirement['kind']
+    if kind in ('commercial', 'contractual', 'post_award'):
+        return {'commercial': 'Commercial review', 'contractual': 'Contract review',
+                'post_award': 'Post-award obligations'}[kind]
+    applicability = requirement['applicability']
+    if requirement.get('conditional_context'):
+        return 'Conditional context: verify the trigger'
+    if applicability in ('conditional', 'optional'):
+        return 'Conditional requirements' if applicability == 'conditional' else 'Optional services'
+    evidence = set(requirement.get('evidence_needed') or [])
+    if 'Signed client form' in evidence:
+        return 'Submission instructions and forms'
+    if evidence - {'Schedule', 'Procedure or plan'} or re.search(r'\bcompany profile\b', text, re.I):
+        return 'Company evidence review'
+    if kind == 'submission_instruction' or role in ('instructions', 'form'):
+        return 'Submission instructions and forms'
+    if not row['release_required']:
+        return 'Advisory items'
+    if row['constraint_review']:
+        return 'Check quantities, timing, formats or exclusions'
+    if row['response_status'] == 'answered':
+        return 'Draft responses awaiting verification'
+    if re.search(r'\b(?:following|below|as follows)\s*[:.]?$|:\s*$', text, re.I):
+        return 'Check source and applicability'
+    if re.search(r'\b(?:contract rates?|at (?:the )?contractor[’\']s expense|without escalation)\b', text, re.I):
+        return 'Commercial review'
+    if (role != 'scope' or applicability != 'mandatory' or kind not in ('technical_scope', 'engineering_deliverable')
+            or re.search(r'\b(?:optional|at (?:the )?(?:bidder|tenderer).s option)\b', text, re.I)):
+        return 'Check source and applicability'
+    return None
+
+
+def update_matrix(content, traceability, previous=(), *, responses=None):
     """Derive metrics and dispositions from canonical requirements and current proposal evidence."""
-    prior = {row['requirement_id']: row.get('review') for row in previous}
+    prior = {row['requirement_id']: row for row in previous}
+    tailored = bool((content.get('build_meta') or {}).get('tailored'))
     sections = {item['key']: item for item in content['sections']}
     matrix = []
     for requirement in content['requirement_matrix']:
         rid = requirement['id']
         where = sorted(traceability.get(rid) or [])
-        review = prior.get(rid)
+        previous_row = prior.get(rid, {})
+        review = previous_row.get('review')
         verified = valid_review(requirement, review, sections)
         disposition = review['disposition'] if verified else _default_disposition(requirement)
         resolved = verified and disposition in (_POSITIVE.keys() | {'commercial_workflow', 'post_award', 'not_applicable'})
@@ -243,6 +361,33 @@ def update_matrix(content, traceability, previous=()):
                        'substantively_addressed': verified and disposition in _POSITIVE,
                        'authority': requirement.get('authority') or '', 'evidence_reference': [review['basis']] if verified else [],
                        'review_note': review['note'] if verified else ''})
+        if tailored:
+            # A review changes the disposition, not the last rendered text. Edits supply fresh matches.
+            if responses is None:
+                match = {'status': previous_row.get('response_status'), 'response': previous_row.get('response_excerpt'),
+                         'constraint_review': previous_row.get('constraint_review'),
+                         'possible_coverage': previous_row.get('possible_coverage')}
+            else:
+                match = responses.get(rid, {})
+            matched = match.get('status') == 'answered'
+            row = matrix[-1]
+            row.update(response_status='answered' if matched else 'needs_checking',
+                       response_label='Draft match' if matched else 'Needs checking',
+                       response_excerpt=match.get('response') or '',
+                       possible_coverage=match.get('possible_coverage'),
+                       constraint_review=bool(match.get('constraint_review')))
+            group = _review_group(requirement, row)
+            row['can_confirm_gap'] = group is None
+            row['review_group'] = group or ('Possible existing coverage: verify the passage' if row['possible_coverage']
+                                            else 'Technical scope: check coverage and applicability')
+            gap_section = sections.get((review or {}).get('section_key')) or {}
+            if (responses is None and row['can_confirm_gap'] and review and review.get('disposition') == 'confirmed_gap'
+                    and review.get('basis') == rid and review.get('reviewer_id') and review.get('note')
+                    and gap_section.get('kind') == 'authored' and not gap_section.get('approved')
+                    and review.get('section_basis') and review['section_basis'] == gap_section.get('requirement_review_basis')):
+                row.update(disposition='confirmed_gap', compliance_status=DISPOSITIONS['confirmed_gap'],
+                           review_group='Confirmed missing technical responses', review=review,
+                           review_note=review['note'], can_confirm_gap=False)
     content['compliance_matrix'] = matrix
     audit = content['requirement_normalization']['audit']
     counts = Counter(item['outcome'] for item in audit)
@@ -264,6 +409,17 @@ def update_matrix(content, traceability, previous=()):
                                                         for row in matrix),
                     superseded_requirements=counts['superseded'], duplicate_requirements=counts['duplicate'])
     coverage['addressed'] = coverage['substantively_addressed']
+    if tailored:
+        matched = sum(row['response_status'] == 'answered' for row in matrix)
+        coverage.update(answered=matched, needs_checking=len(matrix) - matched,
+                        confirmed_gaps=sum(row['disposition'] == 'confirmed_gap' for row in matrix),
+                        review_groups=dict(Counter(row['review_group'] for row in matrix)),
+                        unmatched_groups=dict(Counter(row['review_group'] for row in matrix
+                                                      if row['response_status'] == 'needs_checking')),
+                        source_review=sum(not item.get('requirement_id') and item['outcome'] in (
+                            'incomplete_fragment', 'possible_obligation', 'unlinked_candidate',
+                            'reference_applicability_pending') for item in audit),
+                        audit_outcomes=dict(counts))
     from .proposal_commitments import commitment_coverage
 
     content['engineering_commitments'] = commitment_coverage(content['requirement_matrix'], content['sections'], matrix)

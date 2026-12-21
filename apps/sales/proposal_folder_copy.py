@@ -49,6 +49,9 @@ def folder_source(actor, quote_id):
 
 def copy_from_bid(actor, quote_id, source_deal_id, request_id):
     """Copy a past bid's Technical Proposal folder (in RADAI) into this bid, in Thomas's layout."""
+    from proposal_engine.inputs import refuse
+
+    refuse("A past bid's Technical Proposal folder")
     from .bid_preparation import visible_deals
     from .private_attachments import download_private_file
     from .proposal_folder_update import PROPOSAL_FOLDER, technical_proposal_files
@@ -80,6 +83,9 @@ MAX_ZIP_RATIO = 200
 
 def copy_from_zip(actor, quote_id, uploaded, request_id):
     """Copy a past bid's Technical Proposal folder uploaded as a ZIP (e.g. a bid never kept in RADAI)."""
+    from proposal_engine.inputs import refuse
+
+    refuse("A past bid's Technical Proposal folder")
     from .proposal_folder_update import ROOT_SEGMENT
     from .zip_import import _safe_path, max_entry_bytes
 

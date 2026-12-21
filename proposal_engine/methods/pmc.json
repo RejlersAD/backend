@@ -1,0 +1,98 @@
+{
+  "work_type": "pmc",
+  "title": "Project management consultancy (PMC)",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal project management consultancy practice for capital projects, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Act for {client} to manage the project and its contractors: plan, control and report scope, schedule, cost, quality and HSE, so that {client} decides on facts and the project is delivered as approved.",
+  "understanding": [
+    "{client} needs a project management team that represents its interests, controls the contractors' work and gives {client} a clear view of the project at all times.",
+    "Rejlers sets up the project controls and procedures at the start, reviews the contractors' deliverables and progress against them, and raises issues early with a proposed action."
+  ],
+  "objectives": [
+    "Set up the project procedures, controls and reporting for {client}",
+    "Control the contractors' scope, schedule, cost, quality and HSE",
+    "Review the contractors' engineering and documents on behalf of {client}",
+    "Report the project status and the risks with proposed actions"
+  ],
+  "scope_of_services": [
+    ["Project set-up", "Project procedures, organisation, controls and reporting."],
+    ["Planning and cost control", "Baseline schedule and budget, progress measurement, forecasts and change control."],
+    ["Engineering management", "Review of the contractors' engineering and documents."],
+    ["Quality and HSE management", "Audits, surveillance and follow-up of the contractors' quality and HSE performance."],
+    ["Reporting", "Monthly reports and dashboards for {client} management."]
+  ],
+  "steps": [
+    ["Mobilisation and set-up", "Mobilise the PMC team; issue the project procedures and the control plan.", "Project procedures and control plan"],
+    ["Baselines", "Agree the scope, schedule and budget baselines with {client}.", "Approved baselines"],
+    ["Control and review", "Control the contractors' progress, changes, documents, quality and HSE.", "Progress records and review comments"],
+    ["Reporting", "Report the status, forecasts and risks to {client}.", "Monthly reports"],
+    ["Close-out", "Close the contracts and hand over the records to {client}.", "Close-out report"]
+  ],
+  "durations": [15, 15, 0, 0, 20],
+  "inputs": [
+    "The project scope, budget and schedule approved by {client}",
+    "The contracts and procedures of the contractors to be managed",
+    "{client} standards and approval authorities"
+  ],
+  "roles": [
+    ["PMC project manager", "Leads the PMC team and is the single point of contact for {client}"],
+    ["Project control lead", "Planning, cost control, progress and change control"],
+    ["Engineering manager", "Review of the contractors' engineering"],
+    ["Quality and HSE leads", "Surveillance and audits of the contractors"],
+    ["Document controller", "Project document system and records"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the PMC project manager and the leads", 5],
+    ["Kick-off meeting", "Agree the organisation, authorities and reporting with {client}", 10],
+    ["Project procedures", "Issue the project procedures and the control plan", 20]
+  ],
+  "deliverables": [
+    "Project procedures and control plan",
+    "Approved scope, schedule and budget baselines",
+    "Review comments on the contractors' deliverables",
+    "Monthly progress reports and dashboards",
+    "Close-out report"
+  ],
+  "review_process": [
+    "The contractors' deliverables are reviewed against the contract and the {client} standards.",
+    "Review comments are tracked until the contractor closes them."
+  ],
+  "qa": [
+    "A PMC quality plan based on the Rejlers quality management system",
+    "Planned audits and surveillance of each contractor"
+  ],
+  "checks": [
+    "Progress is measured against the approved baselines",
+    "Changes are assessed and approved before the work on them starts"
+  ],
+  "hse": [
+    ["Contractor HSE oversight", "Surveillance and audits of the contractors' HSE performance"],
+    ["Incident follow-up", "Every incident investigated and its actions tracked to closure"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE lead for this contract]"]
+  ],
+  "document_control": [
+    "One project document system with controlled access for {client} and the contractors.",
+    "Every document and comment tracked to closure."
+  ],
+  "communication": [
+    ["Project meeting", "Weekly", "Progress, issues and decisions"],
+    ["Management report", "Monthly", "Status, forecasts, risks and decisions needed"]
+  ],
+  "risks": [
+    ["Contractor delay", "Early warning from progress measurement; recovery plans required from the contractor"],
+    ["Uncontrolled changes", "Change control procedure applied to every change"]
+  ],
+  "assumptions": [
+    "{client} delegates the authorities the PMC needs, as stated in the contract.",
+    "The contractors are bound by their contracts to work with the PMC."
+  ],
+  "exclusions": [
+    "Engineering, procurement and construction work of the contractors"
+  ],
+  "differentiators": [
+    "Issues raised early with a proposed action, so that {client} decides on facts.",
+    "One set of project controls for all contractors."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}

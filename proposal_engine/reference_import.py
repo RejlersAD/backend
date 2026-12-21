@@ -85,6 +85,9 @@ def _child_for(heading, children):
 
 def split_reference(path, sections):
     """{section key: {'blocks', 'divider'}} and a report [(key, how matched, text)]."""
+    from .inputs import refuse
+
+    refuse('Imported approved proposal text')
     document = Document(path)
     elements = [e for e in document.element.body if e.tag != w('sectPr')]
     cover_end = next((i for i, e in enumerate(elements) if e.find(f'{w("pPr")}/{w("sectPr")}') is not None), None)

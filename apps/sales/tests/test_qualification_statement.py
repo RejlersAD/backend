@@ -1,4 +1,4 @@
-"""Qualification Statement in the approved Rejlers layout (Q-101505 Rev 0)."""
+"""Qualification Statement in the Rejlers company form's layout."""
 import copy
 from unittest.mock import patch
 
@@ -74,13 +74,16 @@ class QualificationWithoutAITests(SimpleTestCase):
         row = next(block for block in result['blocks'] if block['type'] == 'table')['rows'][0]
         self.assertIn("assume that the existing plant's as-built 3D Review Model will be provided by COMPANY", row[2])
 
-    def test_nothing_to_qualify_gives_the_plain_compliance_statement(self):
+    def test_nothing_found_never_states_full_compliance_automatically(self):
+        # RADAI_PROPOSAL_RULES §7: a person completes the qualifications or confirms there are none.
         part, cfg = part_and_config('deterministic')
         result = qs.draft_qualification(part, [], [], FACTS, cfg)
-        self.assertIn('We hereby confirm that our Bid is in full and strict compliance with all the requirements '
-                      'stipulated in the RFT.', texts(result['blocks']))
-        self.assertEqual(texts(result['blocks']).count('No qualifications.'), 2)
-        self.assertFalse([block for block in result['blocks'] if block['type'] == 'table'])
+        body = ' '.join(texts(result['blocks']))
+        self.assertNotIn('stipulated in the RFT.', body)
+        self.assertIn('stipulated in the RFT, except for the following qualifications:', body)
+        self.assertNotIn('No qualifications.', body)
+        tables = [block for block in result['blocks'] if block['type'] == 'table']
+        self.assertEqual([table['rows'] for table in tables], [[qs.OPEN_ROW]] * 2)
 
     def test_ordinary_requirements_are_not_qualified(self):
         part, cfg = part_and_config('deterministic')

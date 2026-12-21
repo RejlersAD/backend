@@ -223,7 +223,7 @@ def update_package(source, target, rules, legacy=()):
 
 
 def renamed(name, rules):
-    """The file name with the bid identification replaced (e.g. "Cov Page Q-101505.docx")."""
+    """The file name with the bid identification replaced (e.g. "Cov Page Q-000001.docx")."""
     stem, dot, ext = name.rpartition('.')
     if not dot:
         stem, ext = name, ''

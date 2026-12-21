@@ -334,20 +334,34 @@ def _selected_matrix(quote, actor):
     return matrix
 
 
+def _signing_switched(content):
+    signing = (content or {}).get('signing') or {}
+    if not signing.get('by'):
+        return None
+    from django.contrib.auth import get_user_model
+
+    person = get_user_model().objects.filter(pk=signing['by']).first()
+    name = (person.get_full_name() or person.get_username()) if person else 'a former user'
+    return {'by': name, 'at': signing.get('at')}
+
+
 def _serialize_version(row, *, history=False):
-    from .proposal_engine_service import version_config, with_generated_pages
+    from .proposal_engine_service import signing_placed, version_config, with_generated_pages, with_resolved_dates
     from .proposal_evidence import evidence_section_keys, replacing_section_keys
     cfg = version_config(row.content)
     value = {
         'id': str(row.pk),
         'version': row.version,
-        'content': row.content if history else with_generated_pages(row.content, row.version),
+        'content': row.content if history else with_resolved_dates(with_generated_pages(row.content, row.version)),
         # Sections that accept uploaded documents (evidence sections, and Specific HSE Requirements).
         'evidence_sections': evidence_section_keys(cfg),
         'evidence_replaces': replacing_section_keys(cfg),
         # Sections whose headings use the template's numbered Heading styles (shown as printed when editing).
         'numbered_sections': [section['key'] for section in cfg.get('sections') or [] if section.get('numbered_headings')],
         'content_sha256': row.content_sha256,
+        # Signature and company stamp switch (OFF unless a person switched it ON), and who/when.
+        'signing_place': signing_placed(row.content),
+        'signing_switched': _signing_switched(row.content),
         'created_at': row.created_at.isoformat(),
         'reason': row.reason,
     }
@@ -463,10 +477,14 @@ def review_workspace(actor, quote_id, payload):
 
         from .tender_requirement_intelligence import update_matrix, valid_review
 
-        if not isinstance(decisions, list) or len(decisions) > 100 or (decisions and not payload['approved']):
-            raise ValidationError({'requirement_reviews': 'Provide up to 100 requirement decisions with section approval.'})
+        if not isinstance(decisions, list) or len(decisions) > 100:
+            raise ValidationError({'requirement_reviews': 'Provide up to 100 requirement decisions.'})
         modified_section['requirement_review_basis'] = (
             modified_section.get('requirement_review_basis') or str(uuid4())) if payload['approved'] else None
+        if decisions and not payload['approved']:
+            modified_section['requirement_review_basis'] = (
+                None if sections[section_key].get('approved') else sections[section_key].get('requirement_review_basis')
+            ) or str(uuid4())
         traceability = {row['requirement_id']: row.get('sections') or []
                         for row in content['traceability_matrix'] if row.get('result') == 'mapped'}
         requirements = {row['id']: row for row in content['requirement_matrix']}
@@ -484,7 +502,11 @@ def review_workspace(actor, quote_id, payload):
             seen.add(rid)
             review = {**decision, 'note': note, 'reviewer_id': str(actor.pk), 'section_key': section_key,
                       'section_basis': modified_section['requirement_review_basis']}
-            if not valid_review(requirements[rid], review, {section_key: modified_section}):
+            if not payload['approved']:
+                if (review['disposition'] != 'confirmed_gap' or review['basis'] != rid
+                        or modified_section.get('kind') != 'authored' or not prior[rid].get('can_confirm_gap')):
+                    raise ValidationError({'requirement_reviews': 'Only a missing technical response can be confirmed on return.'})
+            elif not valid_review(requirements[rid], review, {section_key: modified_section}):
                 raise ValidationError({'requirement_reviews': 'Choose a supported disposition and evidence in this section.'})
             prior[rid] = {**prior[rid], 'review': review}
         update_matrix(modified, traceability, prior.values())

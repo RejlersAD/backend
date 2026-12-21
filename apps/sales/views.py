@@ -1661,6 +1661,12 @@ class QuoteViewSet(viewsets.ModelViewSet):
             latest = _quote(request.user, pk).technical_proposal_versions.order_by('-version').first()
             if latest is not None and latest.content.get('template_version') == TEMPLATE_VERSION:
                 payload = request.data
+                if isinstance(payload, dict) and set(payload) == {'expected_version', 'reason', 'evidence_only'} and payload['evidence_only'] is True:
+                    from .proposal_engine_service import request_evidence_edit
+
+                    job, _ = request_evidence_edit(request.user, pk, section_key, payload)
+                    return Response({'job': job}, status=status.HTTP_202_ACCEPTED,
+                                    headers={'Cache-Control': 'no-store, private'})
                 if not isinstance(payload, dict) or set(payload) != {'expected_version', 'reason'}:
                     raise ValidationError({'detail': 'Provide expected_version and reason.'})
                 if payload.get('expected_version') != latest.version:
@@ -1689,6 +1695,13 @@ class QuoteViewSet(viewsets.ModelViewSet):
         """Reviewer header/footer text; every page is re-rendered (no AI)."""
         from .proposal_engine_service import request_layout_edit
         job, _ = request_layout_edit(request.user, pk, request.data)
+        return Response({'job': job}, status=status.HTTP_202_ACCEPTED, headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path='workspace/signing')
+    def technical_proposal_workspace_signing(self, request, pk=None):
+        """Signature and company stamp placement ON/OFF; every page is re-rendered (no AI)."""
+        from .proposal_engine_service import request_signing_setting
+        job, _ = request_signing_setting(request.user, pk, request.data)
         return Response({'job': job}, status=status.HTTP_202_ACCEPTED, headers={'Cache-Control': 'no-store, private'})
 
     @action(detail=True, methods=['get', 'post'], url_path='workspace/fields')
@@ -1807,6 +1820,19 @@ class QuoteViewSet(viewsets.ModelViewSet):
             raise ValidationError({'detail': 'The tender scope takes no parameters.'})
         return Response(scope_projection(request.user, pk), headers={'Cache-Control': 'no-store, private'})
 
+    @action(detail=True, methods=['get', 'post'], url_path='workspace/tender-analysis')
+    def technical_proposal_workspace_tender_analysis(self, request, pk=None):
+        """Tender analysis and requirement matrix (DEC-TP-004): GET the latest, POST queues one."""
+        from .tender_analysis import analysis_projection, request_analysis
+        headers = {'Cache-Control': 'no-store, private'}
+        if request.method == 'GET':
+            if request.query_params:
+                raise ValidationError({'detail': 'The tender analysis takes no parameters.'})
+            return Response(analysis_projection(request.user, pk), headers=headers)
+        job, created = request_analysis(request.user, pk, dict(request.data))
+        return Response({'job': job}, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK,
+                        headers=headers)
+
     @action(detail=True, methods=['get'], url_path=r'workspace/jobs/(?P<job_id>[^/]+)')
     def technical_proposal_workspace_job(self, request, pk=None, job_id=None):
         """Standard build job status; `latest` returns the proposal's most recent job."""
@@ -1814,7 +1840,11 @@ class QuoteViewSet(viewsets.ModelViewSet):
         from .proposal_engine_service import job_status
         from .proposal_workspace_service import _quote
         if job_id == 'latest':
-            latest = ProposalBuildJob.objects.filter(quote=_quote(request.user, pk)).order_by('-created_at').first()
+            # Tender analysis jobs (DEC-TP-004) have their own endpoint; the build status ignores them,
+            # except the analysis Generate queued before its build (it leads to that build).
+            latest = (ProposalBuildJob.objects.filter(quote=_quote(request.user, pk))
+                      .exclude(Q(summary__mode='tender_analysis') & ~Q(summary__has_key='next_build'))
+                      .order_by('-created_at').first())
             if latest is None:
                 return Response({'job': None}, headers={'Cache-Control': 'no-store, private'})
             job_id = str(latest.pk)

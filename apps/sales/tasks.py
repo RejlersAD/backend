@@ -129,7 +129,7 @@ def import_opportunity_zip(zip_import_id):
 @shared_task(ignore_result=True, soft_time_limit=30, time_limit=45)
 def dispatch_proposal_builds():
     """Re-dispatch due standard proposal builds (DEC-TP-001); SQL rows are the source of truth."""
-    from .proposal_engine_service import due_build_ids, engine_enabled
+    from .proposal_engine_service import due_build_ids, engine_enabled, proposal_task
     if not engine_enabled():
         return {'dispatched': 0}
     dispatched, started = 0, monotonic()
@@ -137,7 +137,7 @@ def dispatch_proposal_builds():
         if monotonic() - started >= 20:
             break
         try:
-            build_technical_proposal.delay(str(job_id))
+            proposal_task(job_id).delay(str(job_id))
             dispatched += 1
         except Exception:
             break  # rows remain due for the next Beat tick
@@ -147,6 +147,16 @@ def dispatch_proposal_builds():
 @shared_task(ignore_result=True, acks_late=True, reject_on_worker_lost=True,
              soft_time_limit=1500, time_limit=1740)
 def build_technical_proposal(job_id):
+    from .proposal_engine_service import run_build_job
+    return run_build_job(job_id)
+
+
+# A tender analysis job (DEC-TP-004) reads every selected tender PDF, with OCR for scanned tables:
+# a large tender takes longer than a build, so it has its own time limit (below the analysis lease,
+# ANALYSIS_LEASE_SECONDS in proposal_engine_service) and finishes without a retry.
+@shared_task(ignore_result=True, acks_late=True, reject_on_worker_lost=True,
+             soft_time_limit=3600, time_limit=3780)
+def analyse_tender_for_proposal(job_id):
     from .proposal_engine_service import run_build_job
     return run_build_job(job_id)
 

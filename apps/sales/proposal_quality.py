@@ -1,6 +1,6 @@
 """Proposal quality blockers (DEC-TP-002).
 
-From the defects of submitted bids Q-101505 and Q-101699. They are ERROR build findings, so the
+From defects found in earlier submitted bids. They are ERROR build findings, so the
 publication validator blocks sending; the Planning checks are repeated live at send time because
 Planning can change after a build.
 """
