@@ -223,7 +223,9 @@ class AnalysisThenBuildTests(TestCase):
         analysis.refresh_from_db()
         analysis.summary['analysis']['client_forms'] = {'1': [client_form]}
         analysis.save(update_fields=['summary'])
-        built = run_build_job(str(build.pk))
+        with patch('apps.sales.proposal_engine_service._tender',
+                   side_effect=AssertionError('completed analysis was reprocessed')):
+            built = run_build_job(str(build.pk))
         self.assertEqual(built['status'], 'succeeded', built)
         version = self.quote.technical_proposal_versions.get(version=built['version'])
         qs = next(s for s in version.content['sections'] if s['key'] == 'qs')
