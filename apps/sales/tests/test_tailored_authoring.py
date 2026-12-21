@@ -178,6 +178,21 @@ class SectionWritingTests(SimpleTestCase):
         self.assertEqual(blocks[1]['items'], ['The tender recommends that Rejlers also survey the nearby pipe racks.'])
         self.assertNotIn('NWP shall provide access', texts(blocks))
 
+    def test_promotional_client_context_is_not_printed_as_a_project_objective(self):
+        from apps.sales.tailored_authoring import package_scope_blocks
+
+        package = {'number': 1, 'title': 'Transformation', 'scope': {
+            'background': [], 'objectives': [
+                {'text': 'NWP is a world-class regional energy operator established in 1998.', 'answers': ['O1']},
+                {'text': 'Design and implement a standardized ERP template across the organization.', 'answers': ['O2']},
+            ], 'work': [], 'interfaces': [], 'deliverables': [], 'periods': [],
+        }}
+        blocks = package_scope_blocks(package, {'client': 'NWP'}, ('objectives',))
+        body = texts(blocks)
+        self.assertNotIn('world-class', body)
+        self.assertIn('Design and implement a standardized ERP template', body)
+        self.assertEqual(blocks[0]['answers'], ['O2'])
+
     def test_methodology_is_grouped_from_tender_actions_and_excludes_client_duties(self):
         from apps.sales.tailored_authoring import tender_method_rows
 

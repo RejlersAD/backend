@@ -677,7 +677,11 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
         if texts:
             blocks.append(_answering(_p(' '.join(texts)), answers))
     if 'objectives' in subjects:
-        texts, answers = _scope_items(package, 'objectives', lambda t: as_statement(t, client).rstrip('.:'))
+        promotional = re.compile(
+            r'\b(?:world[- ]class|largest|leading|leader|award-winning|heritage|founded|established\s+in)\b', re.I)
+        texts, answers = _scope_items(
+            package, 'objectives',
+            lambda t: '' if promotional.search(t) else as_statement(t, client).rstrip('.:'))
         texts = [t for t in texts if not re.search(r'\b(?:following|as\s+follows|below)\b', t, re.I)]
         if texts:
             blocks.append(_answering(_bullets(f"The work is to achieve the following for {client}:", texts), answers))

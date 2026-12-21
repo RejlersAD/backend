@@ -316,6 +316,18 @@ class StatementTests(unittest.TestCase):
         self.assertEqual(as_statement('The CONTRACTOR shall provide site support', 'NWP'),
                          'Rejlers will provide site support.')
 
+    def test_vague_objective_is_rewritten_without_changing_the_source_problem(self):
+        from proposal_engine.scope_reader import as_statement
+
+        self.assertEqual(
+            as_statement('Fragmented processes constrain the ability to leverage group-wide synergies.', 'NWP'),
+            'Fragmented processes constrain group-wide standardization and coordination.',
+        )
+        self.assertEqual(
+            as_statement('The template accelerates deployment by leveraging existing configurations.', 'NWP'),
+            'The template accelerates deployment using existing configurations.',
+        )
+
 
 class UnnumberedDocumentTests(unittest.TestCase):
     def test_a_document_without_numbers_reads_as_before(self):
