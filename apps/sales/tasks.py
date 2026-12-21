@@ -129,18 +129,15 @@ def import_opportunity_zip(zip_import_id):
 @shared_task(ignore_result=True, soft_time_limit=30, time_limit=45)
 def dispatch_proposal_builds():
     """Re-dispatch due standard proposal builds (DEC-TP-001); SQL rows are the source of truth."""
-    from .proposal_engine_service import due_build_ids, engine_enabled, proposal_task
+    from .proposal_engine_service import _dispatch, due_build_ids, engine_enabled
     if not engine_enabled():
         return {'dispatched': 0}
     dispatched, started = 0, monotonic()
     for job_id in due_build_ids():
         if monotonic() - started >= 20:
             break
-        try:
-            proposal_task(job_id).delay(str(job_id))
+        if _dispatch(job_id):
             dispatched += 1
-        except Exception:
-            break  # rows remain due for the next Beat tick
     return {'dispatched': dispatched}
 
 
