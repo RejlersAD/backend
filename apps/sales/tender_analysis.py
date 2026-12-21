@@ -11,13 +11,48 @@ documents from past bids) can be reached. No AI service is called.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
+import signal
 
 from django.db import IntegrityError, transaction
 from rest_framework.exceptions import ValidationError
 
 ANALYSIS_MODE = 'tender_analysis'
 MAX_CONFIRMED = 200
+
+
+class AnalysisStageTimeout(Exception):
+    def __init__(self, stage, seconds):
+        self.stage, self.seconds = stage, seconds
+        super().__init__(f'{stage} exceeded {seconds} seconds')
+
+
+@contextmanager
+def analysis_stage_limit(stage, seconds):
+    """Bound one analysis phase on the production worker's main thread."""
+    if not hasattr(signal, 'SIGALRM') or not seconds:
+        yield
+        return
+
+    def expired(_signum, _frame):
+        raise AnalysisStageTimeout(stage, seconds)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _analysis_progress(job, stage, message):
+    from .models import ProposalBuildJob
+
+    summary = {**(job.summary or {}), 'stage': stage, 'message': message}
+    ProposalBuildJob.objects.filter(pk=job.pk, lease_token=job.lease_token).update(summary=summary)
+    job.summary = summary
 
 
 def _client_record(quote):
@@ -182,8 +217,12 @@ def run_analysis(quote, actor, job):
         report = Report.objects.filter(opportunity=quote.deal, requested_by=actor).first()
         added = governing_partial_sources(report, job.source_keys) if report is not None else []
         keys = list(job.source_keys) + [row['source_key'] for row in added]
-        requirements, sources, precedence = gather_tender(quote, actor, keys)
-        flagged = source_guard(sources)
+        _analysis_progress(job, 'read_sources', f'Reading {len(keys)} selected source(s)')
+        with analysis_stage_limit('Read tender sources', 300):
+            requirements, sources, precedence = gather_tender(quote, actor, keys)
+        _analysis_progress(job, 'classify_sources', f'Classifying {len(sources)} readable source(s)')
+        with analysis_stage_limit('Classify tender sources', 120):
+            flagged = source_guard(sources)
         excluded = {item['source_key'] for item in flagged if item['source_key'] not in confirmed}
         for item in flagged:
             item['confirmed'] = item['source_key'] in confirmed
@@ -191,32 +230,55 @@ def run_analysis(quote, actor, job):
             removed = {source['source_id'] for source in sources if source['source_key'] in excluded}
             sources = [source for source in sources if source['source_key'] not in excluded]
             requirements = [row for row in requirements if row.get('source_id') not in removed]
+        _analysis_progress(job, 'submission_order', 'Checking the tender submission order')
         structure, structure_error = None, ''
         try:
-            structure = _rft_structure(quote, actor, sources, job.source_snapshot)
-        except RFTStructureError as error:
-            fallback = derived_structure(sources, None, job.source_snapshot, error.message, config()['standard_order'])
+            with analysis_stage_limit('Read submission order', 180):
+                structure = _rft_structure(quote, actor, sources, job.source_snapshot)
+        except (RFTStructureError, AnalysisStageTimeout) as error:
+            fallback = derived_structure(
+                sources, None, job.source_snapshot,
+                error.message if isinstance(error, RFTStructureError) else str(error),
+                config()['standard_order'],
+            )
             if fallback['derived'] == DERIVED_TENDER:
                 structure = fallback
+                structure_error = fallback['derived_reason']
             else:
                 structure_error = fallback['derived_reason']
         cfg = structure_config(config(), structure)
-        pool = excerpt_pool(requirements, sources, cfg['author']['max_excerpt_chars'])
-        catalogued, _ = catalogue(requirements, precedence['superseded'], cfg, package_register(pool),
-                                  is_primary_requirement)
-        _, provenance = proposal_facts(quote, pool, cfg, 1)
-        analysis = analyse(sources, catalogued, structure=structure, structure_error=structure_error,
-                           precedence=precedence, facts=provenance, client_record=_client_record(quote))
-    analysis['quantity_tables'], analysis['client_forms'], table_errors = read_tender_pdfs(
-        quote, actor, sources, form_requests(structure))
+        _analysis_progress(job, 'catalogue_requirements', f'Cataloguing {len(requirements)} requirement(s)')
+        with analysis_stage_limit('Catalogue tender requirements', 600):
+            pool = excerpt_pool(requirements, sources, cfg['author']['max_excerpt_chars'])
+            catalogued, _ = catalogue(requirements, precedence['superseded'], cfg, package_register(pool),
+                                      is_primary_requirement)
+        _analysis_progress(job, 'resolve_facts', 'Resolving source-linked tender facts')
+        with analysis_stage_limit('Resolve proposal facts', 300):
+            _, provenance = proposal_facts(quote, pool, cfg, 1)
+            analysis = analyse(sources, catalogued, structure=structure, structure_error=structure_error,
+                               precedence=precedence, facts=provenance, client_record=_client_record(quote))
+    _analysis_progress(job, 'tables_forms', 'Reading quantity tables and client forms')
+    table_errors = []
+    analysis['quantity_tables'], analysis['client_forms'] = [], {}
+    try:
+        with analysis_stage_limit('Read tender tables and forms', 420):
+            analysis['quantity_tables'], analysis['client_forms'], table_errors = read_tender_pdfs(
+                quote, actor, sources, form_requests(structure))
+    except AnalysisStageTimeout as error:
+        table_errors.append(
+            f'{error.stage} exceeded {error.seconds} seconds; quantity/form review is required.'
+        )
     analysis['table_errors'] = table_errors
     analysis['source_guard'] = flagged
     analysis['excluded_sources'] = sorted(excluded)
     analysis['inputs'] = {'tender_sources': len(analysis['sources']), 'ai_used': False,
                           'earlier_proposals_used': False, 'standard_text_used': False}
     analysis['structure_form'] = (structure or {}).get('form') or ''
+    _analysis_progress(job, 'analysis_complete', 'Tender analysis complete; proposal writing can begin')
     return {'mode': ANALYSIS_MODE, 'confirmed_sources': sorted(confirmed), 'analysis': analysis,
-            'analysis_version': ANALYSIS_VERSION}
+            'analysis_version': ANALYSIS_VERSION, 'catalogued_requirements': catalogued,
+            'precedence': precedence, 'read_sources': sources, 'stage': 'analysis_complete',
+            'message': 'Tender analysis complete; proposal writing can begin'}
 
 
 ANALYSIS_VERSION = 25  # Preserve approval triggers before wrapped client acronyms.
