@@ -21,6 +21,8 @@ SUBJECTS = ('background', 'objectives', 'work', 'interfaces', 'deliverables', 'd
 COMMERCIAL = re.compile(r'\b(?:schedule\s+of\s+(?:rates|prices|pricing)|pricing|payment|price|BOQ|bill\s+of\s+quantit\w*|'
                         r'commercial|invoic\w*|bid\s+submission|submission\s+of\s+(?:the\s+)?(?:bid|tender|offer)|'
                         r'attachments?|annex\w*|appendi\w*|abbreviations?|definitions?|references?|'
+                        # A list of the client's manuals, practices or codes to follow is a reference list, not work.
+                        r'manuals?|corporate\s+practices|codes\s+(?:and|&)\s+standards|guidelines|'
                         # What the bid itself must contain is not the work's scope or deliverables.
                         r'(?:technical|commercial)\s+(?:proposal|offer|bid)|proposal\s+(?:requirements?|contents?))\b', re.I)
 SUBJECT_WORDS = (
@@ -90,6 +92,18 @@ MAX_ITEM_CHARS = 420
 
 def _clean(text):
     return ' '.join(str(text or '').split())
+
+
+def fit(text, limit):
+    """A statement no longer than `limit` that never ends inside a word or a sentence: a longer one
+    is kept whole up to twice the limit, else cut at its last clause break (";" or ",") and closed."""
+    text = _clean(text)
+    if len(text) <= 2 * limit:
+        return text
+    head = text[:limit]
+    cut = max(head.rfind('; '), head.rfind(', '))
+    head = head[:cut] if cut > limit // 2 else head.rsplit(' ', 1)[0]
+    return head.rstrip(' ,;:') + '.'
 
 
 def _subject(heading):
@@ -278,7 +292,7 @@ def _items(entries):
         for part in parts:
             part = part.strip(' ;')
             if len(part) >= 12 and re.search(r'[a-z]{3,}', part):
-                out.append({'text': part[:MAX_ITEM_CHARS], 'page': item['page'], 'input': item['input']})
+                out.append({'text': fit(part, MAX_ITEM_CHARS), 'page': item['page'], 'input': item['input']})
     return out
 
 
@@ -484,20 +498,133 @@ def read_scope(pages):
     return found
 
 
+# --- packages (lots) defined inside one scope document --------------------------------------------
+
+# "6.1 PACKAGE A – QRA AND RELATED STUDIES", "LOT 2: OFFSHORE FACILITIES", "Package 3 - Pipelines"
+LOT_HEADING = re.compile(r'^\s*(?:\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+)?(?P<kind>package|lot|work\s+package)\s+'
+                         r'(?P<code>[A-Z]|\d{1,2})\s*(?:[-–—:.]\s*|\s+(?=[A-Z(]))(?P<title>\S.{2,110}?)\s*$', re.I)
+LOT_ITEM = re.compile(r'^\s*(?P<code>[A-Z]{1,2}\d{1,3})(?:[.)]\s*|\s+|$)(?P<text>.*)$')
+CONTINUES = re.compile(r'(?:\b(?:and|or|of|the|with|for|to|in|on|by|including|such\s+as|as)|[,/&(\-–])$', re.I)
+
+
+def _lot_heading(raw, line):
+    match = LOT_HEADING.match(line)
+    if not match or not _is_heading(line, bool(HEADING_NUMBER.match(raw))):
+        return None
+    number = HEADING_NUMBER.match(raw)
+    return {'kind': ' '.join(match['kind'].split()).title(), 'code': match['code'].upper(),
+            'title': _clean(match['title']).strip(' .:'), 'level': _level(number.group(1)) if number else None}
+
+
+def read_lots(pages):
+    """([{'kind', 'code', 'title', 'items': [{'code', 'text', 'group', 'page'}]}], rest): the packages a
+    scope document defines under its own headings ("PACKAGE A – …" to "PACKAGE E – …"), each with its
+    listed services, and the document's other pages for read_scope. Fewer than two packages: ([], pages).
+
+    A package runs to the next package heading; the last one to the next heading at its level or above,
+    or (when its services are coded "A1", "A2" …) to the first paragraph that is not one of them."""
+    entries = list(_lines([(page, text) for page, text in pages if str(text or '').strip()]))
+    heads = [(index, found) for index, (_, raw, line) in enumerate(entries) if (found := _lot_heading(raw, line))]
+    by_kind = {}
+    for index, found in heads:
+        by_kind.setdefault(found['kind'], []).append((index, found))
+    heads = max(by_kind.values(), key=len, default=[])
+    unique, codes = [], set()
+    for index, found in heads:        # the first heading of each code (a later table title repeats it)
+        if found['code'] not in codes:
+            codes.add(found['code'])
+            unique.append((index, found))
+    if len(unique) < 2:
+        return [], pages
+    used, lots = set(), []
+    for position, (start, found) in enumerate(unique):
+        stop = unique[position + 1][0] if position + 1 < len(unique) else len(entries)
+        lot = {'kind': found['kind'], 'code': found['code'], 'title': found['title'], 'items': [],
+               'page': entries[start][0]}
+        group, item, last = '', None, position + 1 == len(unique)
+        used.add(start)
+        for index in range(start + 1, stop):
+            page, raw, line = entries[index]
+            number = HEADING_NUMBER.match(raw)
+            heading = _is_heading(line, bool(number))
+            level = _level(number.group(1)) if number else None
+            if last and heading and number and found['level'] is not None and level <= found['level']:
+                break       # the next section of the document
+            coded = LOT_ITEM.match(line)
+            if item is not None and item['text'] and (line[:1].islower() or CONTINUES.search(item['text'])):
+                item['text'] = f"{item['text']} {line}"        # "… Performance Standards PS1–" / "PS8 and …"
+            elif coded and not number:
+                item = {'code': coded['code'], 'text': coded['text'].strip(), 'group': group, 'page': page}
+                lot['items'].append(item)
+            elif item is not None and (not item['text'] or len(entries[index - 1][2]) >= 70) and not (heading and number):
+                item['text'] = f"{item['text']} {line}".strip()   # the text of a code printed alone, or a wrapped line
+            elif heading and number:
+                group, item = HEADING_NUMBER.sub('', line).strip(), None
+            elif last and lot['items']:
+                break       # a paragraph after the last package's coded services
+            elif not lot['items']:
+                lot['items'].append(item := {'code': '', 'text': line, 'group': group, 'page': page})
+            else:
+                item = {'code': '', 'text': line, 'group': group, 'page': page}
+                lot['items'].append(item)
+            used.add(index)
+        lot['items'] = [entry for entry in lot['items'] if len(entry['text']) >= 4]
+        lots.append(lot)
+    rest = {}
+    for index, (page, raw, _) in enumerate(entries):
+        if index not in used:
+            rest.setdefault(page, []).append(raw)
+    return lots, [(page, '\n'.join(lines)) for page, lines in rest.items()]
+
+
 # --- rewriting a scope item as Rejlers' own statement (no AI) ----------------------------------
 
 _QUALIFIER = r'(?:(?:successful|selected|specialized|specialised|engineering|main)\s+)?'
 _LEAD = re.compile(rf'^\s*(?:the\s+)?{_QUALIFIER}(?:contractor|consultant|bidder|tenderer|vendor|service\s+provider|'
-                   r'engineer|supplier)\s+(?:shall|must|will|is\s+(?:required|expected)\s+to|are\s+(?:required|expected)\s+to)'
+                   r'engineer|supplier)s?\s+(?:shall|must|will|is\s+(?:required|expected)\s+to|are\s+(?:required|expected)\s+to)'
                    r'\s+(?:also\s+)?', re.I)
+# What the bid must contain or how bidders may bid is an instruction for the proposal, not work.
+BID_INSTRUCTION = re.compile(
+    r'\bas\s+part\s+of\s+(?:the\s+|its\s+|their\s+)?(?:technical|commercial)\s+(?:proposal|offer|bid)\b|'
+    r'^(?:the\s+)?(?:bidders?|tenderers?)\s+(?:may|can|are\s+(?:invited|advised|encouraged|allowed))\b|'
+    r'\bman[- ]?hours?\s*(?:/\s*daily\s+)?(?:rates?|accordingly)\b|\b(?:daily|hourly)\s+rates?\b|'
+    r'(?:the\s+following|as\s+follows|below\s+format)\s*:?\s*$', re.I)
+# A sentence's opening connective ("However, …", "In addition, also …") is not part of the action.
+CONNECTIVE = re.compile(r'^(?:however|accordingly|in\s+general|in\s+addition|additionally|furthermore|moreover|'
+                        r'therefore|hence)\s*,\s*(?:also\s+)?', re.I)
 _OBLIGED = re.compile(rf'\b(?:the\s+)?{_QUALIFIER}(?:contractor|consultant|bidder|tenderer|vendor|service\s+provider)\s+'
                       r'(?:shall|must|will|is\s+required\s+to)\s+', re.I)
 _PARTY_TERM = re.compile(r'\b(?:[Tt]he\s+)?(?:(?:SUCCESSFUL|SELECTED|SPECIALI[SZ]ED|ENGINEERING|MAIN)\s+)?'
                          r'(?:CONTRACTOR|CONSULTANT|BIDDER|TENDERER|SERVICE\s+PROVIDER)\b')   # "The CONTRACTOR" → "Rejlers"
 
 
+ROLE_WORDS = {'senior', 'principal', 'lead', 'junior', 'chief', 'assistant', 'specialist', 'sub', 'subcontract',
+              'independent', 'environmental', 'hse', 'safety', 'cfd', 'external', 'other', 'each', 'any', 'approved'}
+
+
+def _party(match):
+    """The defined party ("The CONSULTANT") as the company, but not a role or a kind of firm named with the
+    same word ("Senior Consultant", "CFD consultant / subcontractor", "any CONSULTANT")."""
+    before = re.search(r'([A-Za-z-]+)\s*$', match.string[:match.start()])
+    kept = match.group(0)
+    role = kept[:1] + kept[1:].lower() if kept.isupper() else kept     # "Senior CONSULTANT" → "Senior Consultant"
+    if not re.match(r'[Tt]he\s', kept) and before and before.group(1).casefold().strip('-') in ROLE_WORDS:
+        return role
+    if re.match(r'\s*(?:/|,\s*(?:senior|principal|lead|junior|chief)\b|team|teams|lead|leads|engineer|positions?|rates?)\b',
+                match.string[match.end():], re.I):
+        return role
+    return '\0'
+
+
 def _proposal_terms(value, company):
-    value = _PARTY_TERM.sub(lambda _: company, value)
+    value = _PARTY_TERM.sub(_party, value).replace('\0', company)
+    # Other firms named with the defined word in capitals ("sub-CONTRACTORS", "CONSULTANTS") read normally.
+    value = re.sub(r'\b(?:SUB-?)?(?:CONTRACTORS|CONSULTANTS|SUBCONTRACTORS?)\b|\bsub-CONTRACTORS?\b',
+                   lambda m: m.group(0).lower(), value)
+    # The tender's "his"/"her" for the party: the proposal does not give the company a gender.
+    value = re.sub(rf'(\b{re.escape(company)}\b[^.;]{{0,160}}?)\b(?:his|her)\b', r'\1their', value)
+    value = re.sub(rf'(\b{re.escape(company)}\b[^.;]{{0,160}}?)\b(?:him|himself|herself)\b',
+                   lambda m: m[1] + ('them' if m[0].endswith(('him', 'her')) else 'themselves'), value)
     if company.lower().endswith('s'):
         value = re.sub(rf'\b{re.escape(company)}([’\'])s\b', lambda m: company + m[1], value)
     value = re.sub(r'\blist of personals? (?:that|who) requires? (?=read and write access\b)',
@@ -514,11 +641,17 @@ def as_commitment(text, client, company='Rejlers'):
     Defined terms are written out (COMPANY → the client's name); returns '' for a sentence that is
     not an action (a definition, a heading)."""
     value = _clean(BULLET.sub('', HEADING_NUMBER.sub('', str(text or ''))))
+    if BID_INSTRUCTION.search(value):
+        return ''
+    value = CONNECTIVE.sub('', value)
     if re.match(r'^the\s+scope\s+of\s+(?:work|services)\b[^,.]{0,40}\bshall\s+include\b', value, re.I):
         value = re.sub(r'^.*?\bshall\s+include\s+', '', value, count=1, flags=re.I)
     lead = _LEAD.match(value)
     if lead:
-        value = value[lead.end():]
+        value = CONNECTIVE.sub('', value[lead.end():])
+        # The party is now the implied subject: its "his"/"her" is the company's ("their"), "he"/"him" the company.
+        value = re.sub(r'\b(?:his|her)\b(?=\s+\w)', 'their', value)
+        value = re.sub(r'\b(?:He|She)\b(?=\s+(?:will|shall|is|must)\b)|(?<=\bto )(?:him|her)\b', company, value)
     value = re.sub(r'^(?:shall|will)\s+include\s+(?:but\s+not\s+(?:necessarily\s+)?(?:be\s+)?limited\s+to\s+)?(?:the\s+following\s*:?\s*)?'
                    r'(?:to\s+)?', '', value, flags=re.I)
     value = re.sub(r'^to\s+(?=\w)', '', value)
@@ -526,7 +659,14 @@ def as_commitment(text, client, company='Rejlers'):
         return ''   # "The CONSULTANT shall note that …" is a notice, not work
     if not lead and not WORK_VERB.match(value):
         inner = _OBLIGED.search(value)
-        if inner and inner.start() < 160:
+        prefix = value[:inner.start()].rstrip(' ,') if inner else ''
+        if inner and re.search(r'\b(?:' + '|'.join(ROLE_WORDS) + r')$', prefix, re.I):
+            # "The Principal CONSULTANT shall act as …" is about a role: "The Principal Consultant will act as …"
+            party = re.sub(r'^(?:the\s+)?|\s+(?:shall|must|will|is\s+required\s+to)\s+$', '', inner.group(0), flags=re.I)
+            value = f'{prefix} {party.strip().capitalize()} will {value[inner.end():]}'
+        elif inner and re.fullmatch(r'(?:accordingly|however|therefore|hence|thereafter|then|also|further)', prefix, re.I):
+            value = value[inner.end():]      # "Accordingly selected CONSULTANT shall develop X" → "Develop X"
+        elif inner and inner.start() < 160:
             # "Based on the data provided by COMPANY, the CONTRACTOR shall carry out X" keeps its condition.
             value = value[:inner.start()].rstrip(' ,') + (', ' if inner.start() else '') + value[inner.end():]
         elif NOT_ACTION.match(value) or not WORK_VERB.search(value[:40]):
@@ -534,6 +674,9 @@ def as_commitment(text, client, company='Rejlers'):
     value = re.sub(r'\b(?:COMPANY|OWNER|EMPLOYER|CLIENT|PURCHASER)\b', client, value)
     value = _proposal_terms(value, company)
     value = value.strip(' .;:')
+    if re.match(rf'(?:the\s+)?(?:{re.escape(company)}\s+(?:is|are|will|shall)\s+not|{re.escape(client)}\s+(?:will|shall|may)\s)\b',
+                value, re.I):
+        return ''   # what Rejlers is not expected to do, or what the client does, is not a Rejlers commitment
     return (value[:1].upper() + value[1:]) if len(value) >= 8 else ''
 
 

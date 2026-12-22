@@ -211,7 +211,8 @@ PART_RULES = (
     ('contract', 'Contract conditions',
      r'conditions\s+of\s+(?:the\s+)?contract|general\s+conditions|special\s+conditions|form\s+of\s+agreement|'
      r'contract\s+(?:agreement|release\s+order)|data\s+processing\s+(?:appendix|agreement)|non[- ]disclosure\s+agreement|'
-     r'form\s+of\s+discharge|proposed\s+contract'),
+     r'form\s+of\s+discharge|proposed\s+contract|framework\s+agreement\s+for\b|general\s+terms\s+and\s+conditions|'
+     r'(?:consultancy|professional|services?)\s+agreement\b'),
     ('form', 'Tender forms',
      r'form\s+of\s+(?:tender|acknowledge?ment|bid|offer)|secrecy\s+declaration|acknowledge?ment\s+of\s+awareness|'
      r'questionnaire|declaration\s+form|form\s+of\s+undertaking'),
@@ -224,6 +225,8 @@ PART_RULES = (
      r'drawing\s+formats|folder\s+structure|\bstandards?\b|\bspecifications?\b'),
 )
 PART_HEAD_CHARS = 220
+# A part's name used as a defined term ("SCOPE OF SERVICES" has the meaning …) is not its heading.
+DEFINED_TERM = re.compile(r'\s*[”"’]?\s*(?:means|has\s+the\s+meaning|shall\s+mean|is\s+defined)\b', re.I)
 # Parts whose requirements the technical proposal answers; the others are accepted (contract,
 # client procedures) or priced (commercial), and are never written as proposal text.
 ANSWER_ROLES = {'instructions', 'form', 'scope', 'bulletin', 'general'}
@@ -256,7 +259,24 @@ WORK_TYPES = (
                        r'\b(?:adequacy|capacity|optimi[sz]ation|technical)\s+(?:check|study|studies|assessment)s?\b'),
     ('hse_assurance', 'HSE assurance', r'\bHSE\s+(?:assurance|integrity|audits?|verification)\b|'
                                        r'\bsafe\s+operations?\s+assurance\b|\bsafety\s+(?:assurance|audits?)\b'),
+    ('hse_studies', 'HSE studies / impact assessment',
+     r'\bHSEIA\b|\bHSE\s+(?:impact\s+assessments?|stud(?:y|ies))\b|'
+     r'\b(?:environmental(?:\s+(?:and|&)\s+social)?|social|health)\s+impact\s+assessments?\b|\bE?SIA\b|\bEIA\b|'
+     r'\b(?:QRA|HAZID|HAZOP|ENVID|OHID|LOPA|FERA|EERA|ESSA|PHSER|PSSR)\b|\bquantitative\s+risk\s+assessments?\b|'
+     r'\b(?:safety|process[- ]safety|risk|fire\s+and\s+explosion)\s+stud(?:y|ies)\b'),
 )
+# A project phase named in passing ("projects in FEED (DEFINE), EPC (EXECUTE) phases", "prior to
+# the Execute phase") is not the work the tender asks for: such a mention does not vote for it.
+PHASE_TYPES = ('feed', 'epc', 'detailed_design')
+PHASE_MENTION = re.compile(
+    r'(?:\bFEED\b|\bEPCI?\b|front[- ]end\s+engineering(?:\s+design)?|detail(?:ed)?\s+(?:engineering|design))\s*'
+    r'(?:\([A-Za-z ]{3,20}\)\s*)?(?:phases?|stages?)\b|'
+    r'\b(?:phases?|stages?)\s+(?:such\s+as|like|including|of)\b|'
+    r'\((?:DEFINE|EXECUTE|SELECT|ASSESS|OPERATE)\)|\bprior\s+to\s+(?:the\s+)?(?:FEED|EPC|execute)\b', re.I)
+# An abbreviations or definitions list names terms ("FEED  Front End Engineering & Design"); it
+# says nothing about the work.
+GLOSSARY_HEAD = re.compile(r'^(?:acronyms?|abbreviations?|definitions?(?:\s+and\s+abbreviations?)?|'
+                           r'list\s+of\s+(?:abbreviations|acronyms)|acronym\s+definition)\b', re.I)
 CONTRACT_TYPES = (
     ('call_off', 'Call-off / framework', r'\bcall[- ]off\b|\bcontract\s+release\s+orders?\b|\bframework\s+(?:agreement|contract)\b|\bterm\s+contract\b'),
     ('lump_sum', 'Lump sum', r'\blump[- ]sum\b|\bfixed\s+price\b'),
@@ -316,7 +336,8 @@ def _part(text, path=''):
     head = f"{path} {_clean(text)[:PART_HEAD_CHARS]}" if path else _clean(text)[:PART_HEAD_CHARS]
     best = None
     for role, label, pattern in PART_RULES:
-        match = re.search(pattern, head, re.I)
+        match = next((found for found in re.finditer(pattern, head, re.I) if not DEFINED_TERM.match(head, found.end())
+                      and not re.search(r'[“"‘]\s*$', head[:found.start()])), None)
         if match and (best is None or match.start() < best[0]):
             best = (match.start(), role, label, match.group(0))
     controlled = CONTROLLED_DOC.search(_clean(text)[:PART_HEAD_CHARS])
@@ -517,6 +538,73 @@ def _title_ok(value):
     return len(re.findall(r'[A-Za-z]{2,}', value)) >= 4
 
 
+# The kind of document a cover names under its title ("SCOPE OF WORK (SOW) - REV 0"): not the title.
+DOCUMENT_KIND = re.compile(r'^(?:scope\s+of\s+(?:work|services)|statement\s+of\s+work|terms\s+of\s+reference|SOW|TOR|'
+                           r'technical\s+specification|rev(?:ision)?\.?\s*\w{0,3}|for|document\s+(?:no|number))\b', re.I)
+COVER_NOISE = re.compile(r'classification|confidential|internal|restricted|\bpage\b|\bdate\b|\d{1,2}[./-]\d{1,2}[./-]\d{2,4}', re.I)
+SMALL_TITLE_WORDS = {'a', 'an', 'and', 'as', 'at', 'by', 'for', 'from', 'in', 'of', 'on', 'or', 'the', 'to', 'with'}
+
+
+def cover_title(source, parts):
+    """{'value', 'page'}: the title a scope document prints on its cover page, in capitals and before
+    its document kind ("SAFETY STUDIES / CONSULTANCY / AGREEMENT / SCOPE OF WORK"), or None.
+    Read only from a document that is mostly scope, so a contract or a form never gives the title."""
+    path = _path(source)
+    pages = (parts.get('pages') or {}).get(path) or {}
+    if not pages or sum(1 for part in pages.values() if part['role'] == 'scope') < 0.6 * len(pages):
+        return None
+    first = min(pages)
+    text = next((chunk.get('text') for chunk in source.get('chunks') or []
+                 if isinstance(chunk, dict) and page_of(chunk.get('location')) == first), '') or ''
+    lines = []
+    for raw in str(text).split('\n'):
+        line = _clean(raw)
+        letters = re.sub(r'[^A-Za-z]', '', line)
+        if not line or COVER_NOISE.search(line) or len(letters) < 3:
+            continue
+        if DOCUMENT_KIND.match(line) or letters != letters.upper():
+            if lines:
+                break
+            continue
+        lines.append(line)
+        if len(lines) == 4:
+            break
+    value = _clean(' '.join(lines))
+    return {'value': value, 'page': first} if 12 <= len(value) <= 200 and _title_ok(value) else None
+
+
+def tender_acronyms(rows):
+    """Words the tender writes in capitals inside normal sentences ("carry out QRA and FERA studies"),
+    and the short terms of its abbreviations lists: acronyms, kept in capitals when a title is re-cased."""
+    found = set()
+    glossary = {(row['source'], row['page']) for row in rows if GLOSSARY_HEAD.match(row['text'])}
+    for row in rows:
+        text = row['text']
+        letters = re.sub(r'[^A-Za-z]', '', text)
+        if (row['source'], row['page']) in glossary and len(text) < 100:
+            first = text.split()[0] if text.split() else ''
+            if re.fullmatch(r'[A-Z][A-Z0-9&]{1,5}', first):
+                found.add(first)
+        elif letters and sum(ch.islower() for ch in letters) / len(letters) > 0.6:
+            found.update(word for word in re.findall(r'\b[A-Z][A-Z0-9]{1,5}\b', text) if not word.isdigit())
+    return found - {word.upper() for word in SMALL_TITLE_WORDS}
+
+
+def title_case(text, acronyms=frozenset()):
+    """A title printed in capitals, in title case: acronyms (in the tender's abbreviations list, or of
+    up to three letters) stay in capitals; small words are lower case after the first word."""
+    words = []
+    for index, word in enumerate(str(text).split()):
+        core = re.sub(r'[^A-Za-z]', '', word)
+        if not core or not word.isupper() or core in acronyms or len(core) <= 3 and core.casefold() not in SMALL_TITLE_WORDS:
+            words.append(word)
+        elif index and core.casefold() in SMALL_TITLE_WORDS:
+            words.append(word.lower())
+        else:
+            words.append(word.capitalize())
+    return ' '.join(words)
+
+
 NON_TECHNICAL = re.compile(
     r'\b(?:submit\s+(?:the\s+)?(?:prices?|rates?|a\s+shortlist|a\s+request|CVs?)|'
     r'(?:HSE|safety)\s+(?:documents?|questionnaires?|rules|certificates?)|medical\s+examinations?|'
@@ -604,6 +692,15 @@ def extract_fields(sources, *, client_record=None, structure=None, facts=None):
             row = next((item for item in rows if item['source'] == run['source'] and item['page'] == run['from']), None)
             if row is not None:
                 _add(fields, 'standards', _value(run['title'], row, basis='client document enclosed in the tender'))
+    # The scope document's own cover title ("SAFETY STUDIES CONSULTANCY AGREEMENT").
+    acronyms = tender_acronyms(rows)
+    for source in sources:
+        cover = cover_title(source, parts)
+        if cover:
+            row = next((item for item in rows if item['source'] == _path(source) and item['page'] == cover['page']), None)
+            if row is not None:
+                _add(fields, 'title', {**_value(title_case(cover['value'], acronyms), row), 'excerpt': cover['value'],
+                                       'basis': 'scope document cover'})
     lists = submission_lists(rows)
     for items in lists:
         for item in items:
@@ -1056,15 +1153,21 @@ def source_guard(sources):
     return flagged
 
 
-def _vote(rows, title, options, title_weight=5):
-    """{'value', 'label', 'confidence', 'score', 'evidence', 'alternatives'} of the best option."""
+def _vote(rows, title, options, title_weight=5, skip=None):
+    """{'value', 'label', 'confidence', 'score', 'evidence', 'alternatives'} of the best option.
+    `title` is one title or a list of titles (the tender title, the scope document's own title);
+    `skip(key, row)` leaves a row out of one option's count."""
     scores, evidence = defaultdict(float), defaultdict(list)
+    titles = [title] if isinstance(title, str) else [item for item in title or [] if item]
     for key, label, pattern in options:
         compiled = re.compile(pattern, re.I)
-        if title and compiled.search(title):
-            scores[key] += title_weight
-            evidence[key].append({'source': 'Tender title', 'page': None, 'excerpt': title[:200]})
+        for name in titles:
+            if name and compiled.search(name):
+                scores[key] += title_weight
+                evidence[key].append({'source': 'Tender title', 'page': None, 'excerpt': name[:200]})
         for row in rows:
+            if skip is not None and skip(key, row):
+                continue
             if compiled.search(row['text']):
                 scores[key] += 1
                 if len(evidence[key]) < 3:
@@ -1083,12 +1186,46 @@ def _vote(rows, title, options, title_weight=5):
             'mixed_with': [labels[key] for key in close]}
 
 
+def scope_titles(rows):
+    """The own titles of the tender's scope documents (a file that is mostly scope): its file name
+    and the first lines of its cover page. They say what the work is and weigh like the tender title."""
+    by_source = defaultdict(list)
+    for row in rows:
+        by_source[row['source']].append(row)
+    titles = []
+    for path, items in by_source.items():
+        if sum(1 for row in items if row['part'] == 'scope') < 0.6 * len(items):
+            continue
+        stem = re.sub(r'\.(?:pdf|docx?|xlsx?)$', '', path.replace('\\', '/').rsplit('/', 1)[-1], flags=re.I)
+        titles.append(_clean(re.sub(r'^[0-9a-f]{12}_|^\d{1,3}[_.\s-]+', '', stem).replace('_', ' ')))
+        first = min((row['page'] for row in items if row['page'] is not None), default=None)
+        cover = [row['text'] for row in items if row['page'] == first][:4]
+        if cover:
+            titles.append(_clean(' '.join(cover))[:240])
+    return titles
+
+
+def _not_work_evidence(rows):
+    """skip(key, row) for the work-type vote: abbreviation-list entries, and FEED / EPC / detailed
+    design named only as a project phase or in a list of phases."""
+    glossary = {(row['source'], row['page']) for row in rows if GLOSSARY_HEAD.match(row['text'])}
+    phases = [(key, re.compile(pattern, re.I)) for key, _, pattern in WORK_TYPES if key in PHASE_TYPES]
+
+    def skip(key, row):
+        if (row['source'], row['page']) in glossary and len(row['text']) < 100:
+            return True
+        if key not in PHASE_TYPES:
+            return False
+        return bool(PHASE_MENTION.search(row['text'])) or sum(1 for _, p in phases if p.search(row['text'])) >= 2
+    return skip
+
+
 def classify(rows, fields, client_record=None):
     """Work type, contract type, tender type and country, each with a confidence and its evidence.
     A low confidence is never a guess: the review screen asks the user to confirm it."""
     answer_rows = [row for row in rows if row['part'] in ANSWER_ROLES]
     title = (governing(fields.get('title') or []) or {}).get('value') or ''
-    work = _vote(answer_rows, title, WORK_TYPES)
+    work = _vote(answer_rows, [title, *scope_titles(rows)], WORK_TYPES, skip=_not_work_evidence(answer_rows))
     contract = _vote(answer_rows, title, CONTRACT_TYPES)
     tender = _vote(rows, (governing(fields.get('reference') or []) or {}).get('excerpt') or '',
                    [(key, key, pattern) for key, pattern in TENDER_TYPES], title_weight=3)
@@ -1222,7 +1359,8 @@ def analyse(sources, requirements, *, structure=None, structure_error='', preced
     matrix = requirement_matrix(requirements, structure, parts, client_record)
     verify_values(fields, tender)
     issues = find_issues(fields, tender, matrix, precedence, structure_error)
-    classification = classify(sentences(tender, parts), fields, client_record)
+    rows = sentences(tender, parts)
+    classification = classify(rows, fields, client_record)
     confidence = field_confidence(fields, issues)
     summary = {key: (governing(values) if key in SINGLE_VALUED else None) for key, values in fields.items()}
     counts = defaultdict(int)
@@ -1240,6 +1378,7 @@ def analyse(sources, requirements, *, structure=None, structure_error='', preced
         'submission_manifest': submission_manifest(structure, fields, matrix, issues),
         'fields': {key: values[:MAX_LIST_ITEMS if key in whole else MAX_VALUES] for key, values in fields.items()},
         'parts': parts['ranges'],
+        'acronyms': sorted(tender_acronyms(rows))[:400],
         'classification': classification,
         'confidence': confidence,
         'needs_confirmation': sorted([key for key, item in confidence.items() if item['confidence'] in {'low', 'missing'}]

@@ -1074,7 +1074,8 @@ def _document_label(requirement):
     """'Project No.: P14460B' for a package document, else the file name without extension."""
     name = Path(requirement.get('source_file') or '').name
     code = _PROJECT_CODE.search(name) or _PROJECT_CODE.search(str(requirement.get('source_path') or ''))
-    return f'Project No.: {code.group(0)}' if code else re.sub(r'\.(?:pdf|docx?|xlsx?)$', '', name, flags=re.I)[:70]
+    from .tender_fit import display_name
+    return f'Project No.: {code.group(0)}' if code else display_name(name)[:70]
 
 
 def _authority(requirement):
