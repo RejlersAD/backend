@@ -1086,8 +1086,13 @@ def requisition_approval(request, pk: int):
     advances the Reporting Manager -> HR chain.
     """
     from apps.core.enquiry_workflow import (
-        can_approve_enquiry, decide_requisition_stage, requisition_stage_state,
+        assign_unassigned_requisition_stage, can_approve_enquiry, decide_requisition_stage, requisition_stage_state,
     )
+    with transaction.atomic():
+        # A stage left without an approver (nobody eligible at the time) gets one as soon as it is opened.
+        stuck = Enquiry.objects.select_for_update().filter(pk=pk, inquiry_type='talent_requisition').first()
+        if stuck:
+            assign_unassigned_requisition_stage(stuck)
     enquiry = get_object_or_404(
         Enquiry.objects.select_related('requester', 'assigned_to', 'approved_by'),
         pk=pk, inquiry_type='talent_requisition',

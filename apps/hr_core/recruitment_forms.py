@@ -133,6 +133,9 @@ class RecruitmentInvitationsView(HRFormsView):
         invitation = RecruitmentFormInvitation.objects.create(candidate=candidate, opening=opening, owner=request.user, kind=kind,
             recipient=candidate.email, token_hash=digest(token), expires_at=now + timedelta(days=3))
         event(request, invitation, 'CV invitation created' if kind == 'cv' else 'Pre-onboarding invitation created')
+        from .recruitment import advance_status
+        advance_status(candidate, 'Invited' if kind == 'cv' else 'Pending docs', actor=request.user, request=request,
+                       reason='CV form sent' if kind == 'cv' else 'pre-onboarding form sent')
         return Response({**summary(invitation), 'link': link, 'token': token}, status=201)
 
 
@@ -436,6 +439,9 @@ class CandidateFormSessionView(PublicFormView):
             submission.attachments.set(attachments)
             invitation.state = 'submitted'
             event(request, invitation, 'Candidate CV submitted' if invitation.kind == 'cv' else 'Pre-onboarding form submitted')
+            if invitation.kind == 'cv' and invitation.candidate_id:
+                from .recruitment import advance_status
+                advance_status(invitation.candidate, 'Applied', request=request, reason='CV submitted')
             from apps.notifications.services import NotificationService
             transaction.on_commit(lambda: NotificationService.create_notification(
                 recipient=invitation.owner, title='Candidate form submitted',
