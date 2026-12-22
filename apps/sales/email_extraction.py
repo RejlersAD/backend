@@ -289,7 +289,7 @@ def _extract_email_fields(*, subject="", body_text="", sender_email="", sender_n
 
     date_labels = {
         "submission_date": r"(?<!required )(?<!required\s)submission\s+date|date\s+of\s+submission",
-        "due_date": r"(?:bid|tender|quotation|proposal|RFQ)\s+submission\s+(?:date|deadline)|last\s+date\s+for\s+(?:(?:bid|tender|quotation|proposal)\s+)?submission|proposal\s+deadline|submission\s+deadline|submission\s+due\s+date|tender\s+closing\s+date|closing\s+date|proposal\s+required\s+by|required\s+submission\s+date|required\s+by|due\s+date|deadline|(?:tenders?|proposals?|bids?|quotations?)\s+(?:are\s+)?(?:due|close[sd]?)(?:\s+(?:on|by|at))?|(?:submit|send|return|provide)\s+(?:(?:your|the|a)\s+)?(?:(?:technical|commercial|budgetary)\s+)?(?:proposal|tender|bid|quotation)(?:\s+(?:by|before|on\s+or\s+before|no\s+later\s+than))",
+        "due_date": r"(?:bid|tender|quotation|proposal|RFQ)\s+submission\s+(?:date|deadline)|last\s+date\s+for\s+(?:(?:bid|tender|quotation|proposal)\s+)?submission|proposal\s+deadline|submission\s+deadline|submission\s+due\s+date|tender\s+closing\s+date|closing\s+date|proposal\s+required\s+by|required\s+submission\s+date|required\s+by|due\s+date|deadline|(?:submissions?|tenders?|proposals?|bids?|quotations?|offers?)\s+(?:(?:is|are)\s+)?(?:due|close[sd]?)(?:\s+(?:on|by|at|before))?|(?:submit|send|return|provide)\s+(?:(?:your|the|a)\s+)?(?:(?:technical|commercial|budgetary)\s+)?(?:proposal|tender|bid|quotation)(?:\s+(?:by|before|on\s+or\s+before|no\s+later\s+than))",
         "expected_award_date": r"expected\s+award\s+date|anticipated\s+award\s+date|contract\s+award\s+date|award\s+expected\s+by",
     }
     for key, label in date_labels.items():
