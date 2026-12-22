@@ -17,6 +17,7 @@ from docx.oxml.ns import qn
 from docx.shared import Emu, Pt, RGBColor
 
 from .docxkit import clear_body, fill_tokens, open_template, repeat_header_row_at, replace_text
+from .table_layout import SHORT_ROW, content_widths, row_height, share_widths, valid_layout
 
 DEFAULT_AUTHORED_CONFIG = Path(__file__).parent / 'config' / 'rejlers_technical_proposal.yaml'
 TEMPLATE_KEYS = ('body', 'divider', 'cover', 'standard_content')
@@ -263,29 +264,31 @@ def _usable_width(document):
 
 
 def _column_widths(document, columns, rows, width):
-    """Share the usable width by content length; short index columns stay narrow."""
-    total = _usable_width(document)
-    weights = []
-    for index in range(width):
-        texts = [str(columns[index]) if index < len(columns) else ''] + [
-            str(row[index]) for row in rows if index < len(row)]
-        longest = max((len(text) for text in texts), default=1)
-        average = sum(len(text) for text in texts) / max(len(texts), 1)
-        weights.append(max(4.0, min(60.0, average * 0.7 + longest * 0.3)))
-    share = sum(weights)
-    widths = [int(total * weight / share) for weight in weights]
-    # An index column ("No.", "1.") still needs room for its text and the cell margins.
-    floor = int(MIN_COLUMN_WIDTH)
-    short = [index for index, value in enumerate(widths) if value < floor]
-    if short and len(short) < width:
-        missing = sum(floor - widths[index] for index in short)
-        wide = [index for index in range(width) if index not in short]
-        spare = sum(widths[index] for index in wide)
-        for index in short:
-            widths[index] = floor
-        for index in wide:
-            widths[index] -= int(missing * widths[index] / spare)
-    return [Emu(value) for value in widths]
+    """Widths from the content (table_layout: whole words, short index columns); at least MIN_COLUMN_WIDTH."""
+    texts = [[str(value) for value in list(row)[:width] + [''] * (width - len(row))] for row in rows]
+    titles = [str(value) for value in list(columns) + [''] * (width - len(columns))] if columns else []
+    floor = min(int(MIN_COLUMN_WIDTH) // 635 + 1, int(_usable_width(document)) // 635 // width)
+    return [Emu(value * 635) for value in content_widths(titles, texts, int(_usable_width(document)) // 635, floor)]
+
+
+def _form_table(document, block):
+    """A client form's table with its own merged cells and shading (rich_blocks prints both layouts)."""
+    from .rich_blocks import block_elements, merged_table, table_element, w
+
+    element = table_element(merged_table(block, int(_usable_width(document)) // 635)['rich'], block_elements)
+    style = _style(document, 'Table Grid')
+    if style is not None:
+        element.find(f'{w("tblPr")}/{w("tblStyle")}').set(w('val'), style.style_id)
+    for run in element.iter(w('r')):
+        properties = run.find(w('rPr'))
+        if properties is None:
+            properties = OxmlElement('w:rPr')
+            run.insert(0, properties)
+        size = OxmlElement('w:sz')
+        size.set(qn('w:val'), str(int(TABLE_FONT.pt * 2)))
+        properties.append(size)
+    document.element.body.sectPr.addprevious(element)
+    _spacing(document.add_paragraph(), Pt(0), Pt(4))
 
 
 def _fix_widths(table, widths, merged_rows=0):
@@ -344,6 +347,8 @@ def _table(document, columns, rows, block=None):
     tables' RFT No / RFT Title); `widths` are column shares in percent; `header_shade: False`
     keeps the header row white and centred, as the company form does."""
     block = block or {}
+    if valid_layout(block.get('cell_layout'), rows):
+        return _form_table(document, block)
     header = block.get('header', True) is not False and bool(columns)   # no titles: no (blank) header row
     banner = [line for line in block.get('banner') or [] if isinstance(line, (list, tuple)) and len(line) == 2]
     column_runs, cell_runs = block.get('column_runs') or [], block.get('cell_runs') or {}
@@ -365,6 +370,8 @@ def _table(document, columns, rows, block=None):
     elif len(shares) == width and all(isinstance(value, (int, float)) and value > 0 for value in shares):
         total = _usable_width(document)
         widths = [Emu(int(total * value / sum(shares))) for value in shares]
+        if block.get('source') == 'client_form':   # wide enough for the words of each column
+            widths = [Emu(value * 635) for value in share_widths(shares, rows, int(total) // 635)]
     else:
         widths = _column_widths(document, columns if header else [], rows, width)
     fill = block.get('header_fill', TABLE_HEADER_FILL)   # a falsy value: unshaded header (company forms)
@@ -381,6 +388,11 @@ def _table(document, columns, rows, block=None):
         cells = table.add_row().cells
         for column, (cell, text) in enumerate(zip(cells, list(row) + [''] * (width - len(row)))):
             _cell_text(cell, text, runs=cell_runs.get(f'{row_index}:{column}'), definition=definition, first=not row_index)
+    if not definition:   # a row stays whole unless it is so tall that a large blank would be left
+        sizes = [int(value) // 635 for value in widths]
+        for row, texts in zip(table.rows[len(captions) + (1 if header else 0):], rows):
+            if row_height([str(value) for value in texts], sizes) <= SHORT_ROW:
+                row._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
     _fix_widths(table, widths)
     for index, caption in enumerate(captions):   # merged after the widths are set: spans add up
         cells = table.rows[index].cells
@@ -393,6 +405,7 @@ def _table(document, columns, rows, block=None):
 
 def write_blocks(document, blocks, *, numbered):
     flowing = False   # the last block printed body text: the next needs no space before (BODY_AFTER)
+    page_before = False   # the last block was one of the client's own form pages
     for block in blocks:
         kind = block.get('type')
         before = Pt(0) if flowing else BODY_SPACING
@@ -429,16 +442,17 @@ def write_blocks(document, blocks, *, numbered):
                 _body(document, block['text'], intro, before, BODY_AFTER)
             _table(document, list(block.get('columns') or []), block['rows'], block)
         elif kind == 'figure':
-            _figure(document, block)
+            _figure(document, block, follows=page_before)
         elif kind == 'placeholder':
             paragraph = _spacing(document.add_paragraph())
             run = paragraph.add_run(block['text'])
             run.italic = True
+        page_before = kind == 'figure' and bool(block.get('form_page'))
         flowing = ((kind == 'paragraph' and str(block.get('text') or '').strip() not in ('', '\f')
                     and not block.get('anchor')) or (kind == 'bullets' and bool(block.get('items'))))
 
 
-def _figure(document, block):
+def _figure(document, block, follows=False):
     """A tender figure as issued (DEC-TP-001): picture, caption and its tender source.
 
     `image_path` is attached at render time from the tender file; without it the caption and
@@ -447,6 +461,17 @@ def _figure(document, block):
     section = document.sections[-1]
     width = section.page_width - section.left_margin - section.right_margin
     image = block.get('image_path')
+    if block.get('form_page') and image and Path(image).exists():   # the client's own form page: no caption
+        from PIL import Image
+
+        with Image.open(image) as picture:
+            ratio = picture.height / max(1, picture.width)
+        room = (section.page_height - section.top_margin - section.bottom_margin) * (0.95 if follows else 0.8)
+        paragraph = _spacing(document.add_paragraph(), Pt(0), Pt(0))
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        paragraph.paragraph_format.page_break_before = follows
+        paragraph.add_run().add_picture(str(image), width=Emu(int(min(width, room / ratio))))
+        return
     if image and Path(image).exists():
         from PIL import Image
 

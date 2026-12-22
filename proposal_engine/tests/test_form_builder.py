@@ -330,13 +330,15 @@ class FormLayoutTests(unittest.TestCase):
         self.assertEqual(texts, ['We confirm receipt of the documents (tick one):',
                                  '☐ The documents are complete and we will bid.',
                                  '☐ The documents are incomplete and we request the following:',
-                                 '_' * 60, '☐ We decline to bid.'])
+                                 '\n'.join(['_' * 60] * 4), '☐ We decline to bid.'])   # every line the client drew
 
     def test_signing_labels_follow_the_grid_rows(self):
         table = self.blocks[-1]
         self.assertTrue(table.get('signing'))
-        self.assertEqual([row[0] for row in table['rows']],
-                         ['Signature', 'Date', 'Name', 'Title', 'Address', 'Telephone', 'Fax number', 'Email'])
+        # two labels side by side, as the client's boxes stand; Address is one tall box beside two
+        self.assertEqual([[row[0], row[2]] for row in table['rows']],
+                         [['Signature', 'Date'], ['Name', 'Title'], ['Address', 'Telephone'], ['', 'Fax number'], ['Email', '']])
+        self.assertEqual(table['cell_layout'][2][0], {'down': 2})
         self.assertEqual(table['rows'][0][1], '{{field:Signature}}')
 
     def test_symbol_glyphs_box_or_bullet(self):
