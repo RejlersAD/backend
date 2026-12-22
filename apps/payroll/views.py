@@ -1758,170 +1758,52 @@ def leave_encashment_run(request):
 
 
 # =============================================================================
-# HR Admin: Upload leave Excel + trigger import+compute (one-shot seed)
+# HR Manager: import the annual leave workbook (preview first, then save)
 # =============================================================================
+
+LEAVE_WORKBOOK_MAX_BYTES = 25 * 1024 * 1024
+
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def sync_leave_data(request):
     """
-    POST /api/v1/payroll/sync-leave-data/
+    POST /api/v1/payroll/sync-leave-data/   (multipart: file, year, mode, file_hash)
 
-    HR Manager only.  Accepts a multipart Excel upload (field: file) and:
-      1. Saves it to a temp path
-      2. Runs import_leave_excel  (upsert all EmployeeLeaveRecord rows)
-      3. Runs compute_leave_accrual  (recompute earned + balance)
-
-    Returns a summary dict:  { imported, updated, errors, computed, year }
-
-    Allows seeding / refreshing production from the HR Manager's browser
-    without needing Railway CLI access.
+    mode=preview (default) works out the whole import and rolls it back, so the
+    balances shown are the ones that will be saved. mode=apply saves it, and
+    only for the file that was previewed (file_hash from the preview).
+    Sheets that cannot be matched safely are left out and listed with a reason.
     """
-    import os, tempfile, warnings
-    from decimal import Decimal, InvalidOperation
-    from apps.payroll.models import EmployeeLeaveRecord, EmployeeLeaveMonthly
-    from apps.payroll.management.commands.import_leave_excel import (
-        LEAVE_EXCEL_MAP, BRANCH_OVERRIDES, _to_dec, _to_str,
-        _clean_emp_code, _clean_title, carryforward_limit_error,
-    )
-    from apps.payroll.services.leave_accrual import compute_accrual_for_record
-    from django.db import transaction
+    from apps.hr_core.governance import audit
+    from apps.payroll.services import leave_workbook_import as importer
 
-    if not _is_hr_manager(request.user):
-        raise PermissionDenied('HR Manager role required to sync leave data.')
-
+    if not _is_hr_manager(request.user) or not module_action_allowed(request.user, 'payroll', 'update'):
+        raise PermissionDenied('HR Manager role required to import leave data.')
     upload = request.FILES.get('file')
     if not upload:
-        return Response({'error': 'No file uploaded. POST with field name "file".'}, status=400)
-
-    year   = int(request.data.get('year',   timezone.now().year))
-    branch = (request.data.get('branch') or 'RAD').upper().strip()
-
-    # Soft-coded column map for RAD branch
-    override = BRANCH_OVERRIDES.get(branch, {})
-    em   = {**LEAVE_EXCEL_MAP, **{k: v for k, v in override.items() if k not in ('default_path',)}}
-    src  = override.get('source_tag', LEAVE_EXCEL_MAP['source_tag'])
-    mmap = em['month_map']
-
+        return Response({'error': 'Choose the leave workbook (.xlsx) to import.'}, status=400)
+    if upload.size > LEAVE_WORKBOOK_MAX_BYTES:
+        return Response({'error': 'The file is larger than 25 MB.'}, status=400)
     try:
-        import openpyxl
-    except ImportError:
-        return Response({'error': 'openpyxl not installed on this server.'}, status=500)
-
-    # Save upload to a temp file
-    suffix = os.path.splitext(upload.name)[1] or '.xlsx'
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        year = int(request.data.get('year') or timezone.localdate().year)
+    except (TypeError, ValueError):
+        return Response({'error': 'Year must be a number.'}, status=400)
+    mode = (request.data.get('mode') or 'preview').strip().lower()
+    if mode not in ('preview', 'apply'):
+        return Response({'error': 'Mode must be preview or apply.'}, status=400)
+    data = upload.read()
     try:
-        for chunk in upload.chunks():
-            tmp.write(chunk)
-        tmp.close()
-
-        warnings.filterwarnings('ignore')
-        wb = openpyxl.load_workbook(tmp.name, data_only=True)
-        sheets = wb.sheetnames
-
-        limit_error = carryforward_limit_error(wb, em, year)
-        if limit_error:
-            return Response({'error': limit_error}, status=400)
-
-        created = updated = skipped = import_errors = 0
-
-        for sheet_name in sheets:
-            ws = wb[sheet_name]
-            raw_name    = ws.cell(*em['name_cell']).value
-            raw_emp_no  = ws.cell(*em['emp_no_cell']).value
-            raw_dept    = ws.cell(*em['dept_cell']).value
-            raw_title   = ws.cell(*em['title_cell']).value
-            raw_joining = ws.cell(*em['joining_cell']).value
-
-            name = _to_str(raw_name)
-            if not name or name.lower() in ('name', 'employee', ''):
-                skipped += 1
-                continue
-
-            emp_code    = _clean_emp_code(raw_emp_no)
-            job_title   = _clean_title(raw_emp_no, raw_title)
-            department  = _to_str(raw_dept) or None
-            joining_date = raw_joining.date() if hasattr(raw_joining, 'date') else None
-
-            tr  = em['total_row']
-            cfr = em['carryforward_row']
-            total_earned   = _to_dec(ws.cell(tr, em['col_earned']).value)
-            total_taken    = _to_dec(ws.cell(tr, em['col_taken']).value)
-            total_encashed = _to_dec(ws.cell(tr, em['col_encashed']).value)
-            leave_balance  = _to_dec(ws.cell(tr, em['col_balance']).value)
-            carryforward   = _to_dec(ws.cell(cfr, em['col_balance']).value)
-
-            try:
-                with transaction.atomic():
-                    defaults = dict(
-                        employee_name=name, department=department,
-                        job_title=job_title or None, joining_date=joining_date,
-                        year=year, branch=branch,
-                        total_earned=total_earned, total_taken=total_taken,
-                        total_encashed=total_encashed, leave_balance=leave_balance,
-                        carryforward=carryforward, source_file=src,
-                    )
-                    if emp_code:
-                        rec, was_created = EmployeeLeaveRecord.objects.update_or_create(
-                            employee_code=emp_code, year=year, defaults=defaults,
-                        )
-                    else:
-                        rec, was_created = EmployeeLeaveRecord.objects.update_or_create(
-                            employee_name=name, year=year,
-                            defaults={**defaults, 'employee_code': None},
-                        )
-                    if was_created:
-                        created += 1
-                    else:
-                        updated += 1
-
-                    for row_idx in range(em['month_start_row'], em['month_end_row'] + 1):
-                        month_label = _to_str(ws.cell(row_idx, em['col_month']).value).lower()
-                        month_num   = mmap.get(month_label)
-                        if month_num is None:
-                            continue
-                        EmployeeLeaveMonthly.objects.update_or_create(
-                            record=rec, month=month_num,
-                            defaults=dict(
-                                earned   = _to_dec(ws.cell(row_idx, em['col_earned']).value),
-                                taken    = _to_dec(ws.cell(row_idx, em['col_taken']).value),
-                                encashed = _to_dec(ws.cell(row_idx, em['col_encashed']).value),
-                                balance  = _to_dec(ws.cell(row_idx, em['col_balance']).value),
-                            ),
-                        )
-            except Exception as exc:
-                import_errors += 1
-
-        # Now recompute accruals for all imported records
-        recs = (
-            EmployeeLeaveRecord.objects
-            .prefetch_related('monthly_breakdown')
-            .filter(year=year, branch__iexact=branch)
-        )
-        computed = computed_errors = 0
-        for rec in recs:
-            try:
-                # The workbook just imported is the complete history.
-                compute_accrual_for_record(rec, target_year=year, dry_run=False, resync_totals=True)
-                computed += 1
-            except Exception:
-                computed_errors += 1
-
-    finally:
-        os.unlink(tmp.name)
-
-    return Response({
-        'year':            year,
-        'branch':          branch,
-        'sheets_found':    len(sheets),
-        'created':         created,
-        'updated':         updated,
-        'skipped':         skipped,
-        'import_errors':   import_errors,
-        'computed':        computed,
-        'compute_errors':  computed_errors,
-    })
+        if mode == 'preview':
+            return Response(importer.preview(data, upload.name, year))
+        result = importer.apply(data, upload.name, year, request.data.get('file_hash') or '')
+    except importer.WorkbookError as exc:
+        return Response({'error': str(exc)}, status=400)
+    audit(actor=request.user, action='payroll.leave_workbook_import', object_type='payroll.leave_year',
+          object_id=str(year), request=request,
+          metadata={'file_name': upload.name, 'file_hash': result['file_hash'], 'updated': result['update'],
+                    'created': result['create'], 'skipped': result['skip']})
+    return Response(result)
 
 
 # =============================================================================
