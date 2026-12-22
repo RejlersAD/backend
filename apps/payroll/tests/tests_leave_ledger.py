@@ -317,29 +317,7 @@ class LeaveLedgerApiTests(LeaveLedgerBase):
         self.assertEqual(new.carryforward, 10)
         self.assertEqual(edit(old, '12').status_code, 200)  # 2026 is unchanged
 
-    def upload(self, year, *days):
-        from io import BytesIO
-        import openpyxl
-        book = openpyxl.Workbook()
-        book.remove(book.active)
-        for index, value in enumerate(days):
-            sheet = book.create_sheet(f'S{index}')
-            sheet['B1'], sheet['B2'], sheet['E10'], sheet['E1'] = f'Person {index}', f'9000{index}', value, datetime(2020, 1, 1)
-        data = BytesIO()
-        book.save(data)
-        data.seek(0)
-        data.name = 'leave.xlsx'
-        self.client.force_authenticate(self.admin)
-        return self.client.post('/api/v1/payroll/sync-leave-data/', {'file': data, 'year': year, 'branch': 'RAD'}, format='multipart')
-
-    def test_workbook_over_the_carry_forward_limit_changes_nothing(self):
-        response = self.upload(2027, 4, 10.5)
-        self.assertEqual(response.status_code, 400, response.data)
-        self.assertIn('S1 (10.50)', response.data['error'])
-        self.assertFalse(EmployeeLeaveRecord.objects.filter(year=2027).exists())
-        self.assertEqual(self.upload(2027, 4, 10).data['created'], 2)
-        self.assertEqual(sorted(EmployeeLeaveRecord.objects.filter(year=2027).values_list('carryforward', flat=True)), [4, 10])
-        self.assertEqual(self.upload(2026, 15).data['created'], 1)
+    # The workbook upload is covered in tests_leave_workbook_import.
 
     def test_future_encashment_is_refused_by_the_api(self):
         self.client.force_authenticate(self.admin)

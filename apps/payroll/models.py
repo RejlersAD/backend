@@ -405,6 +405,9 @@ class EmployeeLeaveMonthly(models.Model):
     encashment_pay  = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0'),
                           help_text='Monetary value of encashed days (days × daily_rate)')
     balance         = models.DecimalField(max_digits=8,  decimal_places=4, default=Decimal('0'))
+    # Earned days set by HR for this month (for example unpaid leave or a part
+    # month). When set, the accrual keeps it instead of the joining-date figure.
+    earned_override = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True)
 
     class Meta:
         db_table        = 'payroll_employee_leave_monthly'
