@@ -110,3 +110,29 @@ class AISpendLedgerTests(TestCase):
                 self.assertLogs('apps.sales.proposal_engine_service', level='ERROR'):
             _record_ai_spend([authoring.ai_call_record(answer())], self.actor, self.job)
         self.assertFalse(AISpend.objects.exists())
+
+
+class TailoredEngineFlagTests(SimpleTestCase):
+    """The tender-specific engine is on unless the deployment turns it off explicitly."""
+
+    def enabled(self, value):
+        import os
+
+        from apps.sales.proposal_engine_service import tailored_engine_enabled
+
+        env = {k: v for k, v in os.environ.items() if k != 'RADAI_TAILORED_PROPOSALS'}
+        if value is not None:
+            env['RADAI_TAILORED_PROPOSALS'] = value
+        with patch.dict(os.environ, env, clear=True):
+            return tailored_engine_enabled()
+
+    def test_unset_turns_the_engine_on(self):
+        self.assertTrue(self.enabled(None))
+
+    def test_on_values_with_case_spaces_or_quotes(self):
+        for value in ('1', 'true', 'TRUE', ' yes ', 'on', '"1"', "'1'"):
+            self.assertTrue(self.enabled(value), value)
+
+    def test_off_values_and_the_empty_value(self):
+        for value in ('0', 'false', 'off', 'no', '', '  '):
+            self.assertFalse(self.enabled(value), value)

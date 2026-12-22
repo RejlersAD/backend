@@ -467,11 +467,22 @@ def _incomplete_sections(latest, report, selection):
     return [key for key in incomplete['sections'] if key in keys]
 
 
+TAILORED_ON = {'1', 'true', 'yes', 'on'}
+
+
 def tailored_engine_enabled():
-    """The tailored proposal engine (DEC-TP-004) serves the Generate button where the deployment turns it on."""
+    """The tailored proposal engine (DEC-TP-004) serves the Generate button.
+
+    On when RADAI_TAILORED_PROPOSALS is not set, so a deployment never falls back to the older
+    RFT-outline writer for lack of a variable. A set value turns it on only when it reads 1, true,
+    yes or on (case and stray quotes ignored); any other value, the empty one included, turns it off.
+    """
     import os
 
-    return os.environ.get('RADAI_TAILORED_PROPOSALS', '').strip() == '1'
+    value = os.environ.get('RADAI_TAILORED_PROPOSALS')
+    if value is None:
+        return True
+    return value.strip().strip('"\'').strip().lower() in TAILORED_ON
 
 
 def request_build(actor, quote_id, *, section_key='', reason='', author='', correction=None, package_notes=None,
