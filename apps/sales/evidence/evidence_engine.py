@@ -53,6 +53,12 @@ FIELD_ALIASES = {
 }
 
 
+# A contract's defined term ("the GROUP COMPANY", "the CONTRACTOR") names a party role, not a company: it is
+# never a client name. A name in capitals without "the" ("ADNOC") is kept.
+DEFINED_TERM = re.compile(r'^\s*(?i:the)\s+[A-Z][A-Z&\s-]*$')
+PARTY_FIELDS = frozenset({'organization_name', 'customer_name'})
+
+
 def source_records(fields, *, source_type, source_name, source_id, source_location='', source_text=''):
     """Adapt a specialist reader's field proposals into common source records."""
     if not isinstance(fields, dict):
@@ -61,6 +67,8 @@ def source_records(fields, *, source_type, source_name, source_id, source_locati
     records = []
     for target, aliases in FIELD_ALIASES.items():
         value = next((fields.get(key) for key in aliases if fields.get(key)), '')
+        if target in PARTY_FIELDS and DEFINED_TERM.match(str(value).strip()):
+            continue
         if value:
             records.append({
                 'field': target, 'value': str(value), 'confidence': 0,
