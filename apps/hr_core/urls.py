@@ -1,7 +1,7 @@
 from django.urls import include, path, re_path
 from rest_framework.routers import DefaultRouter
 from .help_desk import (
-    HelpDeskAccessView, HelpDeskDetailView, HelpDeskListView, HelpDeskPassView,
+    HelpDeskAccessView, HelpDeskDetailView, HelpDeskListView, HelpDeskPassView, HelpDeskTalentAcquisitionView,
     HelpDeskReplyView, HelpDeskReportFileView, HelpDeskReportView, HelpDeskResolveView, HelpDeskSummaryView,
 )
 from .recruitment import RecruitmentCandidateViewSet, RecruitmentOpeningViewSet
@@ -88,6 +88,8 @@ urlpatterns = [
     path('help-desk/<int:pk>/reply/', HelpDeskReplyView.as_view(), name='hr-help-desk-reply'),
     path('help-desk/<int:pk>/resolve/', HelpDeskResolveView.as_view(), name='hr-help-desk-resolve'),
     path('help-desk/<int:pk>/pass/', HelpDeskPassView.as_view(), name='hr-help-desk-pass'),
+    path('help-desk/<int:pk>/talent-acquisition/', HelpDeskTalentAcquisitionView.as_view(),
+         name='hr-help-desk-talent-acquisition'),
     path('assigned-approvals/', AssignedApprovalsView.as_view({'get': 'list'}), name='hr-assigned-approvals'),
     path('recruitment-position-sync/', RecruitmentPositionSyncView.as_view()),
     path('recruitment-application-links/', RecruitmentApplicationLinksView.as_view()),

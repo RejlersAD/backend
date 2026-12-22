@@ -8,7 +8,9 @@ from django.utils import timezone
 from apps.hr_core.models import HRAuditEvent, RecruitmentCandidate, RecruitmentFormInvitation, RecruitmentOpening
 from apps.hr_core.recruitment import advance_status
 
-from .tests_help_desk import GENERAL, HelpDeskTestCase
+from apps.notifications.models import Notification
+
+from .tests_help_desk import DESK, GENERAL, HelpDeskTestCase
 
 OPENINGS = '/api/v1/hr/recruitment-openings/'
 CANDIDATES = '/api/v1/hr/recruitment-candidates/'
@@ -130,3 +132,48 @@ class PipelineStatusTests(HelpDeskTestCase):
         self.assertEqual(self.candidate.status, 'Pending docs')
         self.assertTrue(RecruitmentFormInvitation.objects.filter(candidate=self.candidate,
                                                                  expires_at__gt=timezone.now() + timedelta(days=1)))
+
+
+@override_settings(ROOT_URLCONF='apps.hr_core.tests_help_desk')
+class MoveToTalentAcquisitionTests(ManPowerToOpenJobTests):
+    """HR Help Desk: an approved Man Power Request moves to Talent Acquisition in one click."""
+
+    def move(self, enquiry, user=None):
+        return self.api(user or self.hr).post(f'{DESK}{enquiry.pk}/talent-acquisition/', {}, format='json')
+
+    def test_pending_request_cannot_move_until_approved(self):
+        enquiry = self.at_hr_stage(self.manpower(), approver=self.hr)
+        detail = self.api(self.hr).get(f'{DESK}{enquiry.pk}/').data['enquiry']
+        self.assertFalse(detail['can_move_to_talent'])
+        self.assertIsNone(detail['talent_opening'])
+        response = self.move(enquiry)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('waiting for approval', response.data['detail'])
+        self.assertFalse(RecruitmentOpening.objects.filter(requisition=enquiry).exists())
+
+    def test_approved_request_moves_once_and_completes_on_the_desk(self):
+        enquiry = self.at_hr_stage(self.manpower(), approver=self.hr)
+        self.api(self.hr).post(f'{GENERAL}{enquiry.pk}/requisition/', {'decision': 'approved'}, format='json')
+        detail = self.api(self.hr).get(f'{DESK}{enquiry.pk}/').data['enquiry']
+        self.assertTrue(detail['can_move_to_talent'])
+        response = self.move(enquiry)
+        self.assertEqual(response.status_code, 200, response.data)
+        opening = RecruitmentOpening.objects.get(requisition=enquiry)
+        self.assertEqual(response.data['opening_id'], opening.pk)
+        self.assertEqual(response.data['enquiry']['talent_opening']['id'], opening.pk)
+        enquiry.refresh_from_db()
+        self.assertEqual(enquiry.status, 'resolved')
+        self.assertIn('Talent Acquisition', enquiry.resolution_summary)
+        self.assertTrue(Notification.objects.filter(recipient=enquiry.requester, title__startswith='Position opened').exists())
+        # Moving again changes nothing and creates no second position.
+        self.assertEqual(self.move(enquiry).status_code, 200)
+        self.assertEqual(RecruitmentOpening.objects.filter(requisition=enquiry).count(), 1)
+        # Only HR desk staff may move it.
+        self.assertEqual(self.move(enquiry, self.employee).status_code, 403)
+
+    def test_rejected_or_hr_enquiry_cannot_move(self):
+        enquiry = self.at_hr_stage(self.manpower(), approver=self.hr)
+        self.api(self.hr).post(f'{GENERAL}{enquiry.pk}/requisition/', {'decision': 'rejected'}, format='json')
+        self.assertIn('not approved', self.move(enquiry).data['detail'])
+        hr_enquiry = self.submit()
+        self.assertIn('Only a Man Power Request', self.move(hr_enquiry).data['detail'])
