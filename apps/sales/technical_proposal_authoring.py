@@ -286,16 +286,86 @@ BLOCKED_REASONS = {
     'unsupported_provider': 'the configured AI provider is not supported',
     'disabled': 'the AI writer is switched off for this deployment',
 }
+# Answers given before anything reached the provider: no request, no usage.
+NOT_SENT_ERRORS = {'disabled', 'configuration_missing', 'configuration_invalid', 'unsupported_provider',
+                   'provider_dependency_missing', 'invalid_input', 'input_too_large', 'invalid_schema',
+                   'invalid_instructions'}
+PRICING_NOTE = 'Estimated from the RADAI price table (USD per 1M tokens); the provider invoice is authoritative.'
+
+
+def ai_call_record(result):
+    """One provider request as AI usage evidence (provider, model, outcome, reported tokens and
+    estimated cost), or None when nothing was sent to the provider."""
+    from decimal import Decimal
+
+    error = str(result.get('error_code') or '')
+    if result.get('not_sent') or result.get('status') in ('disabled', 'unavailable') or error in NOT_SENT_ERRORS:
+        return None
+    usage = result.get('usage') or {}
+    reported = bool(usage.get('available'))
+    tokens_in = int(usage.get('input_tokens') or 0) if reported else 0
+    tokens_out = int(usage.get('output_tokens') or 0) if reported else 0
+    provider, model = str(result.get('provider') or ''), str(result.get('model') or '')
+    cost = Decimal('0')
+    if reported and (tokens_in or tokens_out):
+        from apps.pid_checker_v2.services.token_accounting import compute_cost_usd
+
+        cost = compute_cost_usd(provider, model, tokens_in, tokens_out)
+    return {'provider': provider, 'model': model, 'status': str(result.get('status') or ''), 'error_code': error,
+            'usage_reported': reported, 'input_tokens': tokens_in, 'output_tokens': tokens_out,
+            'cost_usd': str(cost)}
+
+
+def ai_usage_summary(calls):
+    """The build's AI usage evidence: requests, outcomes, tokens and estimated cost, per model and
+    in total. A build that sent nothing records zero requests and zero cost."""
+    from decimal import Decimal
+
+    models, errors = {}, {}
+    total = Decimal('0')
+    for row in calls:
+        entry = models.setdefault((row['provider'], row['model']), {
+            'provider': row['provider'], 'model': row['model'], 'requests': 0,
+            'input_tokens': 0, 'output_tokens': 0, 'cost_usd': Decimal('0')})
+        entry['requests'] += 1
+        entry['input_tokens'] += row['input_tokens']
+        entry['output_tokens'] += row['output_tokens']
+        entry['cost_usd'] += Decimal(row['cost_usd'])
+        total += Decimal(row['cost_usd'])
+        if row['error_code']:
+            errors[row['error_code']] = errors.get(row['error_code'], 0) + 1
+    return {
+        'requests': len(calls),
+        'completed': sum(1 for row in calls if row['status'] == 'completed'),
+        'failed': sum(1 for row in calls if row['status'] != 'completed'),
+        'usage_unreported': sum(1 for row in calls if not row['usage_reported']),
+        'input_tokens': sum(row['input_tokens'] for row in calls),
+        'output_tokens': sum(row['output_tokens'] for row in calls),
+        'cost_usd': str(total),
+        'models': [{**entry, 'cost_usd': str(entry['cost_usd'])} for entry in models.values()],
+        'errors': errors,
+        'pricing': PRICING_NOTE,
+    }
 
 
 class ProviderStop:
     """Shared by every drafting call of one build. Once the AI provider is blocked (no credit,
     rejected credential, not configured), later calls of the build are not sent; calls already in
-    flight finish normally. `reason` is the first blocked error code."""
+    flight finish normally. `reason` is the first blocked error code. `calls` keeps one record per
+    provider request of the build (AI usage evidence, `ai_call_record`)."""
 
     def __init__(self):
         self._event = threading.Event()
+        self._lock = threading.Lock()
         self.reason = ''
+        self.calls = []
+
+    def note(self, result):
+        """Record one provider request (thread safe; drafting runs in parallel)."""
+        row = ai_call_record(result if isinstance(result, dict) else {})
+        if row is not None:
+            with self._lock:
+                self.calls.append(row)
 
     @property
     def tripped(self):
@@ -323,10 +393,16 @@ def _call(payload, schema, instructions, stop=None):
     def stopped():
         return stop is not None and stop.tripped
 
+    def send(text):
+        result = analyze_technical_proposal_sources(payload, schema, instructions=text, output_token_limit=3500)
+        if stop is not None:
+            stop.note(result)   # every request, retries included, is AI usage evidence
+        return result
+
     if stopped():
         return {'status': 'failed', 'error_code': stop.reason or BILLING_ERROR, 'not_sent': True}
     try:
-        result = analyze_technical_proposal_sources(payload, schema, instructions=instructions, output_token_limit=3500)
+        result = send(instructions)
         if result.get('error_code') in BLOCKED_PROVIDER_ERRORS:
             if stop is not None:   # a blocked source: stop the build's AI calls once, never retry
                 stop.trip(result['error_code'])
@@ -334,12 +410,9 @@ def _call(payload, schema, instructions, stop=None):
         if result.get('error_code') in TRANSIENT_PROVIDER_ERRORS and not stopped():   # one retry after a short pause
             time.sleep(RETRY_DELAY_SECONDS)
             if not stopped():
-                result = analyze_technical_proposal_sources(payload, schema, instructions=instructions,
-                                                            output_token_limit=3500)
+                result = send(instructions)
         if result.get('error_code') == 'provider_incomplete' and not stopped():  # output hit the cap: one shorter retry
-            result = analyze_technical_proposal_sources(
-                payload, schema, output_token_limit=3500,
-                instructions=f'{instructions}\nBe concise: at most 250 words and at most 3 open points.')
+            result = send(f'{instructions}\nBe concise: at most 250 words and at most 3 open points.')
         if result.get('error_code') in BLOCKED_PROVIDER_ERRORS and stop is not None:
             stop.trip(result['error_code'])
         return result

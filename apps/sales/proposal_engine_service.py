@@ -1717,6 +1717,26 @@ def _replace_instruction(items):
     return ' '.join(parts)
 
 
+AI_SPEND_SOURCE = 'technical-proposal'
+
+
+def _record_ai_spend(calls, actor, job):
+    """Each provider request of the build that reported tokens becomes one AISpend row (source
+    `technical-proposal`, request id = build job), with no enterprise project. Never stops a build."""
+    try:
+        from apps.ai_budget.services import record
+
+        for row in calls:
+            if not (row['input_tokens'] or row['output_tokens']):
+                continue
+            record(project=None, user=actor, provider=row['provider'], model=row['model'],
+                   usage={'input_tokens': row['input_tokens'], 'output_tokens': row['output_tokens'],
+                          'cost_usd': row['cost_usd']},
+                   source=AI_SPEND_SOURCE, request_id=str(job.pk))
+    except Exception:  # noqa: BLE001 - accounting must never break a build
+        logger.exception('AI spend could not be recorded for proposal build %s', job.pk)
+
+
 def _generate(quote, actor, job, report, selection):
     """Draft (all sections, or one section reusing the latest version) and render the PDF."""
     from proposal_engine.authored import render, review_units
@@ -2112,9 +2132,13 @@ def _generate(quote, actor, job, report, selection):
         findings.extend(section_findings)
         excerpts_used |= outcome['cited']
 
-    from .technical_proposal_authoring import BILLING_ERROR
+    from .technical_proposal_authoring import BILLING_ERROR, ai_usage_summary
 
     stop = facts.pop('_provider_stop')
+    # AI usage evidence: kept in the version and charged to the AI budget ledger before anything
+    # below can stop the build, so every request sent is accounted for.
+    ai_usage = ai_usage_summary(stop.calls)
+    _record_ai_spend(stop.calls, actor, job)
     billing = stop.tripped and stop.reason == BILLING_ERROR
     if ai_parts and ai_failed == ai_parts and not tailored:
         # Every AI call failed: storing a version would replace the proposal with empty sections.
@@ -2342,6 +2366,7 @@ def _generate(quote, actor, job, report, selection):
         'build_meta': {'engine': 'proposal_engine', 'standard': TEMPLATE_VERSION, 'job_id': str(job.pk),
                        'facts': provenance, 'labels': labels,
                        'author_mode': 'ai' if ai_context is not None else cfg['author'].get('mode', 'ai'),
+                       'ai_usage': ai_usage,
                        **({'ai_writer': {'parts': ai_parts, 'failed_parts': ai_failed, 'no_ai_sections': ai_fallback,
                                          'stopped': stop.message if stop.tripped else ''}}
                           if ai_context is not None else {}),
