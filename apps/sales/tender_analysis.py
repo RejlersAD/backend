@@ -12,6 +12,7 @@ documents from past bids) can be reached. No AI service is called.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import re
 import signal
 
@@ -137,6 +138,35 @@ def form_requests(structure):
     return out
 
 
+def _original_pages(quote, actor, path, forms):
+    """The forms read from one tender file; one that could not be rebuilt faithfully carries the
+    client's own pages, stored privately like a tender figure, instead of its blocks."""
+    import pymupdf
+
+    from proposal_engine.form_builder import printed_area
+    from proposal_engine.submission_document import IMAGE_DPI
+
+    from .proposal_figures import _store
+
+    out = []
+    for form in forms:
+        if form.get('original'):
+            first, last = form['pages']
+            blocks = []
+            with pymupdf.open(str(path)) as pdf:
+                area = printed_area(pdf, first, last)
+                for page in range(first, last + 1):
+                    data = pdf[page - 1].get_pixmap(dpi=IMAGE_DPI, clip=area).tobytes('png')
+                    name = f'form-{hashlib.sha256(data).hexdigest()[:12]}'
+                    blocks.append({'type': 'figure', 'figure_id': name, 'form_page': True, 'page': page,
+                                   'text': f'Client form page {page - first + 1} of {last - first + 1}',
+                                   'source': form.get('source') or '', 'citations': [],
+                                   'file_id': _store(quote, actor, {'id': name}, data)})
+            form = {**form, 'blocks': blocks}
+        out.append(form)
+    return out
+
+
 def read_tender_pdfs(quote, actor, sources, requests):
     """(quantity tables, client forms {item number: [form]}, errors) of the selected tender PDFs,
     read locally (OCR where a table has no text layer). A file that cannot be read never stops the analysis."""
@@ -170,7 +200,7 @@ def read_tender_pdfs(quote, actor, sources, requests):
                 errors.append(f'{name}: tables could not be read ({type(error).__name__}).')
             try:
                 for number, found in read_forms(path, [r for r in requests if r[0] not in forms]).items():
-                    forms[number] = [{**form, 'source': rel} for form in found]
+                    forms[number] = _original_pages(quote, actor, path, [{**form, 'source': rel} for form in found])
             except Exception as error:
                 errors.append(f'{name}: client forms could not be read ({type(error).__name__}).')
         # A client form issued as a Word file: converted locally to PDF and read the same way.
@@ -194,7 +224,7 @@ def read_tender_pdfs(quote, actor, sources, requests):
                 try:
                     pdf = Path(converter.to_pdf(path, check_fonts=False))  # read for text only
                     for number, found in read_forms(pdf, open_requests).items():
-                        forms[number] = [{**form, 'source': rel} for form in found]
+                        forms[number] = _original_pages(quote, actor, pdf, [{**form, 'source': rel} for form in found])
                 except Exception as error:
                     errors.append(f'{name}: client forms could not be read ({type(error).__name__}).')
     return tables, forms, errors
@@ -281,7 +311,8 @@ def run_analysis(quote, actor, job):
             'message': 'Tender analysis complete; proposal writing can begin'}
 
 
-ANALYSIS_VERSION = 25  # Preserve approval triggers before wrapped client acronyms.
+ANALYSIS_VERSION = 26  # Client form tables keep their merged cells over pages; unreliable forms keep the client's pages.
+                        # 25: preserve approval triggers before wrapped client acronyms.
                         # 19: source-linked submission manifest and explicit instruction order.
                         # 18: include all explicitly numbered form pages when rebuilding the tender analysis.
                         # 2: client forms read from the tender; 3: form labels, values, leaders; 4: signing grids;

@@ -372,7 +372,7 @@ def _clean_blocks(raw_blocks, allowed, part_heading=''):
         if kind == 'table':
             columns = [str(value)[:120] for value in block.get('columns') or []][:8]
             record['columns'] = columns
-            record['rows'] = [[str(cell)[:600] for cell in row][:max(1, len(columns))] for row in block.get('rows') or [] if row]
+            record['rows'] = [[str(cell)[:4000] for cell in row][:max(1, len(columns))] for row in block.get('rows') or [] if row]
             if not record['rows']:
                 dropped += 1
                 continue
@@ -1046,7 +1046,31 @@ EDITABLE_KINDS = ('authored', 'not_applicable', 'cover', 'letter', 'compliance')
 GENERATED_KINDS = ('cover', 'letter', 'compliance')
 # A client form's layout, kept through a reviewer's edit of its text (form_builder / fill_form).
 FORM_LAYOUT_KEYS = {'heading': ('underline', 'keep_case'), 'paragraph': ('keep_next', 'answer_line'),
-                    'table': ('keep_rows', 'label_value', 'signing')}
+                    'table': ('keep_rows', 'label_value', 'signing', 'repeat_rows', 'open_cells')}
+MAX_CELL = 600   # characters of an edited table cell; a longer stored cell keeps its own length
+
+
+def _edited_layout(source, rows, field):
+    """The client's merged cells and shading (`cell_layout`) carried to the edited rows, or None when the
+    edit no longer fits them. Rows the reviewer added have no merged cells; a removed row takes its own."""
+    from difflib import SequenceMatcher
+
+    from proposal_engine.table_layout import valid_layout
+
+    before, layout = [[str(v) for v in row] for row in source.get('rows') or []], source['cell_layout']
+    if len(before) != len(layout) or any(len(row) != len(before[0]) for row in [*before, *rows]):
+        return None
+    if len(rows) == len(before):
+        if valid_layout(layout, rows):
+            return layout
+        raise ValidationError({'blocks': f'{field}: text was typed in a cell the form merges with another; '
+                                         f'type it in the visible cell above or to the left.'})
+    out = []
+    for kind, a0, a1, b0, b1 in SequenceMatcher(None, [tuple(r) for r in before], [tuple(r) for r in rows],
+                                                autojunk=False).get_opcodes():
+        kept = layout[a0:a1] if kind in ('equal', 'replace') else []
+        out += (kept + [[{} for _ in rows[0]] for _ in range(b1 - b0)])[:b1 - b0]
+    return out if valid_layout(out, rows) else None
 
 
 def client_form_section(section):
@@ -1255,8 +1279,11 @@ def validate_section_blocks(original, edited, generated=False):
         else:
             columns, rows = block.get('columns'), block.get('rows')
             header = block.get('header', True) is not False
-            if not isinstance(columns, list) or not 1 <= len(columns) <= 8:
-                raise ValidationError({'blocks': f'{label}: a table has 1 to 8 columns.'})
+            stored_rows = (source or {}).get('rows') or []   # a client's own table may be wider or longer than ours
+            most = max([8, *(len(row) for row in stored_rows)])
+            longest = max([MAX_CELL, *(len(str(cell)) for row in stored_rows for cell in row)])
+            if not isinstance(columns, list) or not 1 <= len(columns) <= most:
+                raise ValidationError({'blocks': f'{label}: a table has 1 to {most} columns.'})
             if not isinstance(rows, list) or not 1 <= len(rows) <= 300:
                 raise ValidationError({'blocks': f'{label}: a table has 1 to 300 rows.'})
             record['text'], runs = _edit_runs(block.get('runs'), block.get('text') or '', f'{label} introduction', 4000, required=False)
@@ -1284,7 +1311,7 @@ def validate_section_blocks(original, edited, generated=False):
                 cells = []
                 for column, cell in enumerate(row):
                     key = f'{row_index}:{column}'
-                    plain, formatted = _edit_runs(cell_runs.get(key), cell, f'{label} cell', 600, required=False)
+                    plain, formatted = _edit_runs(cell_runs.get(key), cell, f'{label} cell', longest, required=False)
                     cells.append(plain)
                     if formatted:
                         formatted_cells[key] = formatted
@@ -1303,6 +1330,10 @@ def validate_section_blocks(original, edited, generated=False):
                     # a client form's table without a header row stays one (no blank header row)
                     record['columns'] = []
                     record.pop('header', None)
+                if source.get('cell_layout'):
+                    layout = _edited_layout(source, record['rows'], label)
+                    if layout:
+                        record['cell_layout'] = layout
         if source is not None:
             for key in FORM_LAYOUT_KEYS.get(kind, ()):
                 if source.get(key):

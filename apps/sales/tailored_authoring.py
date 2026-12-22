@@ -694,13 +694,12 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
                 return ''
             if advisory.match(text):
                 return ''
-            if re.match(r'^these services (?:shall|will) include\b.*\bfollowing:', text, re.I):
-                text = text.split(':', 1)[1].strip()
+            stated, text = text, _work_wording(text)
+            if ':' in stated and stated.split(':', 1)[1].strip(' ,;') == text:
                 if re.fullmatch(r'(?:the )?contractor shall submit monthly progress reports?\.?', text, re.I) and any(
                         'monthly progress report' in item['text'].lower() and 'meeting' in item['text'].lower()
                         for item in package['scope']['work']):
                     return ''
-            text = re.sub(r'\bawarded (?=contractor\b)', '', text, flags=re.I)
             if re.search(r'\b(?:medical|interviews?|candidates?|shortlist|attrition|personnel|'
                          r'optional|may request|as requested|if requested)\b', text, re.I):
                 return ''
@@ -826,14 +825,47 @@ def overview_blocks(method, v):
             _table(['Step', 'Activity', 'Output'], steps)]
 
 
-STAGE_PATTERNS = (
-    ('Inputs and planning', re.compile(r'\b(?:survey|collect|gather|review.*(?:data|information)|inspect|verify|'
-                                       r'kick[- ]off|input|basis)\b', re.I)),
-    ('Engineering and preparation', re.compile(r'\b(?:design|develop|prepare|draft|model|calculate|analyse|analyze|'
-                                                r'update|convert|draw|study|assess)\b', re.I)),
-    ('Checks and assurance', re.compile(r'\b(?:check|review|approve|validate|audit|quality|test)\b', re.I)),
-    ('Issue and close-out', re.compile(r'\b(?:submit|issue|deliver|transfer|hand ?over|close[- ]?out|upload)\b', re.I)),
+# What a work statement is about, when it is not a step of the technical work itself: listed under its
+# own heading after the stages, never mixed into them. The first match in this order wins.
+SUBJECT_GROUPS = (
+    ('Health, safety and site rules', re.compile(r'\b(?:ppe|protective equipment|safety|permits? to work|medical|'
+                                                 r'hse (?:plan|training|rules?|requirements?|procedures?))\b', re.I)),
+    ('Software and equipment', re.compile(r'\b(?:software|hardware|workstations?|licen[cs]es?)\b', re.I)),
+    ('People and resources', re.compile(r'\b(?:personnel|candidates?|shortlist(?:ed)?|staff|workforce|manpower|'
+                                        r'resources|mobili[sz]e|mobili[sz]ation|interviews?)\b', re.I)),
+    ('Project management and reporting', re.compile(r'\b(?:progress|monthly|weekly|each month|project management|'
+                                                    r'execution plan|programmer?|kick[- ]?off|close[- ]*out|meetings?)\b', re.I)),
 )
+STAGE_PATTERNS = (
+    ('Inputs and planning', re.compile(r'\b(?:surveys?|collect|gather|review.*(?:data|information)|inspect|verify|'
+                                       r'site verification|identify|register of|input|basis)\b', re.I)),
+    ('Engineering and preparation', re.compile(r'\b(?:design|develop|prepare|draft|model|calculate|analyse|analyze|'
+                                                r'update|convert|draw|study|assess|perform|repeat)\b', re.I)),
+    ('Checks and assurance', re.compile(r'\b(?:check|review(?:ed)?|approve|validate|audits?|quality|test)\b', re.I)),
+    ('Issue and close-out', re.compile(r'\b(?:submit|issue|deliver|transfer|hand ?over|upload)\b', re.I)),
+)
+STAGE_CONTROLS = {
+    'Inputs and planning': 'Confirm the available inputs, information gaps, interfaces and acceptance basis before work starts.',
+    'Engineering and preparation': 'Develop the listed activities from the agreed inputs and maintain the current work record.',
+    'Checks and assurance': 'Record the applicable checks, resolve comments and retain the review evidence for each issue.',
+    'Issue and close-out': 'Issue the required outputs in the stated format and close the associated comments and registers.',
+}
+
+
+def _work_wording(text):
+    """A work statement without the list introduction it was read with ("These services include …: ")."""
+    if re.match(r'^these services (?:shall|will) include\b.*\bfollowing:', text, re.I):
+        text = text.split(':', 1)[1].strip(' ,;')
+    return re.sub(r'\bawarded (?=contractor\b)', '', text, flags=re.I)
+
+
+def _activity_group(text):
+    """The one heading an activity is listed under: its subject, else the stage of its first step."""
+    for name, pattern in SUBJECT_GROUPS:
+        if pattern.search(text):
+            return name
+    found = [(match.start(), index) for index, (_, pattern) in enumerate(STAGE_PATTERNS) if (match := pattern.search(text))]
+    return STAGE_PATTERNS[min(found)[1]][0] if found else 'Engineering and preparation'
 
 
 def _source_actions(v):
@@ -848,37 +880,78 @@ def _source_actions(v):
                                 r'^(?:the )?(?:contractor|consultant|supplier|vendor|bidder)\s+(?:should|may)\b',
                                 item['text'], re.I):
                 continue
-            text = as_commitment(item['text'], v['client'])
+            text = as_commitment(_work_wording(item['text']), v['client'])
             if text:
                 actions.append((text, item.get('answers') or [], package))
     return actions
 
 
 def tender_method_rows(v):
-    """Stages and controls grounded in the work statements actually read from the tender."""
-    grouped = {name: [] for name, _ in STAGE_PATTERNS}
+    """([stage or subject, [(activity, [scope], answers)], control, scopes], answers): every activity
+    read from the tender, once, under the stage or subject it belongs to."""
+    grouped = {name: {} for name, _ in (*STAGE_PATTERNS, *SUBJECT_GROUPS)}
     answers = []
     for text, refs, package in _source_actions(v):
-        stages = [name for name, pattern in STAGE_PATTERNS if pattern.search(text)]
-        for name in stages or ['Engineering and preparation']:
-            existing = next((row for row in grouped[name] if row[0] == text), None)
-            if existing is None:
-                grouped[name].append((text, package))
+        text = text.rstrip(' .;')
+        entry = grouped[_activity_group(text)].setdefault(' '.join(text.split()).casefold(), (text, [], []))
+        scope = package.get('title') or f"Scope {package['number']}"
+        if scope not in entry[1]:
+            entry[1].append(scope)
+        entry[2].extend(ref for ref in refs if ref not in entry[2])
         answers.extend(refs)
-    controls = {
-        'Inputs and planning': 'Confirm the available inputs, information gaps, interfaces and acceptance basis before work starts.',
-        'Engineering and preparation': 'Develop the listed activities from the agreed inputs and maintain the current work record.',
-        'Checks and assurance': 'Record the applicable checks, resolve comments and retain the review evidence for each issue.',
-        'Issue and close-out': 'Issue the required outputs in the stated format and close the associated comments and registers.',
-    }
     rows = []
-    for name, _ in STAGE_PATTERNS:
-        if not grouped[name]:
-            continue
-        scopes = list(dict.fromkeys((package.get('title') or f"Scope {package['number']}") for _, package in grouped[name]))
-        actions = '; '.join(text.rstrip('.') for text, _ in grouped[name])
-        rows.append([name, f"{actions}.", controls[name], ', '.join(scopes)])
+    for name, found in grouped.items():
+        if found:
+            activities = list(found.values())
+            scopes = list(dict.fromkeys(scope for _, listed, _ in activities for scope in listed))
+            rows.append([name, activities, STAGE_CONTROLS.get(name, ''), ', '.join(scopes)])
     return rows, list(dict.fromkeys(answers))
+
+
+def work_breakdown_blocks(v):
+    """The tender's own activities: a short table of the stages with their controls, then each stage
+    (and each other subject) as a sub-heading with its activities as bullets."""
+    rows, _ = tender_method_rows(v)
+    if not rows:
+        return []
+    several = len(v.get('packages') or []) > 1
+    stages = [[name, control, *([scopes] if several else [])] for name, _, control, scopes in rows if control]
+    blocks = [_h('Tender-specific work breakdown')]
+    if stages:
+        blocks.append(_table(['Stage', 'Control and review point', *(['Applicable scope'] if several else [])], stages))
+    for name, activities, _, _ in rows:
+        blocks.append({'type': 'heading', 'level': 3, 'text': name})
+        by_scope = {}
+        for text, scopes, refs in activities:
+            by_scope.setdefault(', '.join(scopes) if several else '', []).append((text, refs))
+        for scope, listed in by_scope.items():
+            blocks.append(_answering(_bullets(f'{scope}:' if scope else '', [text for text, _ in listed]),
+                                     list(dict.fromkeys(ref for _, refs in listed for ref in refs))))
+    return blocks
+
+
+def activities_once(understanding, execution):
+    """The understanding of the scope without the activity list the execution methodology sets out by
+    stage right after it: each activity is written once, and the list's place points to it."""
+    def key(text):
+        return ' '.join(str(text).rstrip(' .;').split()).casefold()
+
+    listed = {key(item) for block in execution if block.get('type') == 'bullets' for item in block.get('items') or []}
+    out, scope = [], ''
+    for block in understanding:
+        if block.get('type') == 'heading':
+            match = re.match(r'(Scope [^:]+):', str(block.get('text') or ''))
+            scope = match[1] if match else scope
+        if block.get('type') == 'bullets' and block.get('text') == 'Rejlers will:':
+            rest = [item for item in block['items'] if key(item) not in listed]
+            if len(rest) < len(block['items']):
+                out.append(_p(f"The activities{f' of {scope}' if scope else ''} are listed by stage under "
+                              f"“Tender-specific work breakdown”."))
+                if rest:
+                    out.append({**block, 'text': 'Rejlers will also:', 'items': rest})
+                continue
+        out.append(block)
+    return out
 
 
 def engineering_blocks(method, v):
@@ -917,11 +990,7 @@ def execution_blocks(method, v):
     steps = [[step, _fill(activity, v), _fill(output, v)] for step, activity, output in method['steps']]
     blocks = [_h('Execution methodology'), _p(_fill(method['purpose'], v)),
               _p(f"The work is carried out at {v['sites']} and in the Rejlers office, and is released through {v['work_order']}.")]
-    rows, answers = tender_method_rows(v)
-    if rows:
-        blocks += [_h('Tender-specific work breakdown'),
-                   _answering(_table(['Stage', 'Tender activity', 'Control and review point', 'Applicable scope'],
-                                     rows), answers)]
+    blocks += work_breakdown_blocks(v)
     blocks += [_h('Work breakdown and workflow'), _table(['Step', 'Activity', 'Output'], steps)]
     if method.get('disciplines'):
         blocks += [_h('Discipline activities'), _table(['Discipline', 'Activities'], _rows(method['disciplines'], v))]
@@ -1492,7 +1561,8 @@ def why_blocks(method, v):
 
 def full_answer_blocks(method, v):
     """A complete method answer (the caller adds the subjects no other item asks for)."""
-    return [*understanding_blocks(method, v), *execution_blocks(method, v)]
+    execution = execution_blocks(method, v)
+    return [*activities_once(understanding_blocks(method, v), execution), *execution]
 
 
 # Items the tender asks for that the method answers, matched on the item title (first match wins).
@@ -1705,7 +1775,7 @@ def form_values(facts, cfg, analysis):
         (re.compile(r'^(?:signature|signed(?:\s+by)?)$', re.I), signature),
         (re.compile(r'witness|\b(?:person|manager|representative)\s+of\b', re.I), None),
         (re.compile(r'\b(?:job\s+)?title$|position|designation|capacity', re.I), ', '.join(titles[:2]) or None),
-        (re.compile(r'on\s+behalf|company|tenderer|bidder|contractor|firm', re.I), company.get('name')),
+        (re.compile(r'^(?!.*acknowledg).*(?:on\s+behalf|company|tenderer|bidder|contractor|firm)', re.I), company.get('name')),
         (re.compile(r'^name$|full\s+name|name\s+of\s+(?:the\s+)?(?:authori[sz]ed|signatory)', re.I),
          company.get('signatory')),
         (re.compile(r'address|registered\s+office', re.I), office.get('address')),
@@ -1760,6 +1830,15 @@ def fill_form(blocks, facts, cfg, analysis):
                 if match and len(str(later.get('text'))) < 160:
                     state['client_party'] = _client_party(match.group(0), client, legal)
                     break
+        if block.get('type') == 'figure':   # the client's own page, printed as issued
+            out.append(dict(block))
+            continue
+        if block.get('type') == 'table' and block.get('cell_layout') and not block.get('signing'):
+            table, opened = _filled_cells(block, rules)
+            state['open'] += opened
+            out.append({**table, 'rows': [[fill(c, False) for c in row] for row in table['rows']], 'citations': [],
+                        'source': 'client_form'})
+            continue
         if block.get('type') == 'table':
             # the form's own TO / TENDER NO. / TITLE lines name the tender, not who signs
             party = not block.get('label_value')
@@ -1785,6 +1864,30 @@ def fill_form(blocks, facts, cfg, analysis):
     return out, state['open']
 
 
+CELL_LABEL = re.compile(r'^(?:(?:name|address) of (?:the )?)?(?:(?:contracting |bidding )?company|bidder|tenderer|contractor|'
+                        r'supplier|vendor)(?:[’\x27]?s)?(?: name| address)?$|^(?:address|telephone|phone|tel|fax|e-?mail)'
+                        r'(?: (?:no|number|address))?$', re.I)
+
+
+def _filled_cells(block, rules):
+    """A client table with its blank answer cell filled where the label beside it asks for a company
+    detail RADAI holds ("Company name", "Address" …). Every other answer stays blank, for the bidder to
+    complete. Returns (block, answer cells still blank)."""
+    rows, layout, opened = [list(row) for row in block['rows']], block['cell_layout'], 0
+    for row, cells in zip(rows, layout):
+        for column, cell in enumerate(cells):
+            if not cell or not cell.get('open') or str(row[column]).strip():
+                continue
+            left = next((c for c in range(column - 1, -1, -1) if cells[c] is not None), None)
+            label = re.sub(r'\s+', ' ', str(row[left])).strip(' :.#') if left is not None else ''
+            found = next((value for pattern, value in rules if pattern.search(label)), None) if CELL_LABEL.match(label) else None
+            if found and '[Insert' not in found:
+                row[column] = found
+            else:
+                opened += 1
+    return {**block, 'rows': rows, **({'open_cells': opened} if opened else {})}, opened
+
+
 SIGNING_LINE = re.compile(r'^(?:signed|signature|for and on behalf|on behalf|name|job title|title|designation|'
                           r'position|date|witness|company|address|e-?mail|telephone|fax)\b', re.I)
 
@@ -1805,6 +1908,11 @@ def form_section(section, analysis, facts, cfg):
                         f"{section['title']}: the client's form is populated only where data is known; "
                         f"{open_fields} answer(s) remain open.")] if open_fields else []
     spans = ', '.join('{}-{}'.format(*form['pages']) for form in forms)
+    if originals := [form for form in forms if form.get('original')]:
+        findings.append(finding('WARN', 'CLIENT_FORM_ORIGINAL_PAGES',
+                                f"{section['title']}: {len(originals)} client form(s) print as the client's own pages "
+                                f"({'; '.join(sorted({form.get('original_reason') or 'layout not reliable' for form in originals}))}); "
+                                f"complete and sign them on the page."))
     findings.append(finding('INFO', 'CLIENT_FORM_REBUILT',
                             f"{section['title']}: rebuilt from {forms[0]['source']} pages {spans}."))
     return {'blocks': blocks, 'findings': findings}
@@ -1959,7 +2067,8 @@ def covered_subjects(cfg, section):
 
 def plan_blocks(method, v, covered):
     """Understanding, execution and every subject the tender does not ask for elsewhere."""
-    blocks = [*understanding_blocks(method, v), *execution_blocks(method, v)]
+    execution = execution_blocks(method, v)
+    blocks = [*activities_once(understanding_blocks(method, v), execution), *execution]
     for key, _, writer in SUBJECTS:
         if key not in covered:
             blocks += globals()[writer](method, v)

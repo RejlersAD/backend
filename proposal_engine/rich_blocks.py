@@ -25,6 +25,9 @@ import re
 
 from lxml import etree
 
+from .table_layout import (NARROW_MARGINS, SHORT_ROW, minimum_width, content_widths, printed_cells, row_height, share_widths,
+                           too_wide, valid_layout)
+
 W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 XML_NS = 'http://www.w3.org/XML/1998/namespace'
 PROPERTY_TAGS = {'ppr': 'pPr', 'rpr': 'rPr', 'tblpr': 'tblPr', 'trpr': 'trPr', 'tcpr': 'tcPr'}
@@ -419,15 +422,18 @@ def table_element(rich, write_cell_blocks):
     return table
 
 
-def block_elements(blocks, upload_writer=None, picture_writer=None):
+def block_elements(blocks, upload_writer=None, picture_writer=None, wide=None):
     """Rich blocks → Word elements. `upload_writer(block)` may return the elements of an uploaded
-    document for an upload block; otherwise its "Upload the …" line is printed."""
+    document for an upload block; otherwise its "Upload the …" line is printed. The tables that need a
+    landscape page are added to `wide`."""
     out = []
     for block in blocks:
         kind = block['type']
         if kind == 'table':
             out.append(table_element(block['rich'],
                                      lambda inner: block_elements(inner, upload_writer, picture_writer)))
+            if wide is not None and block.get(WIDE):
+                wide.append(out[-1])
         elif kind == 'upload':
             replaced = upload_writer(block) if upload_writer else None
             out.extend(replaced if replaced else [paragraph_element(block['rich'], picture_writer=picture_writer)])
@@ -442,11 +448,156 @@ def block_elements(blocks, upload_writer=None, picture_writer=None):
 # a paragraph's space after to the next one's space before, LibreOffice (the PDF) keeps the larger: 12 pt
 # after and none before gives the same gap in both; text after a heading or a table keeps 6 pt before.
 SPLIT_SOURCES = ('generated', 'ai', 'client_form')   # written text: its line breaks are paragraph ends
+FIGURE = '__figure__'
+LANDSCAPE_WIDTH = 14570   # the template's page turned, with its own side margins
 BODY_BEFORE, BODY_AFTER = 120, 240
 BULLET_IND = (862, 360)
+TABLE_GAP = 240   # a heading right under a table keeps this space from it (body text: BODY_BEFORE)
+WIDE = 'landscape'   # block key: the table needs a landscape page (submission_document places it)
 
 
-def plain_to_rich(blocks):
+def _row_props(repeat=False, whole=True):
+    inner = ('<w:cantSplit/>' if whole else '') + ('<w:tblHeader/>' if repeat else '')
+    return f'<w:trPr xmlns:w="{W_NS}">{inner}</w:trPr>' if inner else None
+
+
+def text_runs(text, runs):
+    """[[(piece, bold)…] per printed line] of a cell; stored runs count only while they spell the text."""
+    if runs and ''.join(str(run.get('text') or '') for run in runs) != text:
+        runs = [{'text': text, 'bold': True}] if all(run.get('bold') for run in runs) else None
+    lines = [[]]
+    for run in runs or [{'text': text}]:
+        for index, piece in enumerate(str(run.get('text') or '').split('\n')):
+            if index:
+                lines.append([])
+            if piece:
+                lines[-1].append((piece, bool(run.get('bold'))))
+    return lines
+
+
+CELL_BULLET = re.compile(r'^([•–\-])\s+(?=\S)')
+
+
+def _cell_paragraphs(text, runs, *, bold=False, align='', color='', keep_next=False):
+    """The paragraphs of a client form's cell: one per printed line, its bullets on a hanging indent."""
+    out = []
+    for pieces in text_runs(text, runs):
+        line = ''.join(piece for piece, _ in pieces)
+        mark = CELL_BULLET.match(line)
+        inner = '<w:keepNext/>' if keep_next else ''
+        inner += '<w:spacing w:before="0" w:after="0"/>'
+        if mark:
+            line = f'{mark[1]}\t{line[mark.end():]}'
+            pieces = [(line, all(strong for _, strong in pieces))]
+            inner = inner.replace('<w:spacing', '<w:tabs><w:tab w:val="left" w:pos="380"/></w:tabs><w:spacing')
+            inner += '<w:ind w:left="380" w:hanging="220"/>'
+        if align in ('center', 'right'):
+            inner += f'<w:jc w:val="{align}"/>'
+        rich_runs = []
+        for piece, strong in pieces:
+            props = ('<w:b/>' if strong or bold else '') + (f'<w:color w:val="{color}"/>' if color else '')
+            rich_runs.append({'t': piece, 'rpr': f'<w:rPr xmlns:w="{W_NS}">{props}</w:rPr>' if props else None})
+        out.append({'type': 'paragraph', 'text': line, 'rich': {
+            'ppr': f'<w:pPr xmlns:w="{W_NS}">{inner}</w:pPr>', 'runs': rich_runs}})
+    return out
+
+
+def _title_row(row, cells, count):
+    """A row that only names the rows under it ("8 | Role based Access Control"): one text over the
+    answer columns, nothing to fill in."""
+    shown = [c for c, cell in enumerate(cells) if cell is not None and str(row[c]).strip()]
+    return (0 < len(shown) <= 2 and not any(cell and cell.get('open') for cell in cells)
+            and (cells[shown[-1]].get('span') or 1) > count / 2 and len(str(row[shown[-1]])) < 120
+            and '☐' not in str(row[shown[-1]]))
+
+
+def merged_table(block, width):
+    """A table with the client's own merged cells, shading and proportions (`cell_layout`)."""
+    rows, layout = [[str(v) for v in row] for row in block['rows']], block['cell_layout']
+    count = len(layout[0])
+    shares = block.get('column_shares') or []
+    if len(shares) != count or not all(isinstance(v, (int, float)) and v > 0 for v in shares):
+        shares = [1] * count
+    grid = share_widths(shares, rows, width, layout)
+    runs, repeat = block.get('cell_runs') or {}, block.get('repeat_rows') or 0
+    signing = bool(block.get('signing'))
+    rich_rows, tall = [], set()
+    titled = [_title_row(row, cells, count) for row, cells in zip(rows, layout)]   # stays with the row it names
+    for index, cells in enumerate(printed_cells(layout)):
+        heights = []
+        for column, cell, state in cells:
+            wide = sum(grid[column:column + (cell.get('span') or 1)])
+            if state != 'continue' and not cell.get('vertical') and (cell.get('down') or 1) == 1:
+                heights.append(row_height([rows[index][column]], [wide]))
+        if max(heights, default=0) > SHORT_ROW:
+            tall.add(index)
+    for index, cells in enumerate(printed_cells(layout)):
+        out = []
+        for column, cell, state in cells:
+            span = cell.get('span') or 1
+            wide = sum(grid[column:column + span])
+            inner = f'<w:tcW w:w="{wide}" w:type="dxa"/>' + (f'<w:gridSpan w:val="{span}"/>' if span > 1 else '')
+            if state:
+                inner += '<w:vMerge w:val="restart"/>' if state == 'restart' else '<w:vMerge/>'
+            if cell.get('fill'):
+                inner += f'<w:shd w:val="clear" w:color="auto" w:fill="{cell["fill"]}"/>'
+            if wide < minimum_width([rows[index][column]]):   # room for the word
+                inner += (f'<w:tcMar><w:left w:w="{NARROW_MARGINS // 3}" w:type="dxa"/>'
+                          f'<w:right w:w="{NARROW_MARGINS // 3}" w:type="dxa"/></w:tcMar>')
+            if cell.get('vertical'):
+                inner += '<w:textDirection w:val="btLr"/><w:vAlign w:val="center"/>'
+            text = rows[index][column] if state != 'continue' else ''
+            keep = index < len(rows) - 1 and (signing or index < repeat or titled[index])
+            out.append({'tcpr': f'<w:tcPr xmlns:w="{W_NS}">{inner}</w:tcPr>', 'blocks': _cell_paragraphs(
+                text, runs.get(f'{index}:{column}') if state != 'continue' else None, bold=index < repeat,
+                align=cell.get('align') or '', color=cell.get('color') or '', keep_next=keep)})
+        props = _row_props(repeat=index < repeat, whole=index not in tall)
+        upright = max((len(rows[index][c]) for c, cell, state in cells if cell.get('vertical') and state != 'continue'), default=0)
+        if upright:   # upright text needs the row as tall as it is long
+            props = (props or f'<w:trPr xmlns:w="{W_NS}"></w:trPr>').replace(
+                '</w:trPr>', f'<w:trHeight w:val="{min(2400, upright * 115 + 200)}" w:hRule="atLeast"/></w:trPr>')
+        rich_rows.append({'trpr': props, 'cells': out})
+    tblpr = (f'<w:tblPr xmlns:w="{W_NS}"><w:tblStyle w:val="TableGrid"/><w:tblW w:w="{width}" w:type="dxa"/>'
+             f'<w:tblLayout w:type="fixed"/></w:tblPr>')
+    # `rows` stay the plain grid of the stored block: the printed cells do not line up with it.
+    return {'type': 'table', 'columns': [], 'rows': rows, 'rich': {'tblpr': tblpr, 'grid': grid, 'rows': rich_rows}}
+
+
+def _space_before(block, twips):
+    """The printed block with at least `twips` before it (a heading or text right under a table)."""
+    ppr = block['rich'].get('ppr')
+    if ppr and '<w:spacing' in ppr:
+        if match := re.search(r'w:before="(\d+)"', ppr):
+            ppr = ppr if int(match[1]) >= twips else ppr.replace(match[0], f'w:before="{twips}"', 1)
+        else:
+            ppr = ppr.replace('<w:spacing', f'<w:spacing w:before="{twips}"', 1)
+    else:
+        spacing = f'<w:spacing w:before="{twips}"/>'
+        if not ppr:
+            ppr = f'<w:pPr xmlns:w="{W_NS}">{spacing}</w:pPr>'
+        else:   # schema order: pStyle, keepNext, keepLines, pageBreakBefore … spacing, ind, jc
+            head = re.match(r'(<w:pPr[^>]*>)((?:<w:(?:pStyle|keepNext|keepLines|pageBreakBefore)\b[^>]*/>)*)', ppr)
+            ppr = ppr[:head.end()] + spacing + ppr[head.end():]
+    return {**block, 'rich': {**block['rich'], 'ppr': ppr}}
+
+
+def gap_after_tables(blocks):
+    """Printed blocks where nothing sits against the table above it; two tables get a small line between."""
+    out = []
+    for block in blocks:
+        if out and out[-1]['type'] == 'table':
+            if block['type'] == 'table':
+                out.append({'type': 'paragraph', 'text': '', 'rich': {'ppr': (
+                    f'<w:pPr xmlns:w="{W_NS}"><w:spacing w:before="0" w:after="0" w:line="120" w:lineRule="exact"/></w:pPr>'),
+                    'runs': []}})
+            elif block['type'] == 'paragraph' and str(block.get('text') or '').strip() and block['text'] != '\f':
+                heading = re.search(r'w:val="(?:Heading|center)', block['rich'].get('ppr') or '')
+                block = _space_before(block, TABLE_GAP if heading else BODY_BEFORE)
+        out.append(block)
+    return out
+
+
+def plain_to_rich(blocks, width=9638):
     """Ordinary drafted blocks (heading, paragraph, bullets, table) in the same rich form, so a
     section without approved text still prints in the layout's own styles."""
     out, flowing = [], set()   # flowing: ids of the body paragraphs printed so far
@@ -509,8 +660,18 @@ def plain_to_rich(blocks):
                 out.append(para(block['text'], body=True))
             for item in block.get('items') or []:
                 out.append(para(item, 'ListBullet', body=True, indent=BULLET_IND))
+        elif kind == 'figure' and block.get('figure_id'):
+            # A client's own form page (or a tender figure): its stored picture, placed at render time.
+            out.append({'type': 'upload', 'title': f"{FIGURE}{block['figure_id']}", 'text': '',
+                        'new_page': bool(out) and str(out[-1].get('title') or '').startswith(FIGURE),
+                        'rich': {'ppr': None, 'runs': []}})
         elif kind == 'table':
             columns, rows = block.get('columns') or [], block.get('rows') or []
+            if valid_layout(block.get('cell_layout'), rows):
+                wide = width == 9638 and too_wide([], rows, width, block['cell_layout'])
+                table = merged_table(block, LANDSCAPE_WIDTH if wide else width)
+                out.append({**table, WIDE: True} if wide else table)
+                continue
             if block.get('header') is False and not any(str(c).strip() for c in columns):
                 # A label/value table (the letter's From/To lines): no empty header row; labels in bold.
                 count = max(len(r) for r in rows) if rows else 1
@@ -524,22 +685,25 @@ def plain_to_rich(blocks):
                     {'tcpr': None, 'blocks': [para(str(v), bold=any(r.get('bold') for r in runs.get(f'{i}:{j}') or []),
                                                    keep_next=keep and i < len(rows) - 1)]}
                     for j, v in enumerate((row + [''] * count)[:count])]} for i, row in enumerate(rows)]
-                widths = [2400, 9638 - 2400] if count == 2 else [9638 // count] * count
+                widths = [2400, 9638 - 2400] if count == 2 else content_widths([], [[str(v) for v in row] for row in rows])
                 out.append(_project_table({'type': 'table', 'rich': {'tblpr': tblpr, 'grid': widths, 'rows': rich_rows}}))
                 continue
             count = max([len(columns)] + [len(r) for r in rows]) or 1
             # column_shares (percent): fixed widths, as authored.py prints them (a client form's own columns)
             shares = block.get('column_shares') or []
+            texts = [[str(v) for v in row] for row in rows]
+            wide = width == 9638 and too_wide(columns, texts, width)
+            table_width = LANDSCAPE_WIDTH if wide else width
             if len(shares) == count and all(isinstance(v, (int, float)) and v > 0 for v in shares):
-                grid = [round(9638 * value / sum(shares)) for value in shares]
+                grid = share_widths(shares, ([[str(v) for v in columns]] if columns else []) + texts, table_width)
             else:
-                grid = [9638 // count] * count
-            tblpr = (f'<w:tblPr xmlns:w="{W_NS}"><w:tblStyle w:val="TableGrid"/><w:tblW w:w="9638" w:type="dxa"/>'
+                grid = content_widths(columns, texts, table_width)
+            tblpr = (f'<w:tblPr xmlns:w="{W_NS}"><w:tblStyle w:val="TableGrid"/><w:tblW w:w="{table_width}" w:type="dxa"/>'
                      f'<w:tblLayout w:type="fixed"/></w:tblPr>')
-            # keep_rows (tailored builds): a row never splits across pages and the header row repeats.
-            keep = bool(block.get('keep_rows'))
-            header_pr = f'<w:trPr xmlns:w="{W_NS}"><w:cantSplit/><w:tblHeader/></w:trPr>' if keep else None
-            row_pr = f'<w:trPr xmlns:w="{W_NS}"><w:cantSplit/></w:trPr>' if keep else None
+            # The header row repeats on every page and a row is kept whole, unless it is so tall that
+            # keeping it whole would leave a large blank space.
+            header_pr = _row_props(repeat=True)
+            whole = [row_height(row, grid) <= SHORT_ROW for row in ([columns] if columns else []) + texts]
             runs = block.get('cell_runs') or {}
             first = 1 if columns else 0
 
@@ -549,13 +713,18 @@ def plain_to_rich(blocks):
                     return True
                 cell = runs.get(f'{index - first}:{column}') or []
                 return bool(cell) and all(isinstance(r, dict) and r.get('bold') for r in cell)
+
             # Narrow client response columns need their full width for short labels and row numbers.
             compact = (f'<w:tcPr xmlns:w="{W_NS}"><w:tcMar><w:left w:w="20" w:type="dxa"/>'
                        '<w:right w:w="20" w:type="dxa"/></w:tcMar></w:tcPr>')
-            rich_rows = [{'trpr': header_pr if index == 0 and columns else row_pr,
-                          'cells': [{'tcpr': compact if block.get('source') == 'client_form' and grid[column] < 900 else None,
-                                     'blocks': [para(str(v), bold=bold_cell(index, column))]}
+            narrow = [grid[c] < minimum_width([row[c] if c < len(row) else '' for row in ([columns] if columns else []) + texts])
+                      or block.get('source') == 'client_form' and grid[c] < 900 for c in range(count)]
+            rich_rows = [{'trpr': header_pr if index == 0 and columns else _row_props(whole=whole[index]),
+                          'cells': [{'tcpr': compact if narrow[column] else None,
+                                     'blocks': [para(str(v), bold=bold_cell(index, column),
+                                                     keep_next=bool(columns) and index == 0 and len(rows) > 0)]}
                                     for column, v in enumerate((row + [''] * count)[:count])]}
                          for index, row in enumerate(([columns] if columns else []) + rows)]
-            out.append(_project_table({'type': 'table', 'rich': {'tblpr': tblpr, 'grid': grid, 'rows': rich_rows}}))
-    return out
+            table = _project_table({'type': 'table', 'rich': {'tblpr': tblpr, 'grid': grid, 'rows': rich_rows}})
+            out.append({**table, WIDE: True} if wide else table)
+    return gap_after_tables(out)

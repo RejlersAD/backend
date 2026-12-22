@@ -1012,7 +1012,7 @@ def run_build_job(job_id):
             else:
                 content, rendered = _generate(quote, actor, job, report, selection)
         _acceptance(content, rendered['pdf'])
-        _rules_check(quote, content, rendered['pdf'])
+        _rules_check(quote, content, rendered['pdf'], rendered.get('docx'))
         try:
             version_cfg = version_config(content)
             if version_cfg.get('submission_form'):
@@ -1572,7 +1572,7 @@ def _reference_texts(quote):
     return references
 
 
-def _rules_check(quote, content, pdf_path):
+def _rules_check(quote, content, pdf_path, docx_path=None):
     """RADAI_PROPOSAL_RULES §14 on the delivered PDF; the result and one finding per area go on the
     review screen. A failure never stops the draft: it is listed for people and fixed by rebuilding."""
     from docx import Document
@@ -1609,7 +1609,7 @@ def _rules_check(quote, content, pdf_path):
                           + [str(value or '') for value in facts.values()]
                           + [str(content.get('opportunity_title') or '')]
                           + [f"{p.get('code') or ''} {p.get('title') or ''}" for p in packages if isinstance(p, dict)])
-        result = rules_check.run(content, cfg, pdf_path, page_map=page_map, template_fonts=fonts, margins_pt=margins,
+        result = rules_check.run(content, cfg, pdf_path, docx_path=docx_path, page_map=page_map, template_fonts=fonts, margins_pt=margins,
                                  references=_reference_texts(quote), tender_text=tender,
                                  other_clients=other_client_names(facts, cfg), findings=content.get('build_findings') or [])
     except Exception as error:   # the check never stops a draft; its failure is shown
