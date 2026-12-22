@@ -171,6 +171,33 @@ class EmailAIReviewIntegrationTests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(str(Deal.objects.get().client_id), self.fields['client'])
 
+    def test_saved_conflicting_evidence_uses_reviewer_entry_and_never_fills_it(self):
+        conflict = {'status': 'manual_review_required', 'value': '', 'sources': [
+            {'value': 'epc', 'source_id': 'attachment:one'}, {'value': 'feed', 'source_id': 'attachment:one'},
+        ]}
+        snapshot = {'detection_version': 2, 'unified_evidence': {'selected': {'scope_type': conflict}}}
+        for key, scope_type in (('chosen', 'feasibility'), ('blank', '')):
+            with self.subTest(key):
+                intake = SalesEmailIntake.objects.create(
+                    mailbox_connection=self.connection, source_mailbox_address=self.connection.mailbox_address,
+                    source_tenant_id=self.connection.tenant_id, source_message_id=f'conflict-{key}',
+                    subject='Synthetic EOI', sender_email='buyer@example.test', received_at=timezone.now(),
+                    body_preview='Synthetic EOI body',
+                )
+                url = f'/api/v1/sales/email-intakes/{intake.pk}/'
+                with patch('apps.sales.email_ai_analysis.enhance_email_analysis', side_effect=self.proposal):
+                    token = self.client.get(url).data['source_token']
+                with patch('apps.sales.intake_views.read_saved_email_review', return_value=snapshot):
+                    response = self.client.post(url + 'convert-to-opportunity/', {
+                        **self.fields, 'scope_type': scope_type, 'source_token': token,
+                    }, format='json')
+                self.assertEqual(response.status_code, 201, response.data)
+                deal = Deal.objects.get(email_intakes=intake)
+                self.assertEqual(deal.scope_type or '', scope_type)
+                event = OpportunityAuditEvent.objects.get(opportunity=deal)
+                self.assertEqual(event.data['reviewed_email_analysis']['unified_evidence']['selected']['scope_type']['status'],
+                                 'manual_review_required')
+
     def test_saved_legacy_manual_conversion_has_no_invented_ai_provenance(self):
         intake = self.saved()
         with patch('apps.sales.email_ai_analysis.enhance_email_analysis', side_effect=self.proposal) as enhance:
