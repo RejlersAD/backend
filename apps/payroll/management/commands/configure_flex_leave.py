@@ -3,7 +3,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from apps.hr_core.models import HRWorkflowDefinition, HRWorkflowStage
-from apps.rbac.approval_eligibility import approval_access
+from apps.rbac.approval_eligibility import assigned_approval_access
 
 
 class Command(BaseCommand):
@@ -36,6 +36,6 @@ class Command(BaseCommand):
         HRWorkflowStage.objects.create(definition=definition, code='hr_review', name='HR final approval',
             sequence=4, approver_type='role', approver_value='hr_manager', require_comment_on_reject=True)
         self.stdout.write(self.style.SUCCESS(f'Configured FU workflow version {definition.version}. Existing requests retain their route.'))
-        missing = [user.email for user in users if not approval_access(user, 'payroll')]
+        missing = [user.email for user in users if not assigned_approval_access(user, 'payroll')]
         if missing:
             self.stdout.write(self.style.WARNING('FU submission remains blocked until payroll approval access is configured for: ' + ', '.join(missing)))

@@ -22,6 +22,11 @@ from apps.procurement.services.purchase_order_exports import (
 )
 
 
+# The seller completes these by hand, so nothing sits between the labels.
+BLANK_CONFIRMATION = (r'Seller Name:\s+Test Vendor\s+Seller Ref\. no:\s+Contact Person:\s+'
+                      r'Phone Number:\s+Fax:\s+Email:')
+
+
 class PurchaseOrderExportTests(TestCase):
     def test_empty_introduction_and_editor_markup_omit_the_entire_scope_page(self):
         empty_narratives = (
@@ -371,8 +376,8 @@ class PurchaseOrderExportTests(TestCase):
         self.assertIn('Fax:', first_page_text)
         self.assertIn('Email:', first_page_text)
         self.assertNotIn('Phone / Email:', first_page_text)
-        self.assertRegex(first_page_text, r'Seller Ref\. no:\s+—')
-        self.assertRegex(first_page_text, r'Contact Person:\s+Phone Number:')
+        self.assertRegex(first_page_text, r'Seller\s+Reference:\s+Vendor Contact\s+vendor@example\.com')
+        self.assertRegex(first_page_text, BLANK_CONFIRMATION)
         price_summary_text = exported.pages[2].extract_text()
         self.assertIn('SUMMARY OF PRICES', price_summary_text)
         self.assertRegex(price_summary_text, r'Total Price:\s+USD 100\.00')
@@ -445,6 +450,35 @@ class PurchaseOrderExportTests(TestCase):
         self.assertIn('Approved by:', first_page_text)
         self.assertIn('Order Confirmation:', first_page_text)
 
+    def _cover_texts(self, order):
+        content, warnings = build_purchase_order_pdf(order)
+        self.assertEqual(warnings, [])
+        word = Document(BytesIO(build_purchase_order_docx(order)))
+        return {'pdf': PdfReader(BytesIO(content)).pages[0].extract_text(),
+                'word': '\n'.join(word.element.xpath('//w:t/text()'))}
+
+    def test_missing_or_repeated_seller_email_adds_no_line(self):
+        for reference, email, expected in (
+            ('Vendor Contact', '', r'Seller\s+Reference:\s+Vendor Contact\s+Quote'),
+            ('Vendor Contact\nVendor@example.com', 'vendor@example.com',
+             r'Seller\s+Reference:\s+Vendor Contact\s+Vendor@example\.com\s+Quote'),
+            ('', 'vendor@example.com', r'Seller\s+Reference:\s+vendor@example\.com\s+Quote'),
+            ('', '', r'Seller\s+Reference:\s+—\s+Quote'),
+        ):
+            order = self._order()
+            order.seller_reference, order.seller_email = reference, email
+            for kind, text in self._cover_texts(order).items():
+                with self.subTest(kind=kind, reference=reference, email=email):
+                    self.assertRegex(text, expected)
+
+    def test_only_a_recorded_confirmation_date_is_printed_for_the_seller(self):
+        order = self._order()
+        order.confirmation_date = '2026-09-13'
+        for kind, text in self._cover_texts(order).items():
+            with self.subTest(kind=kind):
+                self.assertRegex(text, r'Date:\s+(?:13 Sept 2026|2026-09-13)\s+Seller Name:')
+                self.assertRegex(text, BLANK_CONFIRMATION)
+
     def test_word_company_form_preserves_editable_cover_fields_and_branding(self):
         order = self._order()
         order.contact_persons['buyer_references'] = [{
@@ -461,10 +495,14 @@ class PurchaseOrderExportTests(TestCase):
             'Seller Reference:', 'Quote Ref.:', 'License No.:',
             'Buyer & Contract Manager', 'Project Manager', 'buyer@example.test',
             'Seller Name:', 'Seller Ref. no:', 'SELLER-REF-726',
-            'Contact Person:', 'Supplier Contact', 'Phone Number:',
-            'Fax:', '+971 1 234 5679', 'Email:', 'vendor@example.com',
+            'Contact Person:', 'Phone Number:', 'Fax:', 'Email:', 'vendor@example.com',
         ):
             self.assertIn(expected, text)
+        self.assertRegex(text, r'Seller Reference:\s+SELLER-REF-726\s+vendor@example\.com\s+Quote Ref')
+        self.assertEqual((text.count('SELLER-REF-726'), text.count('vendor@example.com')), (1, 1))
+        self.assertRegex(text, BLANK_CONFIRMATION)
+        for saved_only in ('Supplier Contact', '+971 1 234 5678', '+971 1 234 5679'):
+            self.assertNotIn(saved_only, text)
         self.assertNotIn('<br', text)
         self.assertNotIn('<b>', text)
         self.assertNotIn('Phone / Email:', text)
@@ -622,8 +660,7 @@ class PurchaseOrderExportTests(TestCase):
                 order.vendor.name, order.seller_address, order.seller_reference,
                 order.quote_ref, order.seller_license_no, order.invoicing_attn,
                 *order.invoicing_emails, order.payment_terms, order.delivery_terms,
-                order.marking, order.title, order.seller_phone, order.seller_fax,
-                order.seller_email,
+                order.marking, order.title, order.seller_email,
             ):
                 self.assertIn(''.join(value.split()), text)
             for reference in order.contact_persons['buyer_references']:
@@ -668,7 +705,7 @@ class PurchaseOrderExportTests(TestCase):
             compact_text = ''.join(text.split())
             for value in [
                 order.vendor.name, order.seller_address, *order.invoicing_emails,
-                order.seller_contact_person, order.seller_email,
+                order.seller_email,
                 order.approved_by_name, order.approved_by_title,
                 order.payment_terms, order.approved_date,
             ]:

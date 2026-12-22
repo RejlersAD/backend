@@ -162,6 +162,29 @@ VALUEFRAME_GAP_MIN_DAYS = _env_decimal('PAYROLL_VF_GAP_MIN_DAYS', '1')       # s
 VALUEFRAME_GAP_MAX_DAYS = _env_decimal('PAYROLL_VF_GAP_MAX_DAYS', '26')      # cap per employee per month
 VALUEFRAME_GAP_STEP_DAYS = _env_decimal('PAYROLL_VF_GAP_STEP_DAYS', '0.5')   # round gaps down to this step
 
+# ── UAE pay options → Payroll (services.pay_options) ───────────────
+def uae_pay_options(known) -> list:
+    """The options that are switched on, in display order.
+
+    PAYROLL_UAE_OPTIONS is a comma-separated list of option keys, or 'all'. Without it
+    everything is off, except on development machines.
+    """
+    from django.conf import settings
+    chosen = os.environ.get('PAYROLL_UAE_OPTIONS', 'all' if settings.DEBUG else '')
+    keys = {part.strip().lower() for part in chosen.split(',')}
+    return [key for key in known if key in keys or 'all' in keys]
+
+
+def wps_employer() -> tuple:
+    """(Company WPS / MOL number, 9-digit routing code of the company's bank) for the SIF file."""
+    return (os.environ.get('PAYROLL_WPS_EMPLOYER_ID', '').strip(),
+            os.environ.get('PAYROLL_WPS_BANK_ROUTING_CODE', '').strip())
+
+
+def release_notice_enabled() -> bool:
+    """In-app notice to employees when payroll is released. Off by default everywhere."""
+    return _env_bool('PAYROLL_RELEASE_NOTICE', False)
+
 # ── RBAC: who may FORCE-edit / FORCE-delete approved or released runs ──
 # This is an emergency override (e.g. correcting an erroneous approval).
 # Defaults to super-admins only. Django superusers are always allowed.

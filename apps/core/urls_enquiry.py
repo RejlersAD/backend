@@ -21,6 +21,7 @@ from .views_enquiry import (
     enquiry_escalate,
     enquiry_propose_resolution,
     enquiry_attachment_download,
+    enquiry_send_to_hr,
 )
 
 urlpatterns = [
@@ -43,5 +44,6 @@ urlpatterns = [
     path('<int:pk>/respond/', enquiry_response, name='enquiry-response'),
     path('<int:pk>/escalate/', enquiry_escalate, name='enquiry-escalate'),
     path('<int:pk>/resolve/', enquiry_propose_resolution, name='enquiry-propose-resolution'),
+    path('<int:pk>/send-to-hr/', enquiry_send_to_hr, name='enquiry-send-to-hr'),
     path('<int:pk>/',    enquiry_detail, name='enquiry-detail'),
 ]

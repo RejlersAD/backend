@@ -558,7 +558,7 @@ DOCUMENT_TYPES = {
         'icon': '🎓',
         'color': 'violet',
         'category': 'education',
-        'show_in_profile': False,
+        'show_in_profile': True,
         'show_in_onboarding': True,
         'required_for_onboarding': True,
         'required': False,

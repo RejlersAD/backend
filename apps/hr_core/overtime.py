@@ -4,7 +4,7 @@ from django.db.models import Q
 from .models import EmployeeMaster
 from .workflows import HRWorkflowService
 from apps.payroll.services.leave_approval import manager_for_employee
-from apps.rbac.approval_eligibility import approval_access, has_business_position, position_users
+from apps.rbac.approval_eligibility import approval_access, assigned_approval_access, has_business_position, position_users
 
 FINAL_POSITIONS = ('hr_manager', 'hr_admin', 'head_hr_administration', 'finance_manager', 'finance_admin')
 
@@ -20,7 +20,7 @@ def direct_reports(user):
 
 def can_review(task, user):
     instance = task.instance
-    if not approval_access(user, 'hr_management') or not HRWorkflowService.task_is_current(task):
+    if not assigned_approval_access(user, 'hr_management') or not HRWorkflowService.task_is_current(task):
         return False
     if user.pk == instance.employee.user_id:
         return False

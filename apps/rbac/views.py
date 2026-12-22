@@ -215,11 +215,17 @@ class RoleViewSet(viewsets.ModelViewSet):
         # and the list endpoint needs modules + user_count for the Role Management UI
         return RoleSerializer
 
+    @action(detail=True, methods=['get'], url_path='holder-review')
+    def holder_review(self, request, pk=None):
+        """Who holds this role, whether HR's records name them as HR, and what they must keep deciding."""
+        from .hr_access_review import review_holders
+        return Response({'results': review_holders(self.get_object())})
+
     def get_permissions(self):
         # Anyone who can manage users can also view the roles list (same
         # broader check — role code OR user_mgmt module OR users.manage
         # permission — instead of the stricter role-code-only IsAdmin).
-        if self.action == 'review_access':
+        if self.action in {'review_access', 'holder_review'}:
             return [IsAuthenticated(), IsSuperAdmin()]
         if self.action in ['list', 'retrieve']:
             return [IsAuthenticated(), CanManageUsers()]
@@ -920,17 +926,51 @@ class UserProfileViewSet(viewsets.ModelViewSet):
             except Role.DoesNotExist:
                 pass
     
+    def _guard_access_changes(self, serializer, is_super_admin):
+        """Editing a person's details must not become a way around assign_role and reset_password.
+
+        Those commands are limited to administrators; this route is also open to HR.
+        Sending the roles the person already has is not a change.
+        """
+        from rest_framework.exceptions import PermissionDenied
+        from .hr_access_review import can_assign_roles, sensitive_role_problem
+        if 'password' in serializer.validated_data and not is_super_admin:
+            raise PermissionDenied('Only a Super Administrator can set another person\'s password.')
+        role_ids = serializer.validated_data.get('role_ids')
+        if role_ids is None:
+            return
+        profile = serializer.instance
+        requested = set(role_ids)
+        links = UserRole.objects.filter(user_profile=profile)
+        current = set(links.values_list('role_id', flat=True))
+        # Forms only show active, shared roles; hidden ones must not read as a removal.
+        shown = set(links.filter(role__is_active=True).exclude(
+            role__code__startswith=RoleViewSet._CUSTOM_PREFIX).values_list('role_id', flat=True))
+        if requested in (current, shown):
+            serializer.validated_data.pop('role_ids')
+            return
+        if not can_assign_roles(self.request.user):
+            raise PermissionDenied('Only an administrator can change a person\'s roles.')
+        for role in Role.objects.filter(pk__in=requested ^ current):
+            if role.code == 'super_admin' and not is_super_admin:
+                raise PermissionDenied('Only Super Administrators can change the Super Admin role.')
+            problem = role.pk in requested and sensitive_role_problem(self.request.user, profile, role)
+            if problem:
+                message = problem[1]
+                if problem[0] == 'confirm_sensitive_role':
+                    message += ' To give it anyway, use Roles & Access, where this is confirmed.'
+                raise PermissionDenied(message)
+
     @transaction.atomic
     def perform_update(self, serializer):
         from .approval_eligibility import self_organization_changes
+        from .hr_access_review import is_super_admin as holds_super_admin
+        is_super_admin = holds_super_admin(self.request.user)
+        actor_is_superuser = self.request.user.is_superuser
+        self._guard_access_changes(serializer, is_super_admin)
         organization_id = self.request.data.get('organization_id', self.request.data.get('organization'))
         if organization_id is not None:
             profile = serializer.instance
-            try:
-                is_super_admin = self.request.user.rbac_profile.is_super_admin()
-            except Exception:
-                is_super_admin = False
-            actor_is_superuser = self.request.user.is_superuser
             if str(organization_id or '') != str(profile.organization_id or '') and not (is_super_admin or actor_is_superuser):
                 from rest_framework.exceptions import PermissionDenied
                 raise PermissionDenied('Only a Super Administrator can change an employee organisation.')
@@ -1404,6 +1444,14 @@ class UserProfileViewSet(viewsets.ModelViewSet):
                     {'error': 'Only Super Administrators can assign the Super Admin role.'},
                     status=status.HTTP_403_FORBIDDEN
                 )
+
+        from .hr_access_review import sensitive_role_problem
+        problem = None if profile.roles.filter(pk=role.pk).exists() else sensitive_role_problem(
+            request.user, profile, role, confirmed=request.data.get('confirm_sensitive') is True)
+        if problem:
+            code, message = problem
+            return Response({'error': message, 'code': code}, status=(
+                status.HTTP_409_CONFLICT if code == 'confirm_sensitive_role' else status.HTTP_403_FORBIDDEN))
 
         # ── CRITICAL FIX: Remove all custom_* roles first ──────────────────────
         # Prevents stale per-user custom roles from giving unintended access

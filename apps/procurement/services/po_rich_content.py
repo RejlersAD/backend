@@ -21,6 +21,7 @@ from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
+from docx.table import _Cell
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle
@@ -784,6 +785,9 @@ def append_docx_rich_content(container, blocks, width=504, *, document=None, num
             positions, columns = _table_grid(block)
             widths = _table_widths(block, positions, columns, width)
             if hasattr(container, 'sections'):
+                table = container.add_table(rows=len(block.rows), cols=columns)
+            elif isinstance(container, _Cell):
+                # Cells take no width argument; column widths are set below.
                 table = container.add_table(rows=len(block.rows), cols=columns)
             else:
                 table = container.add_table(rows=len(block.rows), cols=columns, width=Pt(width))

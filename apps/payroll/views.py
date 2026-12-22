@@ -33,6 +33,7 @@ from apps.payroll_engine.models import (
     PayrollRun as EnginePayrollRun, Payslip as EnginePayslip,
 )
 from apps.payroll_engine.catalog import Status as EngineStatus
+from apps.rbac.action_policy import module_action_allowed
 
 from .models import (
     PayrollValidationLog,
@@ -150,10 +151,8 @@ class PayrollDashboardSummaryView(APIView):
             total_earned=Sum('total_earned'),
             avg_balance=Avg('leave_balance'),
         )
-        # "Taken" comes from actual approved LeaveRequest submissions, not the
-        # EmployeeLeaveRecord.total_taken column — that field only reflects a
-        # one-off HR Excel snapshot and is never updated as leave is approved
-        # through the app, so it stays 0 while real leave gets taken.
+        # "Taken" comes from actual approved LeaveRequest submissions of every
+        # leave type; EmployeeLeaveRecord.total_taken covers annual leave only.
         leave_taken_agg = LeaveRequest.objects.filter(
             status=LeaveRequestStatus.APPROVED,
             start_date__year=current_year,
@@ -169,12 +168,17 @@ class PayrollDashboardSummaryView(APIView):
             .count()
         )
 
-        # Current-month leave taken (from monthly breakdown table)
-        current_month_leave_taken = (
-            EmployeeLeaveMonthly.objects
-            .filter(record__year=current_year, month=current_month)
-            .aggregate(taken=Sum('taken'))['taken'] or Decimal('0')
-        )
+        # Current-month leave taken: the part of each approved request that falls
+        # in this month. The monthly breakdown table holds workbook history only.
+        from .services.leave_sync import leave_days_by_month
+        current_month_leave_taken = sum((
+            months.get(current_month, Decimal('0'))
+            for _, months in leave_days_by_month(LeaveRequest.objects.filter(
+                status=LeaveRequestStatus.APPROVED,
+                start_date__lte=datetime.date(current_year, 12, 31),
+                end_date__gte=datetime.date(current_year, 1, 1),
+            ), current_year)
+        ), Decimal('0'))
 
         # ── Latest payroll run ───────────────────────────────────────────────
         latest_run = EnginePayrollRun.objects.order_by('-year', '-month').first()
@@ -429,7 +433,7 @@ class EmployeeLeaveRecordViewSet(viewsets.ModelViewSet):
         # EmployeeMaster is the workforce source of truth. Reconcile missing
         # leave ledgers before listing so newly onboarded employees do not
         # disappear merely because they were absent from the last HR workbook.
-        from apps.payroll.services.leave_workforce_sync import ensure_canonical_leave_records
+        from apps.payroll.services.leave_workforce_sync import ensure_canonical_leave_records, own_leave_code
 
         requested_year = self.request.query_params.get('year')
         try:
@@ -471,15 +475,16 @@ class EmployeeLeaveRecordViewSet(viewsets.ModelViewSet):
         # role — same flag, same reasoning, same fix LeaveRequestViewSet
         # already uses for the identical problem.
         mine_only = self.request.query_params.get('mine', '').lower() in ('true', '1', 'yes')
-        if _is_hr_manager(user) and not mine_only:
+        # A role name alone (for example a project 'manager') does not open every
+        # employee's balance: the Payroll module must be granted as well.
+        if not mine_only and _is_hr_manager(user) and module_action_allowed(user, 'payroll', 'read'):
             code = self.request.query_params.get('employee_code')
             if code:
                 qs = qs.filter(employee_code=code)
         else:
-            try:
-                emp_code = user.rbac_profile.employee_id or None
-            except Exception:
-                emp_code = None
+            # Ledgers carry the employee master's code, which is not always the
+            # number stored on the RBAC profile.
+            emp_code = own_leave_code(user)
             qs = qs.filter(employee_code=emp_code) if emp_code else qs.none()
 
         year   = self.request.query_params.get('year')
@@ -509,10 +514,23 @@ class EmployeeLeaveRecordViewSet(viewsets.ModelViewSet):
             return EmployeeLeaveRecordSerializer
         return EmployeeLeaveRecordListSerializer
 
+    def list(self, request, *args, **kwargs):
+        from .services.leave_sync import posted_leave_by_month
+        rows = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(rows)
+        rows = list(rows) if page is None else page
+        context = {**self.get_serializer_context(), 'posted_leave': posted_leave_by_month(rows)}
+        data = self.get_serializer_class()(rows, many=True, context=context).data
+        return Response(data) if page is None else self.get_paginated_response(data)
+
+    @transaction.atomic
     def perform_update(self, serializer):
         if not _is_hr_manager(self.request.user):
             from rest_framework.exceptions import PermissionDenied, ValidationError
             raise PermissionDenied('Only HR Managers can update leave records.')
+        # Hold the ledger and read it fresh: an approval posts to the same row,
+        # and saving the copy loaded before it would undo that deduction.
+        serializer.instance = EmployeeLeaveRecord.objects.select_for_update().get(pk=serializer.instance.pk)
         instance = serializer.save()
         # Recalculate leave_balance from its components — same formula as
         # apps.payroll.signals._recalculate_total_taken, which keeps
@@ -573,6 +591,11 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
         from .services.leave_approval import is_hr
         return is_hr(user)
 
+    def record_scoped_approval_allowed(self, request, module):
+        """The current reviewer decides this request without holding the Payroll module."""
+        from .services.leave_approval import can_review
+        return module == 'payroll' and can_review(self.get_object(), request.user)
+
     def get_object(self):
         # All mutating decisions acquire the leave row before the workflow row.
         obj = super().get_object()
@@ -596,7 +619,7 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='manager-options')
     def manager_options(self, request):
         from apps.hr_core.models import EmployeeMaster
-        from apps.rbac.approval_eligibility import approval_access
+        from apps.rbac.approval_eligibility import assigned_approval_access
         from .services.leave_approval import allows_manual_manager, manager_for_employee
         employee = EmployeeMaster.objects.filter(user=request.user).first()
         allowed = bool(employee and allows_manual_manager(employee) and not manager_for_employee(employee))
@@ -605,7 +628,7 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
             for manager in EmployeeMaster.objects.select_related('user').filter(
                 employment_status__in=['active', 'probation', 'notice_period'], user__is_active=True,
             ).exclude(pk=employee.pk).order_by('first_name', 'last_name'):
-                if approval_access(manager.user, 'payroll'):
+                if assigned_approval_access(manager.user, 'payroll'):
                     candidates.append({'id': str(manager.pk), 'name': manager.get_full_name(), 'department': manager.department})
         return Response({'manual_selection_required': allowed, 'results': candidates})
 
@@ -686,7 +709,9 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
             last  = _dt.date(y, m, _cal.monthrange(y, m)[1])
             qs = qs.filter(start_date__lte=last, end_date__gte=first)
         elif year:
-            qs = qs.filter(start_date__year=int(year))
+            # Include leave that only partly falls in the year, as the month filter does.
+            import datetime as _dt
+            qs = qs.filter(start_date__lte=_dt.date(int(year), 12, 31), end_date__gte=_dt.date(int(year), 1, 1))
         if search:
             qs = qs.filter(Q(employee_name__icontains=search.strip()) | Q(employee_code__icontains=search.strip()))
         return qs.order_by('-created_at')
@@ -717,9 +742,9 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
         manager = None
         if data['leave_type'].code != 'FU':
             manager = require_manager(employee, data.get('selected_manager'))
-            from apps.rbac.approval_eligibility import approval_access
-            if not approval_access(manager.user, 'payroll'):
-                raise ValidationError({'selected_manager': 'The manager needs active payroll approval access.'})
+            from apps.rbac.approval_eligibility import assigned_approval_access
+            if not assigned_approval_access(manager.user, 'payroll'):
+                raise ValidationError({'selected_manager': 'This manager cannot approve leave at the moment: the RADAI account is inactive, or approving leave is blocked for it.'})
         elif data.get('selected_manager'):
             raise ValidationError({'selected_manager': 'Flex Utilization follows its own approval route.'})
         require_approval_route(employee, data['leave_type'])
@@ -1566,14 +1591,15 @@ def annual_leave_balance(request):
         annual_entitlement }
 
     Computation: 22 days/year accrual service formula (pro-rated joining month).
-    taken/encashed come from the stored HR-Excel import rows; earned is always
-    recomputed from the formula so it stays accurate even if monthly rows are stale.
+    taken comes from the stored HR-Excel import rows plus annual leave approved in
+    RADAI; encashed from the stored rows; earned is always recomputed from the
+    formula so it stays accurate even if monthly rows are stale.
     """
     from apps.payroll.models import EmployeeLeaveRecord
     from apps.payroll.services.leave_accrual import (
-        compute_monthly_earned, compute_running_balance, _dec, ANNUAL_LEAVE_DAYS,
+        accrual_today, compute_monthly_earned, compute_running_balance, _dec, ANNUAL_LEAVE_DAYS,
     )
-    from datetime import date as _date
+    from apps.payroll.services.leave_sync import posted_leave_by_month
 
     year  = int(request.GET.get('year',  timezone.now().year))
     month = int(request.GET.get('month', timezone.now().month))
@@ -1587,9 +1613,11 @@ def annual_leave_balance(request):
     if branch:
         qs = qs.filter(branch__iexact=branch)
 
-    today  = _date.today()
+    today  = accrual_today()
     result_by_code = {}
     result_by_name = {}
+    qs     = list(qs)
+    posted = posted_leave_by_month(qs)
 
     for rec in qs:
         # Build monthly taken/encashed from stored import rows (HR source of truth)
@@ -1606,7 +1634,7 @@ def annual_leave_balance(request):
                 rec.annual_entitlement or ANNUAL_LEAVE_DAYS, today,
             )
             row = stored.get(m)
-            taken    = _dec(row.taken    if row else 0)
+            taken    = _dec(row.taken    if row else 0) + posted.get(rec.pk, {}).get(m, Decimal('0'))
             encashed = _dec(row.encashed if row else 0)
             monthly_rows.append({'month': m, 'earned': earned, 'taken': taken, 'encashed': encashed})
 
@@ -1624,7 +1652,7 @@ def annual_leave_balance(request):
             'taken_ytd':          taken_ytd,
             'encashed_ytd':       encashed_ytd,
             'balance':            round(balance_at, 4),
-            'annual_entitlement': int(rec.annual_entitlement or ANNUAL_LEAVE_DAYS),
+            'annual_entitlement': float(rec.annual_entitlement or ANNUAL_LEAVE_DAYS),
         }
 
         # Primary key: employee_code (string)
@@ -1713,6 +1741,7 @@ def leave_encashment_run(request):
 
     from apps.payroll.services.leave_encashment import (
         EncashmentAlreadyRunError,
+        EncashmentPeriodError,
         run_leave_encashment,
     )
     try:
@@ -1721,6 +1750,8 @@ def leave_encashment_run(request):
             month=month,
             triggered_by_user=request.user,
         )
+    except EncashmentPeriodError as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     except EncashmentAlreadyRunError as exc:
         return Response({'error': str(exc)}, status=status.HTTP_409_CONFLICT)
     return Response({'year': year, 'month': month, **result}, status=status.HTTP_201_CREATED)
@@ -1751,7 +1782,7 @@ def sync_leave_data(request):
     from apps.payroll.models import EmployeeLeaveRecord, EmployeeLeaveMonthly
     from apps.payroll.management.commands.import_leave_excel import (
         LEAVE_EXCEL_MAP, BRANCH_OVERRIDES, _to_dec, _to_str,
-        _clean_emp_code, _clean_title,
+        _clean_emp_code, _clean_title, carryforward_limit_error,
     )
     from apps.payroll.services.leave_accrual import compute_accrual_for_record
     from django.db import transaction
@@ -1788,6 +1819,10 @@ def sync_leave_data(request):
         warnings.filterwarnings('ignore')
         wb = openpyxl.load_workbook(tmp.name, data_only=True)
         sheets = wb.sheetnames
+
+        limit_error = carryforward_limit_error(wb, em, year)
+        if limit_error:
+            return Response({'error': limit_error}, status=400)
 
         created = updated = skipped = import_errors = 0
 
@@ -1867,7 +1902,8 @@ def sync_leave_data(request):
         computed = computed_errors = 0
         for rec in recs:
             try:
-                compute_accrual_for_record(rec, target_year=year, dry_run=False)
+                # The workbook just imported is the complete history.
+                compute_accrual_for_record(rec, target_year=year, dry_run=False, resync_totals=True)
                 computed += 1
             except Exception:
                 computed_errors += 1
@@ -1962,36 +1998,36 @@ class DailyWorkLogViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         from apps.hr_core.models import EmployeeMaster
         from .services.leave_approval import manager_for_employee
-        from apps.rbac.approval_eligibility import approval_access
+        from apps.rbac.approval_eligibility import assigned_approval_access
         role = serializer.validated_data.get('submitted_to_role') or 'reporting_manager'
         employee = EmployeeMaster.objects.filter(user=self.request.user).first()
         manager = manager_for_employee(employee, self.request.user.pk)
         if role != 'reporting_manager' or not manager or not manager.user_id or manager.user_id == self.request.user.pk:
             raise ValidationError({'submitted_to_role': 'Configure a designated reporting manager before submitting work approval.'})
-        if not approval_access(manager.user, 'payroll'):
-            raise ValidationError({'submitted_to_role': 'The assigned manager requires active payroll approval access.'})
+        if not assigned_approval_access(manager.user, 'payroll'):
+            raise ValidationError({'submitted_to_role': 'The assigned manager cannot approve work at the moment: the RADAI account is inactive, or approving is blocked for it.'})
         serializer.save(user=self.request.user, submitted_to_role=role)
 
     # ── Permission helper ──────────────────────────────────────────────────
     @staticmethod
     def _can_approve(request_user, log_obj):
         """
-        Returns True if request_user may approve/reject log_obj.
-        Rules (OR):
-          1. request_user.is_staff or is_superuser
-          2. request_user is the direct manager of log_obj.user
-             (UserProfile.manager FK points to a UserProfile; check if that
-              UserProfile.user == request_user)
+        True only for the current reporting manager of the person who logged the
+        work, while the log is pending. No Payroll module access is needed; an
+        explicit denial of payroll approval still wins.
         """
         from apps.hr_core.models import EmployeeMaster
         from .services.leave_approval import manager_for_employee
-        from apps.rbac.approval_eligibility import approval_access
-        if log_obj.approval_status != 'pending' or not approval_access(request_user, 'payroll'):
+        from apps.rbac.approval_eligibility import assigned_approval_access
+        if log_obj.approval_status != 'pending' or not assigned_approval_access(request_user, 'payroll'):
             return False
         if log_obj.submitted_to_role not in ('', 'reporting_manager') or log_obj.user_id == request_user.pk:
             return False
         manager = manager_for_employee(EmployeeMaster.objects.filter(user_id=log_obj.user_id).first(), log_obj.user_id)
         return bool(manager and manager.user_id == request_user.pk)
+
+    def record_scoped_approval_allowed(self, request, module):
+        return module == 'payroll' and self._can_approve(request.user, self.get_object())
 
     def get_object(self):
         instance = super().get_object()

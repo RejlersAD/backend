@@ -6,7 +6,7 @@ from rest_framework.test import APIClient
 from apps.hr_core.models import EmployeeMaster, HRWorkflowDefinition, HRWorkflowStage, HRWorkflowTask
 from apps.payroll.models import LeaveRequest, LeaveType
 from apps.procurement.tests.approval_fixtures import grant_approval, set_position
-from apps.rbac.models import Role, UserProfile, Organization
+from apps.rbac.models import Module, Organization, Permission, Role, RolePermission, UserProfile
 
 
 class LeaveApprovalTests(TestCase):
@@ -34,6 +34,10 @@ class LeaveApprovalTests(TestCase):
         for approver, title in ((self.manager, 'Project Manager'), (self.hr, 'HR Manager')):
             grant_approval(approver, 'payroll')
             set_position(approver, title)
+        # The leave calendar needs payroll read access (action policy).
+        read, _ = Permission.objects.get_or_create(code='payroll.read', defaults={
+            'module': Module.objects.get(code='payroll'), 'name': 'Read payroll', 'action': 'read'})
+        RolePermission.objects.get_or_create(role=Role.objects.get(code='test_approve_payroll'), permission=read)
 
     # Approver notifications are delivered after commit (HRWorkflowService._notify_task);
     # run those callbacks as a real request would.
@@ -166,9 +170,9 @@ class LeaveApprovalTests(TestCase):
         self.assertEqual(self.submit(start_date='2026-10-10', end_date='2026-10-11').status_code, 400)
         pk = self.submit().data['id']
         self.assertEqual(self.submit().status_code, 400)
-        self.assertEqual(self.client.patch(f'/api/v1/payroll/leave-requests/{pk}/', {'reason': 'Changed'}).status_code, 400)
-        self.assertEqual(self.client.delete(f'/api/v1/payroll/leave-requests/{pk}/').status_code, 400)
-        self.assertEqual(self.act(self.other, pk, 'rm-approve').status_code, 404)
+        self.assertEqual(self.client.patch(f'/api/v1/payroll/leave-requests/{pk}/', {'reason': 'Changed'}).status_code, 403)
+        self.assertEqual(self.client.delete(f'/api/v1/payroll/leave-requests/{pk}/').status_code, 403)
+        self.assertIn(self.act(self.other, pk, 'rm-approve').status_code, (403, 404))
 
     def test_legacy_request_cannot_skip_manager(self):
         leave = LeaveRequest.objects.create(employee=self.employee, employee_name='Test Employee', leave_type=self.leave_type, start_date=date(2026, 10, 5), end_date=date(2026, 10, 9))
@@ -275,7 +279,8 @@ class LeaveApprovalTests(TestCase):
         self.assertEqual(calendar['2026-09-24']['request_id'], str(pk))
         from apps.payroll_engine.models import PayrollEmployee
         from apps.payroll_engine.services.run_generator import generate_monthly_run
-        PayrollEmployee.objects.create(employee_no='E1', full_name='Test Employee', basic=3000)
+        # The payroll row is the employee master row.
+        PayrollEmployee.objects.filter(pk=self.employee_record.pk).update(full_name='Test Employee', basic=3000, is_active=True)
         with patch('apps.payroll_engine.services.run_generator.compute_monthly_hours', return_value={}):
             run = generate_monthly_run(2026, 9)
         slip = run.payslips.get()

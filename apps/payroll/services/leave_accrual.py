@@ -14,7 +14,9 @@ Policy (soft-coded constants below — change ANNUAL_LEAVE_DAYS to adjust):
 The "taken", "encashed", and "carryforward" values are treated as the
 authoritative source from the imported Excel and are NEVER overwritten
 by this service — only the computed "earned" and derived "balance" are
-updated.
+updated. Leave approved in RADAI is posted to the record's total_taken
+(apps.payroll.signals), not to the monthly rows, so the total is kept too;
+only a fresh workbook import (resync_totals=True) replaces it.
 
 Usage (called by the compute_leave_accrual management command):
 
@@ -27,6 +29,7 @@ import calendar
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SOFT-CODED POLICY CONSTANTS
@@ -49,13 +52,33 @@ ACCRUAL_PRECISION: str = '0.0001'
 # 365 (not 365.25) aligns with the HR Excel formula as verified from data.
 ACCRUAL_YEAR_DAYS: int = 365
 
+# Most unused leave that may be brought into a year (decided 2026-12-14).
+# Balances of earlier years keep whatever HR recorded.
+MAX_CARRYFORWARD_DAYS: int = 10
+CARRYFORWARD_LIMIT_FROM_YEAR: int = 2027
+
+# Months begin on the UAE calendar date, whatever time zone the server runs in.
+ACCRUAL_TIME_ZONE = ZoneInfo('Asia/Dubai')
+
 # ─────────────────────────────────────────────────────────────────────────────
 # HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
 
+def accrual_today() -> date:
+    """Today's date in the UAE."""
+    from django.utils import timezone
+    return timezone.localdate(timezone=ACCRUAL_TIME_ZONE)
+
+
 def _dec(value: float | str | Decimal) -> Decimal:
     """Round value to ACCRUAL_PRECISION using ROUND_HALF_UP."""
     return Decimal(str(value)).quantize(Decimal(ACCRUAL_PRECISION), rounding=ROUND_HALF_UP)
+
+
+def carryforward_exceeds_limit(carryforward, year: int) -> bool:
+    """Compare at the two decimals HR sees, so spreadsheet noise is not refused."""
+    days = Decimal(str(carryforward or 0)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    return year >= CARRYFORWARD_LIMIT_FROM_YEAR and days > MAX_CARRYFORWARD_DAYS
 
 
 def compute_monthly_earned(
@@ -82,9 +105,9 @@ def compute_monthly_earned(
     Decimal — earned days, always ≥ 0.
     """
     if reference_date is None:
-        reference_date = date.today()
+        reference_date = accrual_today()
 
-    entitlement = int(annual_entitlement)
+    entitlement = float(annual_entitlement)
 
     # Future month — nothing accrued yet
     first_day_of_period = date(year, month, 1)
@@ -152,7 +175,13 @@ def compute_running_balance(
 # MAIN ENTRY POINT
 # ─────────────────────────────────────────────────────────────────────────────
 
-def compute_accrual_for_record(record, target_year: int, dry_run: bool = False) -> dict:
+def compute_accrual_for_record(
+    record,
+    target_year: int,
+    dry_run: bool = False,
+    reference_date: Optional[date] = None,
+    resync_totals: bool = False,
+) -> dict:
     """
     Recompute earned + balance for all months of *target_year* for the given
     EmployeeLeaveRecord instance.
@@ -165,21 +194,40 @@ def compute_accrual_for_record(record, target_year: int, dry_run: bool = False) 
     • Recomputes per-month balance as a running total.
     • If dry_run=False, bulk-upserts EmployeeLeaveMonthly rows and updates
       the parent EmployeeLeaveRecord totals.
+    • Keeps leave already posted to the record by RADAI approvals. Pass
+      resync_totals=True only right after a workbook import, when the monthly
+      rows are the complete and authoritative history.
+    • reference_date: accrue up to this date's month (default: today, UAE).
 
     Returns a summary dict for logging.
     """
+    from django.db import transaction
+
+    if dry_run:
+        return _compute_accrual(record, target_year, True, reference_date, resync_totals)
+    with transaction.atomic():
+        # Approvals post to this row with F() updates; hold it and read it fresh
+        # so a decision made meanwhile is neither lost nor counted twice.
+        type(record).objects.select_for_update().get(pk=record.pk)
+        record.refresh_from_db()
+        return _compute_accrual(record, target_year, False, reference_date, resync_totals)
+
+
+def _compute_accrual(record, target_year, dry_run, reference_date, resync_totals) -> dict:
     from apps.payroll.models import EmployeeLeaveMonthly  # lazy import
+    from apps.payroll.services.leave_sync import posted_leave_by_month
 
     joining  = record.joining_date          # date | None
     cf       = _dec(record.carryforward)    # Decimal carryforward
-    ent      = int(record.annual_entitlement or ANNUAL_LEAVE_DAYS)
-    today    = date.today()
+    ent      = record.annual_entitlement or ANNUAL_LEAVE_DAYS
+    today    = reference_date or accrual_today()
 
     # Load existing monthly rows (may be empty if import hasn't run yet)
     existing: dict[int, object] = {
         m.month: m
-        for m in record.monthly_breakdown.all()
+        for m in EmployeeLeaveMonthly.objects.filter(record=record)
     }
+    posted = {} if resync_totals else posted_leave_by_month([record]).get(record.pk, {})
 
     monthly_data = []
     total_earned   = _dec(0)
@@ -197,35 +245,38 @@ def compute_accrual_for_record(record, target_year: int, dry_run: bool = False) 
         total_encashed += encashed
         monthly_data.append({'month': month, 'earned': earned, 'taken': taken, 'encashed': encashed})
 
-    # Running balance
-    balances = compute_running_balance(cf, monthly_data)
-    leave_balance = balances[12]  # year-end balance
+    if not resync_totals:
+        # Never drop leave already posted to the record by an approval.
+        total_taken    = max(total_taken, _dec(record.total_taken))
+        total_encashed = max(total_encashed, _dec(record.total_encashed))
+
+    # Running balance, including approved leave that only the record holds
+    balances = compute_running_balance(cf, [
+        {**row, 'taken': row['taken'] + posted.get(row['month'], Decimal('0'))} for row in monthly_data
+    ])
+    leave_balance = _dec(cf + total_earned - total_taken - total_encashed)
 
     if not dry_run:
-        from django.db import transaction
-        with transaction.atomic():
-            for row in monthly_data:
-                m        = row['month']
-                bal      = balances[m]
-                defaults = dict(
-                    earned   = row['earned'],
-                    taken    = row['taken'],
-                    encashed = row['encashed'],
-                    balance  = bal,
-                )
-                EmployeeLeaveMonthly.objects.update_or_create(
-                    record=record,
-                    month=m,
-                    defaults=defaults,
-                )
+        for row in monthly_data:
+            m        = row['month']
+            defaults = dict(
+                earned   = row['earned'],
+                taken    = row['taken'],
+                encashed = row['encashed'],
+                balance  = balances[m],
+            )
+            current = existing.get(m)
+            if current and all(getattr(current, field) == value for field, value in defaults.items()):
+                continue
+            EmployeeLeaveMonthly.objects.update_or_create(record=record, month=m, defaults=defaults)
 
-            record.total_earned    = total_earned
-            record.total_taken     = total_taken
-            record.total_encashed  = total_encashed
-            record.leave_balance   = leave_balance
-            record.save(update_fields=[
-                'total_earned', 'total_taken', 'total_encashed', 'leave_balance'
-            ])
+        record.total_earned    = total_earned
+        record.total_taken     = total_taken
+        record.total_encashed  = total_encashed
+        record.leave_balance   = leave_balance
+        record.save(update_fields=[
+            'total_earned', 'total_taken', 'total_encashed', 'leave_balance'
+        ])
 
     return {
         'employee_name':  record.employee_name,

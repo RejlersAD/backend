@@ -10,7 +10,7 @@ from rest_framework.exceptions import ValidationError
 
 from ..models import PurchaseOrder, Vendor
 from .procurement_lifecycle import RETAINED_ATTACHMENTS, RETAINED_SOURCES
-from .purchase_order_content import PO_NUMBER_CORRECTIONS
+from .purchase_order_content import APPROVAL_ROUNDS, PO_NUMBER_CORRECTIONS
 from .requisition_validation import sanitize_attachment_name, validate_attachments
 
 
@@ -147,7 +147,7 @@ def document_preview_order(snapshot, *, base=None, attachment_metadata=None, upl
         value = _field_value(name, snapshot[name])
         if name == 'contact_persons':
             saved_contacts = getattr(base, 'contact_persons', None)
-            for key in (PO_NUMBER_CORRECTIONS, RETAINED_ATTACHMENTS, RETAINED_SOURCES):
+            for key in (PO_NUMBER_CORRECTIONS, APPROVAL_ROUNDS, RETAINED_ATTACHMENTS, RETAINED_SOURCES):
                 value.pop(key, None)
                 if isinstance(saved_contacts, dict) and key in saved_contacts:
                     value[key] = deepcopy(saved_contacts[key])

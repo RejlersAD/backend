@@ -222,6 +222,32 @@ def _buyer_reference(order):
     return '<br/>'.join(rendered)
 
 
+def _seller_reference(order):
+    """Seller contact and email, styled like the buyer references beside them."""
+    reference = str(getattr(order, 'seller_reference', '') or '').strip()
+    email = str(getattr(order, 'seller_email', '') or '').strip()
+    lines = [line for line in reference.splitlines() if line.strip()]
+    if email and email.casefold() not in reference.casefold():
+        lines.append(email)
+    return '<br/>'.join(
+        f'<font size="9">{escape(line)}</font>' if '@' in line else escape(line) for line in lines
+    ) or '—'
+
+
+def _confirmation_rows(order):
+    """The seller completes this block by hand: only the seller name is filled.
+
+    A confirmation date is printed only when the seller's confirmation has
+    been recorded on the order.
+    """
+    confirmed = getattr(order, 'confirmation_date', None)
+    return (
+        ('Date', _date_text(confirmed) if confirmed else ''),
+        ('Seller Name', _value(getattr(getattr(order, 'vendor', None), 'name', None))),
+        ('Seller Ref. no', ''), ('Contact Person', ''), ('Phone Number', ''), ('Fax', ''), ('Email', ''),
+    )
+
+
 def _items(order):
     recorded = list(order.items or [])
     if not recorded:
@@ -535,7 +561,7 @@ def _main_pdf(order, *, measure_cover=False):
         ('Seller Address', getattr(order, 'seller_address', None) or getattr(vendor, 'address', None), False),
         ('Invoicing Address', invoice_address_paragraph, False),
     ]), '', pair_rows([
-        ('Seller Reference', getattr(order, 'seller_reference', None), False),
+        ('Seller Reference', Paragraph(_seller_reference(order), preview), False),
         ('Quote Ref.', getattr(order, 'quote_ref', None), False),
         ('License No.', getattr(order, 'seller_license_no', None), False),
         ('Buyer Reference', Paragraph(_buyer_reference(order), preview), False),
@@ -626,23 +652,7 @@ def _main_pdf(order, *, measure_cover=False):
         approved.append(Spacer(1, 16 * mm))
     if signature_issue:
         approved.append(Paragraph(escape(signature_issue), preview))
-    raw_seller_reference = str(getattr(order, 'seller_reference', '') or '').strip()
-    raw_contact_person = str(getattr(order, 'seller_contact_person', '') or '').strip()
-    confirmation_reference = (
-        raw_seller_reference
-        if raw_contact_person and raw_seller_reference != raw_contact_person
-        else ''
-    )
-    confirmation_rows = [
-        ('Seller Signature', ' '),
-        ('Date', _date_text(getattr(order, 'confirmation_date', None))),
-        ('Seller Name', _value(getattr(vendor, 'name', None))),
-        ('Seller Ref. no', _value(confirmation_reference)),
-        ('Contact Person', raw_contact_person),
-        ('Phone Number', _value(getattr(order, 'seller_phone', None))),
-        ('Fax', _value(getattr(order, 'seller_fax', None))),
-        ('Email', _value(getattr(order, 'seller_email', None))),
-    ]
+    confirmation_rows = [('Seller Signature', ' '), *_confirmation_rows(order)]
     confirmation = [
         Paragraph(
             '<b>Order Confirmation:</b><br/>We acknowledge receipt of your documents and will perform according to this PO.',
@@ -660,7 +670,7 @@ def _main_pdf(order, *, measure_cover=False):
                 ('LEFTPADDING', (0, 0), (-1, -1), 0),
                 ('RIGHTPADDING', (0, 0), (-1, -1), 0),
                 ('TOPPADDING', (0, 0), (-1, -1), 1),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
                 ('LINEBELOW', (1, 0), (1, 0), 0.6, colors.HexColor('#64748b')),
             ]),
         ),
@@ -1250,25 +1260,26 @@ def build_purchase_order_docx(order, *, with_warnings=False):
         run.font.size = Pt(9 if '@' in line else 9.5)
         run.font.color.rgb = RGBColor.from_string('334155')
     references = _docx_field_rows(details.cell(0, 2), (
-        ('Seller Reference', getattr(order, 'seller_reference', None), False),
+        ('Seller Reference', '', False),
         ('Quote Ref.', getattr(order, 'quote_ref', None), False),
         ('License No.', getattr(order, 'seller_license_no', None), False),
         ('Buyer Reference', '', False),
     ), widths=(30, 53))
-    reference_cell = references.cell(3, 1)
     # Shared markup is safe, generated display content. Preserve its line
     # breaks/bold job titles, rather than printing <br/> and <b> in Word.
-    reference_cell.text = ''
-    paragraph = reference_cell.paragraphs[0]
-    paragraph.paragraph_format.line_spacing = Pt(11.5)
-    for index, line in enumerate(_buyer_reference(order).split('<br/>')):
-        if index:
-            paragraph.add_run('\n')
-        run = paragraph.add_run(html.unescape(strip_tags(line)))
-        run.bold = '<b>' in line
-        run.font.name = 'Arial'
-        run.font.size = Pt(9 if '@' in line else 9.5)
-        run.font.color.rgb = RGBColor.from_string('334155')
+    for row_index, markup in ((0, _seller_reference(order)), (3, _buyer_reference(order))):
+        reference_cell = references.cell(row_index, 1)
+        reference_cell.text = ''
+        paragraph = reference_cell.paragraphs[0]
+        paragraph.paragraph_format.line_spacing = Pt(11.5)
+        for index, line in enumerate(markup.split('<br/>')):
+            if index:
+                paragraph.add_run('\n')
+            run = paragraph.add_run(html.unescape(strip_tags(line)))
+            run.bold = '<b>' in line
+            run.font.name = 'Arial'
+            run.font.size = Pt(9 if '@' in line else 9.5)
+            run.font.color.rgb = RGBColor.from_string('334155')
     for cell in details.rows[0].cells:
         _docx_empty_cell_paragraphs(cell)
 
@@ -1384,21 +1395,13 @@ def build_purchase_order_docx(order, *, with_warnings=False):
     confirmation = approval.cell(0, 2)
     _docx_set_cell_text(confirmation, 'Order Confirmation:\nWe acknowledge receipt of your documents and will perform according to this PO.')
     _docx_spacer(confirmation, 2)
-    seller_reference = str(getattr(order, 'seller_reference', '') or '').strip()
-    seller_contact = str(getattr(order, 'seller_contact_person', '') or '').strip()
-    seller_reference = seller_reference if seller_contact and seller_reference != seller_contact else ''
-    confirmation_fields = _docx_field_rows(confirmation, (
-        ('Seller Signature', '________________________', False),
-        ('Date', _date_text(getattr(order, 'confirmation_date', None)), False),
-        ('Seller Name', getattr(vendor, 'name', None), False),
-        ('Seller Ref. no', seller_reference, False),
-        ('Contact Person', seller_contact, False),
-        ('Phone Number', getattr(order, 'seller_phone', None), False),
-        ('Fax', getattr(order, 'seller_fax', None), False),
-        ('Email', getattr(order, 'seller_email', None), False),
-    ), widths=(30, 49))
-    # A missing contact name remains blank, as in the PDF confirmation panel.
-    _docx_set_cell_text(confirmation_fields.cell(4, 1), seller_contact)
+    confirmation_values = (('Seller Signature', '________________________'), *_confirmation_rows(order))
+    confirmation_fields = _docx_field_rows(
+        confirmation, [(label, value, False) for label, value in confirmation_values], widths=(30, 49))
+    for row, (_label, value) in zip(confirmation_fields.rows, confirmation_values):
+        _docx_set_cell_text(row.cells[1], value)  # Blank stays blank, without a dash.
+        for cell in row.cells:
+            _docx_cell_margins(cell, top=1.5, bottom=5, right=4.25)
     _docx_empty_cell_paragraphs(confirmation)
     # A heading page break does not leave an empty extra page when the cover
     # panel fills its A4 frame, unlike a separate page-break paragraph.

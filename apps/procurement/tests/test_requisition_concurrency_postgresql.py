@@ -415,16 +415,16 @@ class PurchaseRequisitionPostgreSQLConcurrencyTests(TransactionTestCase):
         self.assertEqual(self.notices().get().recipient_id, self.procurement.pk)
         self.tasks['teams'].assert_called_once()
 
-    def test_module_editor_can_edit_but_cannot_submit_another_issuers_draft(self):
+    def test_module_editor_can_edit_but_cannot_submit_a_stale_colleague_draft(self):
         UserRole.objects.create(user_profile=self.engineer.rbac_profile, role=self.editor_role)
         cache.clear()
         self.client.force_authenticate(get_user_model().objects.get(pk=self.engineer.pk))
         edited = self.request('patch', {'notes': 'Authorized module edit', 'expected_updated_at': self.token})
         self.assertEqual(edited.status_code, 200, edited.data)
         before = self.snapshot()
-        # Even a now-stale token must not replace the existing issuer denial.
+        # The colleague may submit, but never over a save they have not seen.
         denied = self.request('post', {'expected_updated_at': self.token}, 'submit/')
-        self.assertEqual(denied.status_code, 403, denied.data)
+        self.assertEqual(denied.status_code, 409, denied.data)
         self.assertEqual(self.snapshot(), before)
         self.assert_no_new_notifications()
 

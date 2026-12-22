@@ -27,6 +27,16 @@ from apps.rbac.approval_eligibility import guarded_business_approval
 logger = logging.getLogger(__name__)
 
 
+def pending_for_manager(visit, user):
+    from apps.hr_core.models import EmployeeMaster
+    from apps.payroll.services.leave_approval import manager_for_employee
+    from apps.rbac.approval_eligibility import assigned_approval_access
+    if visit.status != 'PENDING' or not visit.employee_id or visit.employee_id == user.pk:
+        return False
+    manager = manager_for_employee(EmployeeMaster.objects.filter(user_id=visit.employee_id).first(), visit.employee_id)
+    return bool(manager and manager.user_id == user.pk and assigned_approval_access(user, 'timesheet'))
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ClientSite ViewSet
 # ─────────────────────────────────────────────────────────────────────────────
@@ -97,6 +107,10 @@ class SiteVisitRequestViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     business_approval_actions = {'approve', 'reject'}
     queryset = SiteVisitRequest.objects.all()
+
+    def record_scoped_approval_allowed(self, request, module):
+        """The employee's current reporting manager decides without the Timesheet module."""
+        return pending_for_manager(self.get_object(), request.user)
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):

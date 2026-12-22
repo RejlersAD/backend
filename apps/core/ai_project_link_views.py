@@ -110,9 +110,12 @@ class AIWorkspaceRegisterView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, workspace_id):
+        from apps.project_control.register_managers import with_manager_match
         from apps.project_control.register_service import attach_server_files, register_summary
         _workspace, project, can_edit = _register_access(request, workspace_id)
-        return Response({**attach_server_files(register_summary(project), project), 'can_edit': can_edit,
+        data = attach_server_files(register_summary(project), project)
+        data['info'] = with_manager_match(data['info'], project, request.user)
+        return Response({**data, 'can_edit': can_edit,
                          'project': {'id': project.pk, 'name': ' '.join((project.name or '').split()), 'code': project.code}})
 
     def post(self, request, workspace_id):
@@ -174,6 +177,16 @@ class AIWorkspaceRegisterScheduleView(APIView):
         return Response(register_xer.preview(project, upload))
 
 
+class AIWorkspaceRegisterManagersView(APIView):
+    """GET the people who may be named as the register's Project Manager, for someone who can change the register."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, workspace_id):
+        from apps.project_control.register_managers import MANAGER_POSITIONS, manager_options
+        _workspace, project, _can_edit = _register_access(request, workspace_id, write=True)
+        return Response({'results': manager_options(project, request.user), 'positions': list(MANAGER_POSITIONS)})
+
+
 class AIWorkspaceRegisterRowView(APIView):
     """PATCH one deliverable (status, rev, dates, responsible, remarks), or 'info' for the KOM date and PM."""
     permission_classes = [IsAuthenticated]
@@ -182,9 +195,11 @@ class AIWorkspaceRegisterRowView(APIView):
         from apps.project_control.register_service import attach_server_files, register_summary, update_info, update_row
         workspace, project, _can_edit = _register_access(request, workspace_id, write=True)
         if doc_id == 'info':
-            update_info(project, request.data, request.user)
-            _register_audit(request, workspace, project, 'update', {'register_info': sorted(request.data)[:5]})
-            return Response(register_summary(project)['info'])
+            from apps.project_control.register_managers import with_manager_match
+            changed = update_info(project, request.data, request.user)
+            _register_audit(request, workspace, project, 'update', {
+                'register_info': sorted(request.data)[:5], **({'project_manager': changed} if changed else {})})
+            return Response(with_manager_match(register_summary(project)['info'], project, request.user))
         row, changes = update_row(project, doc_id.upper()[:20], request.data, request.user)
         if changes:
             _register_audit(request, workspace, project, 'update', {'doc_id': row.doc_id, 'changes': changes})

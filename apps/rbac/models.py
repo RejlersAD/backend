@@ -1309,6 +1309,7 @@ class RowLevelPermission(TimeStampedModel):
 
 # Re-export the AI Champion models so Django discovers them as part of this app.
 from .ai_outcome_models import AIOutcomeEvidence  # noqa: E402,F401
+from .ai_training_models import RadaiTrainingCompletion  # noqa: E402,F401
 from .ai_measurement_models import AIWorkflowRun, AIWorkforceSnapshot  # noqa: E402,F401
 from .ai_champion_models import (  # noqa: E402,F401
     AIPricingConfig,

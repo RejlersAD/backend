@@ -101,6 +101,25 @@ def _to_dec(val, default: str = '0') -> Decimal:
         return Decimal(default)
 
 
+def carryforward_limit_error(wb, em, year) -> str | None:
+    """Explain which sheets carry forward too much, before anything is saved."""
+    from apps.payroll.services.leave_accrual import MAX_CARRYFORWARD_DAYS, carryforward_exceeds_limit
+    over = []
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        name = _to_str(ws.cell(*em['name_cell']).value)
+        if not name or name.lower() in ('name', 'employee'):
+            continue
+        days = _to_dec(ws.cell(em['carryforward_row'], em['col_balance']).value)
+        if carryforward_exceeds_limit(days, year):
+            over.append(f'{sheet_name} ({days:.2f})')
+    if not over:
+        return None
+    more = f' and {len(over) - 10} more' if len(over) > 10 else ''
+    return (f'Nothing was imported. Carry forward into {year} cannot exceed {MAX_CARRYFORWARD_DAYS} days. '
+            f'{len(over)} sheet(s) are over the limit: {", ".join(over[:10])}{more}.')
+
+
 def _to_str(val) -> str:
     """Return string representation of a cell value, stripped."""
     if val is None:
@@ -207,6 +226,10 @@ class Command(BaseCommand):
         wb = openpyxl.load_workbook(path, data_only=True)
         sheets = wb.sheetnames
         self.stdout.write(f'   {len(sheets)} sheets found  [branch={branch_arg}]')
+
+        limit_error = carryforward_limit_error(wb, em, year)
+        if limit_error:
+            raise CommandError(limit_error)
 
         mmap  = em['month_map']
         src   = em['source_tag']

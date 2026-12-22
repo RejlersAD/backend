@@ -59,7 +59,7 @@ class RecruitmentApplicationLink(TimeStampedModel):
 
 class RecruitmentCandidate(TimeStampedModel):
     """Pre-employment register. Never creates a User or EmployeeMaster."""
-    STATUS_CHOICES = [(value, value) for value in ('Invited', 'Applied', 'Interview', 'Selected', 'Pending docs', 'Rejected')]
+    STATUS_CHOICES = [(value, value) for value in ('Invited', 'Applied', 'Interview', 'Selected', 'Pending docs', 'Rejected', 'Hired')]
     name = models.CharField(max_length=200)
     email = models.EmailField()
     mobile = models.CharField(max_length=40, blank=True)
@@ -72,6 +72,9 @@ class RecruitmentCandidate(TimeStampedModel):
     skills = models.CharField(max_length=1000, blank=True)
     interview_notes = models.TextField(blank=True, max_length=8000)
     interview_outcome = models.CharField(max_length=20, blank=True, choices=[('suitable', 'Suitable'), ('not_proceeding', 'Not proceeding')])
+    # Set only by "Convert to Employee" (onboarding create_employee), together with status 'Hired'.
+    employee = models.ForeignKey('EmployeeMaster', null=True, blank=True, on_delete=models.SET_NULL,
+                                 related_name='recruitment_candidates')
 
 
 class RecruitmentFormInvitation(TimeStampedModel):
@@ -361,6 +364,14 @@ class EmployeeMaster(TimeStampedModel):
     payroll_effective_from = models.DateField(null=True, blank=True)
     payroll_effective_to = models.DateField(null=True, blank=True)
     payroll_notes = models.TextField(blank=True, default='')
+
+    # UAE professional level of the job (MOHRE). Levels 1 to 5 count as skilled.
+    SKILL_LEVEL_CHOICES = [
+        (1, 'Managers'), (2, 'Professionals'), (3, 'Technicians and associate professionals'), (4, 'Clerical support'),
+        (5, 'Service and sales'), (6, 'Skilled agriculture'), (7, 'Craft and trades'),
+        (8, 'Plant and machine operators'), (9, 'Elementary occupations'),
+    ]
+    skill_level = models.PositiveSmallIntegerField(null=True, blank=True, choices=SKILL_LEVEL_CHOICES)
     
     # ========================================
     # CONTACT INFORMATION

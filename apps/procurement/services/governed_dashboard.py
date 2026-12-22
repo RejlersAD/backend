@@ -4,6 +4,7 @@ All dashboard values are produced here so the UI never invents financial,
 workflow, risk, or performance measures.
 """
 
+from calendar import monthrange
 from collections import defaultdict
 from datetime import date, datetime, time, timezone as dt_timezone
 from decimal import Decimal
@@ -13,6 +14,8 @@ from django.db import transaction
 from django.db.models import Count, F, Q, Sum
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
+from django.core.exceptions import ValidationError as DjangoValidationError
+from rest_framework.exceptions import ValidationError as WorkflowValidationError
 
 from apps.core.project_models import Project as EnterpriseProject
 from apps.procurement.models import (
@@ -23,12 +26,14 @@ from apps.procurement.models import (
     Receipt,
     Vendor,
 )
-from apps.procurement.services.purchase_order_approvals import _entry_matches_user
+from apps.procurement.services.purchase_order_approvals import _entry_matches_user, can_approve as can_approve_order
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService
 from apps.invoice_tracker.services.finance_engine import FINANCE_RULES
+from .requisition_budget import price_or_budget
+from .requisition_status import canonicalize_pr_status
 
 
-DEFINITION_VERSION = '2026.2'
+DEFINITION_VERSION = '2026.3'
 REPORTING_CURRENCY = 'AED'
 VENDOR_REQUIRED_FIELDS = (
     ('tax_id', 'Tax information'),
@@ -51,6 +56,7 @@ TERMINOLOGY = {
     'overdue_delivery': 'Non-completed, non-cancelled purchase order whose expected delivery date is before today.',
     'pending_inspection': 'Goods receipt with Pending Inspection status.',
     'on_time_delivery': 'Completed orders with actual delivery on or before expected delivery, divided by completed orders having both dates.',
+    'needs_action': 'Open procurement work. An approval is marked as yours only while your own approval step can be decided.',
     'supplier_watch': 'Factual supplier master-data and compliance exceptions; this is not a predictive risk score.',
 }
 
@@ -103,10 +109,12 @@ def _to_aed(rows):
 
 def _requisition_value_rows(queryset):
     grouped = defaultdict(Decimal)
-    for row in queryset.values('currency', 'net_total_excl_vat', 'total_price', 'estimated_budget'):
-        grouped[(row['currency'] or 'UNSPECIFIED').upper()] += _decimal(
-            row['net_total_excl_vat'] or row['total_price'] or row['estimated_budget']
+    for row in queryset.values('currency', 'net_total_excl_vat', 'total_price', 'estimated_budget', 'price_remarks_data'):
+        amount, currency = price_or_budget(
+            row['net_total_excl_vat'] or row['total_price'], row['currency'],
+            row['estimated_budget'], row['price_remarks_data'],
         )
+        grouped[(currency or 'UNSPECIFIED').upper()] += _decimal(amount)
     return [{'currency': currency, 'amount': str(grouped[currency])} for currency in sorted(grouped)]
 
 
@@ -223,11 +231,165 @@ def _scope_querysets(user, params):
     }
 
 
-def _approval_owned_by(workflow, user, matcher):
-    return any(
-        str(entry.get('status', '')).lower() == 'pending' and matcher(entry, user)
-        for entry in (workflow or [])
+def _parse_focus(params):
+    """Optional chart selections that narrow a report inside its own scope."""
+    month = (params.get('month') or '').strip()
+    supplier = (params.get('supplier') or '').strip()
+    po_status = (params.get('po_status') or '').strip().lower()
+    if month:
+        first = _parse_date(f'{month}-01', 'month')
+        if first.strftime('%Y-%m') != month:
+            raise ValueError('month must use YYYY-MM format.')
+    if po_status and po_status not in dict(PurchaseOrder.STATUS_CHOICES):
+        raise ValueError('The selected purchase order status does not exist.')
+    supplier_name = None
+    if supplier:
+        try:
+            supplier_name = Vendor.objects.filter(pk=supplier).values_list('name', flat=True).first()
+        except (DjangoValidationError, ValueError) as exc:
+            raise ValueError('The selected supplier does not exist.') from exc
+        if supplier_name is None:
+            raise ValueError('The selected supplier does not exist.')
+    return {'month': month or None, 'supplier': supplier or None, 'supplier_name': supplier_name, 'po_status': po_status or None}
+
+
+def _apply_focus(scoped, focus, *, without=None):
+    """Narrow every document queryset; a chart skips its own selection.
+
+    A month uses each document's own date, exactly like the reporting period.
+    A purchase order status describes orders, so requisitions are unchanged.
+    """
+    result = dict(scoped)
+    month, supplier, po_status = (
+        None if key == without else focus[key] for key in ('month', 'supplier', 'po_status')
     )
+    if month:
+        first = date.fromisoformat(f'{month}-01')
+        last = first.replace(day=monthrange(first.year, first.month)[1])
+        result['requisitions'] = result['requisitions'].filter(created_at__gte=_day_start(first), created_at__lte=_day_end(last))
+        result['orders'] = result['orders'].filter(po_date__range=(first, last))
+        result['receipts'] = result['receipts'].filter(receipt_date__range=(first, last))
+        result['invoices'] = result['invoices'].filter(invoice_date__range=(first, last))
+        result['paid_invoices'] = result['paid_invoices'].filter(payment_date__range=(first, last))
+    order_filter = {}
+    if supplier:
+        result['requisitions'] = result['requisitions'].filter(vendor_id=supplier)
+        order_filter['vendor_id'] = supplier
+    if po_status:
+        order_filter['status'] = po_status
+    if order_filter:
+        result['orders'] = result['orders'].filter(**order_filter)
+        result['receipts'] = result['receipts'].filter(**{f'purchase_order__{key}': value for key, value in order_filter.items()})
+        matching = PurchaseOrder.objects.filter(**order_filter)
+        # A subquery keeps an invoice linked to several orders from being counted twice.
+        for key in ('invoices', 'paid_invoices'):
+            linked = result[key].model.objects.filter(purchase_orders__in=matching).values('pk')
+            result[key] = result[key].filter(pk__in=linked)
+    return result
+
+
+def _commitments(pos):
+    return pos.exclude(status__in=['draft', 'cancelled'])
+
+
+def _document_sets(prs, pos, receipts, today):
+    """The one definition of which documents each dashboard number counts."""
+    issued = _commitments(pos)
+    completed = pos.filter(status='completed')
+    return {
+        'requisitions': prs,
+        'approved_requisitions': prs.filter(status__in=['approved', 'converted']),
+        'pending_approvals': prs.filter(status__in=['submitted', 'in_review']),
+        'purchase_orders': pos,
+        'draft_orders': pos.filter(status='draft'),
+        'issued_orders': issued,
+        'acknowledged_orders': issued.filter(Q(confirmation_date__isnull=False) | Q(status='acknowledged')),
+        'received_orders': issued.filter(receipts__status='accepted').distinct(),
+        'completed_orders': completed,
+        'measurable_orders': completed.filter(expected_delivery__isnull=False, actual_delivery__isnull=False),
+        'overdue_orders': issued.filter(expected_delivery__lt=today).exclude(status='completed'),
+        'pending_inspections': receipts.filter(status='pending'),
+    }
+
+
+RECORD_SETS = {
+    'requisitions': ('requisitions', 'Requisitions'),
+    'approved_requisitions': ('requisitions', 'Approved requisitions'),
+    'pending_approvals': ('requisitions', 'Requisitions awaiting a decision'),
+    'purchase_orders': ('orders', 'Purchase orders'),
+    'draft_orders': ('orders', 'Draft purchase orders'),
+    'issued_orders': ('orders', 'Purchase orders in committed spend'),
+    'acknowledged_orders': ('orders', 'Orders acknowledged by the supplier'),
+    'received_orders': ('orders', 'Orders with an accepted receipt'),
+    'completed_orders': ('orders', 'Completed purchase orders'),
+    'measurable_orders': ('orders', 'Completed orders with both delivery dates'),
+    'overdue_orders': ('orders', 'Overdue deliveries'),
+    'pending_inspections': ('receipts', 'Receipts awaiting inspection'),
+    'supplier_watch': ('suppliers', 'Supplier records needing attention'),
+    'suppliers': ('suppliers', 'Suppliers in this report'),
+}
+RECORD_MODULES = {
+    'requisitions': 'procurement_requisitions',
+    'orders': 'procurement_orders',
+    'receipts': 'procurement_receipts',
+    'suppliers': 'procurement_vendors',
+    'invoices': 'finance_incoming',
+}
+RECORD_LIMIT = 200
+ACTION_LIMIT = 100
+
+
+def _waiting_on(pr):
+    """Names on the approval level that may act now, from the decision service."""
+    step = pr.current_approval_step
+    try:
+        _, stages = RequisitionWorkflowService._active_level_stages(pr, RequisitionWorkflowService._workflow(pr))
+    except WorkflowValidationError:
+        return None
+    finally:
+        pr.current_approval_step = step
+    names = [str(stage.get('user_name') or stage.get('approver') or '').strip() for _, stage in stages]
+    return ', '.join(dict.fromkeys(name for name in names if name)) or None
+
+
+def _order_awaits(order, user):
+    # The cheap assignment match avoids the full eligibility check on every order.
+    return any(
+        isinstance(entry, dict) and _entry_matches_user(entry, user) for entry in (order.approval_log or [])
+    ) and can_approve_order(order, user)
+
+
+ACTION_KINDS = {
+    'pr_approval': ('requisitions', 'approvals'),
+    'awaiting_approval': ('requisitions', 'approvals'),
+    'overdue_requisition': ('requisitions', 'approvals'),
+    'po_approval': ('orders', 'approvals'),
+    'overdue_delivery': ('orders', 'deliveries'),
+    'supplier_acknowledgement': ('orders', 'deliveries'),
+    'draft_purchase_order': ('orders', 'drafts'),
+    'pending_inspection': ('receipts', 'deliveries'),
+    'invoice_match_exception': ('invoices', 'invoices'),
+}
+
+
+def _grouped_actions(actions, today, access):
+    """Add the tabs each action belongs to and hide modules the person cannot open."""
+    rows = []
+    for row in actions:
+        kind, group = ACTION_KINDS[row['type']]
+        mine = row.get('owner') == 'You'
+        if access is not None and not access.get(kind) and not mine:
+            continue
+        overdue = bool(row.get('due_date') and row['due_date'] < today.isoformat())
+        groups = ['all', group, *(['mine'] if mine else []), *(['overdue'] if overdue else [])]
+        rows.append({**row, 'kind': kind, 'mine': mine, 'overdue': overdue, 'groups': groups})
+    severity_order = {'critical': 0, 'warning': 1, 'info': 2}
+    rows.sort(key=lambda row: (not row['mine'], severity_order[row['severity']], -(row['age_days'] or 0)))
+    counts = {key: 0 for key in ('all', 'mine', 'overdue', 'approvals', 'drafts', 'deliveries', 'invoices')}
+    for row in rows:
+        for group in row['groups']:
+            counts[group] += 1
+    return rows, counts
 
 
 def _actions(user, prs, pos, receipts, invoices, today):
@@ -235,30 +397,29 @@ def _actions(user, prs, pos, receipts, invoices, today):
 
     for pr in prs.filter(status__in=['submitted', 'in_review']).order_by('review_due_at', 'required_date'):
         due = pr.review_due_at.date() if pr.review_due_at else pr.required_date
-        mine = _approval_owned_by(
-            pr.approval_workflow_config,
-            user,
-            RequisitionWorkflowService._stage_matches_user,
-        )
+        mine = RequisitionWorkflowService.can_approve(pr, user)
         overdue = bool(due and due < today)
-        if mine or overdue:
-            actions.append({
-                'type': 'pr_approval' if mine else 'overdue_requisition',
-                'severity': 'critical' if overdue else 'warning',
-                'record': pr.pr_number,
-                'title': pr.title or pr.product_service or 'Purchase requisition',
-                'project': pr.enterprise_project.code if pr.enterprise_project else None,
-                'owner': 'You' if mine else None,
-                'due_date': _iso(due),
-                'age_days': max((today - due).days, 0) if due else None,
-                'currency': (pr.currency or '').upper(),
-                'value': str(_decimal(pr.net_total_excl_vat or pr.total_price or pr.estimated_budget)),
-                'href': f'/procurement/requisitions/{pr.id}',
-            })
+        amount, currency = price_or_budget(
+            pr.net_total_excl_vat or pr.total_price, pr.currency, pr.estimated_budget, pr.price_remarks_data,
+        )
+        actions.append({
+            'type': 'pr_approval' if mine else 'overdue_requisition' if overdue else 'awaiting_approval',
+            'severity': 'critical' if overdue else 'warning' if mine else 'info',
+            'record': pr.pr_number,
+            'title': pr.title or pr.product_service or 'Purchase requisition',
+            'project': pr.enterprise_project.code if pr.enterprise_project else None,
+            'supplier': pr.vendor.name if pr.vendor else None,
+            'owner': 'You' if mine else _waiting_on(pr),
+            'due_date': _iso(due),
+            'age_days': max((today - due).days, 0) if due else None,
+            'currency': (currency or '').upper(),
+            'value': str(_decimal(amount)),
+            'href': f'/procurement/requisitions/{pr.id}',
+        })
 
     incomplete = pos.exclude(status__in=['draft', 'completed', 'cancelled'])
     for po in incomplete.order_by('expected_delivery', 'po_date'):
-        mine = _approval_owned_by(po.approval_log, user, _entry_matches_user)
+        mine = _order_awaits(po, user)
         overdue = bool(po.expected_delivery and po.expected_delivery < today)
         awaiting_ack = po.status == 'sent' and not po.confirmation_date
         if mine or overdue or awaiting_ack:
@@ -281,14 +442,15 @@ def _actions(user, prs, pos, receipts, invoices, today):
 
     for po in pos.filter(status='draft').order_by('po_date'):
         age = max((today - po.po_date).days, 0)
+        mine = _order_awaits(po, user)
         actions.append({
-            'type': 'draft_purchase_order',
+            'type': 'po_approval' if mine else 'draft_purchase_order',
             'severity': 'critical' if age > 7 else 'warning',
             'record': po.po_number,
             'title': po.title,
             'project': po.enterprise_project.code if po.enterprise_project else None,
             'supplier': po.vendor.name,
-            'owner': 'You' if po.created_by_id == user.id else po.buyer_reference_pe or po.buyer_reference_pm or None,
+            'owner': 'You' if mine or po.created_by_id == user.id else po.buyer_reference_pe or po.buyer_reference_pm or None,
             'due_date': None,
             'age_days': age,
             'currency': (po.currency or '').upper(),
@@ -329,8 +491,7 @@ def _actions(user, prs, pos, receipts, invoices, today):
             'href': f'/finance/incoming-invoices/{invoice.id}',
         })
 
-    severity_order = {'critical': 0, 'warning': 1, 'info': 2}
-    return sorted(actions, key=lambda row: (severity_order[row['severity']], -(row['age_days'] or 0)))[:100]
+    return actions
 
 
 def _supplier_watch(vendors, today):
@@ -352,6 +513,7 @@ def _supplier_watch(vendors, today):
                 'id': str(vendor.id),
                 'supplier': vendor.name,
                 'issue': issues[0][0],
+                'issues': [text for text, _ in issues],
                 'issue_count': len(issues),
                 'severity': severity,
                 'href': f'/procurement/vendors?vendor={vendor.id}',
@@ -468,18 +630,18 @@ def _supplier_readiness(vendors, watch):
     }
 
 
-def _purchasing_flow(prs, approved_prs, pos, commitments, receipts):
-    requisitions = prs.count()
-    approved = approved_prs.count()
-    issued = commitments.count()
-    acknowledged = commitments.filter(Q(confirmation_date__isnull=False) | Q(status='acknowledged')).count()
+def _purchasing_flow(sets, receipts):
+    requisitions = sets['requisitions'].count()
+    approved = sets['approved_requisitions'].count()
+    issued = sets['issued_orders'].count()
+    acknowledged = sets['acknowledged_orders'].count()
     # Coverage uses the same issued-order cohort for numerator and denominator;
     # several accepted receipts for one order still represent one covered PO.
-    received_orders = commitments.filter(receipts__status='accepted').distinct().count()
+    received_orders = sets['received_orders'].count()
     return {
         'requisitions': requisitions,
         'approved_requisitions': approved,
-        'purchase_orders': pos.count(),
+        'purchase_orders': sets['purchase_orders'].count(),
         'accepted_receipts': receipts.filter(status='accepted').count(),
         'issued_purchase_orders': issued,
         'supplier_acknowledged_orders': acknowledged,
@@ -556,38 +718,118 @@ def _cycle_metrics(prs, pos, receipts):
     }
 
 
-def build_dashboard(user, params):
-    scoped = _scope_querysets(user, params)
+def _report_vendors(scoped, focused, prs, pos):
+    related = set(pos.values_list('vendor_id', flat=True)) | set(prs.values_list('vendor_id', flat=True))
+    if focused['supplier']:
+        related = {focused['supplier']}
+    elif not related - {None} and scoped['scope']['type'] == 'portfolio' and not any(focused.values()):
+        return list(Vendor.objects.all())
+    return list(Vendor.objects.filter(id__in=related))
+
+
+def _order_row(po):
+    return {
+        'id': str(po.id), 'record': po.po_number, 'title': po.title, 'supplier': po.vendor.name,
+        'project': po.enterprise_project.code if po.enterprise_project else None,
+        'status': po.get_status_display(), 'date': _iso(po.po_date),
+        'currency': (po.currency or '').upper(), 'value': str(_decimal(po.total_amount)),
+        'href': f'/procurement/orders/{po.id}',
+    }
+
+
+def _requisition_row(pr):
+    # Match the recommendation register: its total price, and an approved PR stays "Approved" after conversion.
+    amount, currency = price_or_budget(pr.total_price, pr.currency, pr.estimated_budget, pr.price_remarks_data)
+    status = canonicalize_pr_status(pr.status)
+    label = 'Approved' if status == 'converted' else dict(PurchaseRequisition.STATUS_CHOICES).get(status, status)
+    return {
+        'id': str(pr.id), 'record': pr.pr_number, 'title': pr.title or pr.product_service or 'Purchase requisition',
+        'supplier': pr.vendor.name if pr.vendor else pr.supplier_name or None,
+        'project': pr.enterprise_project.code if pr.enterprise_project else None,
+        'status': label, 'date': pr.created_at.date().isoformat(),
+        'currency': (currency or '').upper(), 'value': str(_decimal(amount)) if amount is not None else None,
+        'href': f'/procurement/requisitions/{pr.id}',
+    }
+
+
+def _receipt_row(receipt):
+    order = receipt.purchase_order
+    return {
+        'id': str(receipt.id), 'record': receipt.receipt_number, 'title': f'Delivery for {order.po_number}',
+        'supplier': order.vendor.name, 'project': order.enterprise_project.code if order.enterprise_project else None,
+        'status': receipt.get_status_display(), 'date': _iso(receipt.receipt_date),
+        'currency': None, 'value': None, 'href': f'/procurement/receipts?receipt={receipt.id}',
+    }
+
+
+def build_records(user, params):
+    """List exactly the documents counted by one dashboard number."""
+    key = (params.get('set') or '').strip()
+    if key not in RECORD_SETS:
+        raise ValueError('The requested dashboard list does not exist.')
+    kind, label = RECORD_SETS[key]
+    scoped, focus = _scope_querysets(user, params), _parse_focus(params)
+    focused = _apply_focus(scoped, focus)
+    prs, pos, receipts = focused['requisitions'], focused['orders'], focused['receipts']
+    today = timezone.localdate()
+    if kind == 'suppliers':
+        vendors = _report_vendors(scoped, focus, prs, pos)
+        watch = {row['id']: row for row in _supplier_watch(vendors, today)}
+        rows = [
+            {
+                'id': str(vendor.id), 'record': vendor.name,
+                'title': '; '.join(watch[str(vendor.id)]['issues']) if str(vendor.id) in watch else 'No missing data or compliance issue',
+                'supplier': None, 'project': None, 'status': vendor.get_status_display(), 'date': None,
+                'currency': None, 'value': None, 'href': f'/procurement/vendors?vendor={vendor.id}',
+            }
+            for vendor in sorted(vendors, key=lambda item: item.name.lower())
+            if key == 'suppliers' or str(vendor.id) in watch
+        ]
+        ids = [row['id'] for row in rows]
+        rows = rows[:RECORD_LIMIT]
+    else:
+        queryset = _document_sets(prs, pos, receipts, today)[key]
+        queryset = queryset.order_by({'requisitions': '-created_at', 'orders': '-po_date', 'receipts': 'receipt_date'}[kind], 'pk')
+        ids = [str(pk) for pk in queryset.values_list('pk', flat=True)]
+        serialize = {'requisitions': _requisition_row, 'orders': _order_row, 'receipts': _receipt_row}[kind]
+        rows = [serialize(item) for item in queryset[:RECORD_LIMIT]]
+    return {
+        'set': key, 'kind': kind, 'label': label, 'count': len(ids), 'ids': ids,
+        'results': rows, 'truncated': len(ids) > len(rows), 'scope': scoped['scope'], 'focus': focus,
+    }
+
+
+def build_dashboard(user, params, access=None):
+    unfocused = _scope_querysets(user, params)
+    focus = _parse_focus(params)
+    scoped = _apply_focus(unfocused, focus)
     prs, pos, receipts = scoped['requisitions'], scoped['orders'], scoped['receipts']
     invoices, paid_invoices = scoped['invoices'], scoped['paid_invoices']
     today = timezone.localdate()
-    approved_prs = prs.filter(status__in=['approved', 'converted'])
-    commitments = pos.exclude(status__in=['draft', 'cancelled'])
-    actions = _actions(user, prs, pos, receipts, invoices, today)
+    sets = _document_sets(prs, pos, receipts, today)
+    approved_prs, commitments = sets['approved_requisitions'], sets['issued_orders']
+    actions, action_counts = _grouped_actions(_actions(user, prs, pos, receipts, invoices, today), today, access)
     verified_invoices = invoices.filter(match_status='verified').exclude(procurement_status='rejected')
     invoice_values = _money_rows(verified_invoices, 'total_amount')
     paid_values = _money_rows(paid_invoices, 'paid_amount')
     commitment_values = _money_rows(commitments, 'total_amount')
     commitment_aed = _to_aed(commitment_values)
     approved_values = _requisition_value_rows(approved_prs)
-    related_vendor_ids = set(pos.values_list('vendor_id', flat=True)) | set(prs.values_list('vendor_id', flat=True))
-    supplier_queryset = (
-        Vendor.objects.all()
-        if not related_vendor_ids and scoped['scope']['type'] == 'portfolio'
-        else Vendor.objects.filter(id__in=related_vendor_ids)
-    )
-    suppliers = list(supplier_queryset)
+    suppliers = _report_vendors(unfocused, focus, prs, pos)
     supplier_watch = _supplier_watch(suppliers, today)
-    supplier_spend = _supplier_spend(commitments)
-    total_aed = _decimal(commitment_aed['amount'])
+    # A chart keeps its other bars visible when one of them is selected.
+    supplier_orders = _commitments(_apply_focus(unfocused, focus, without='supplier')['orders'])
+    supplier_spend = _supplier_spend(supplier_orders)
+    supplier_total = _to_aed(_money_rows(supplier_orders, 'total_amount')) if focus['supplier'] else commitment_aed
+    total_aed = _decimal(supplier_total['amount'])
     supplier_spend_aed = {
         'currency': REPORTING_CURRENCY,
-        'conversion_complete': commitment_aed['conversion_complete'],
-        'missing_currencies': commitment_aed['missing_currencies'],
+        'conversion_complete': supplier_total['conversion_complete'],
+        'missing_currencies': supplier_total['missing_currencies'],
         'suppliers': [
             {**supplier, 'percent': round(float(_decimal(supplier['amount']) / total_aed * 100), 1) if total_aed else None}
             for supplier in supplier_spend[0]['suppliers']
-        ] if commitment_aed['conversion_complete'] else [],
+        ] if supplier_total['conversion_complete'] else [],
     }
 
     project_links = {
@@ -604,16 +846,16 @@ def build_dashboard(user, params):
         'realized_savings': None,
         'counts': {
             'requisitions': prs.count(),
-            'pending_approvals': prs.filter(status__in=['submitted', 'in_review']).count(),
+            'pending_approvals': sets['pending_approvals'].count(),
             'purchase_orders': pos.count(),
             'open_purchase_orders': pos.exclude(status__in=['completed', 'cancelled']).count(),
-            'pending_inspections': receipts.filter(status='pending').count(),
+            'pending_inspections': sets['pending_inspections'].count(),
             'invoice_match_exceptions': invoices.filter(match_status='exception').count(),
-            'overdue_deliveries': commitments.filter(expected_delivery__lt=today).exclude(status='completed').count(),
-            'my_actions': sum(1 for row in actions if row.get('owner') == 'You'),
+            'overdue_deliveries': sets['overdue_orders'].count(),
+            'my_actions': action_counts['mine'],
             'all_exceptions': len(actions),
             'active_suppliers': Vendor.objects.filter(status='active').count(),
-            'draft_purchase_orders': pos.filter(status='draft').count(),
+            'draft_purchase_orders': sets['draft_orders'].count(),
             'supplier_watch': len(supplier_watch),
         },
         'cycle_time': _cycle_metrics(prs, pos, receipts),
@@ -624,15 +866,20 @@ def build_dashboard(user, params):
         'generated_at': timezone.now().isoformat(),
         'as_of_date': today.isoformat(),
         'scope': scoped['scope'],
+        'focus': focus,
         'terminology': TERMINOLOGY,
         'metrics': metrics,
-        'actions': actions,
+        'actions': actions[:ACTION_LIMIT],
+        'action_counts': action_counts,
         'supplier_spend': supplier_spend,
         'supplier_spend_aed': supplier_spend_aed,
-        'spend_trend': _spend_trend(commitments, scoped['period_start'], scoped['period_end'], today),
-        'purchase_order_status': _order_status(pos),
+        'spend_trend': _spend_trend(
+            _commitments(_apply_focus(unfocused, focus, without='month')['orders']),
+            scoped['period_start'], scoped['period_end'], today,
+        ),
+        'purchase_order_status': _order_status(_apply_focus(unfocused, focus, without='po_status')['orders']),
         'supplier_readiness': _supplier_readiness(suppliers, supplier_watch),
-        'purchasing_flow': _purchasing_flow(prs, approved_prs, pos, commitments, receipts),
+        'purchasing_flow': _purchasing_flow(sets, receipts),
         'recent_decisions': _recent_decisions(prs, pos),
         'supplier_watch': supplier_watch[:20],
         'data_quality': {
@@ -657,7 +904,7 @@ def create_snapshot(user, params):
     scope = payload['scope']
     snapshot = ProcurementReportingSnapshot.objects.create(
         definition_version=DEFINITION_VERSION,
-        scope=scope,
+        scope={**scope, 'focus': payload['focus']} if any(payload['focus'].values()) else scope,
         period_start=scope['period_start'],
         period_end=scope['period_end'],
         reporting_currency=REPORTING_CURRENCY,

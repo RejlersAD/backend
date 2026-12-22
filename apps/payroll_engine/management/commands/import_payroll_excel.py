@@ -12,7 +12,9 @@ python manage.py import_payroll_excel /tmp/payroll.xlsx --year 2026 --month 4 --
 python manage.py import_payroll_excel /tmp/adjustments.xlsx --year 2026 --month 4 --mode adjustments
 """
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 
+from apps.payroll_engine.models import PayrollRun
 from apps.payroll_engine.services import excel_import, run_generator
 
 
@@ -39,22 +41,27 @@ class Command(BaseCommand):
 
         if mode == 'master':
             summary = excel_import.import_master_roster(path)
-        elif mode == 'adjustments':
-            summary = excel_import.import_adjustments(path, year, month)
-        elif mode == 'full':
-            summary = excel_import.import_full_payroll(path, year, month)
+        elif mode in ('adjustments', 'full'):
+            run_exists = PayrollRun.objects.filter(year=year, month=month).exists()
             try:
-                run = run_generator.generate_monthly_run(
-                    year, month, overwrite=opts['regenerate'],
-                    note=f'Imported from {path}',
-                )
-            except run_generator.GenerationError as exc:
-                self.stdout.write(self.style.WARNING(
-                    f'Import OK but run generation failed: {exc}. Pass --regenerate to overwrite.'
-                ))
-            else:
+                # One transaction: a failed build leaves salaries and items unchanged.
+                with transaction.atomic():
+                    if mode == 'full':
+                        summary = excel_import.import_full_payroll(path, year, month)
+                    else:
+                        summary = excel_import.import_adjustments(path, year, month)
+                    run = None
+                    if mode == 'full' or run_exists:
+                        run = run_generator.generate_monthly_run(
+                            year, month, overwrite=opts['regenerate'] or mode == 'adjustments',
+                            note=f'Imported from {path}' if mode == 'full' else '',
+                        )
+            except (run_generator.GenerationError, excel_import.PayrollIdentityConflict,
+                    excel_import.PayrollImportConflict) as exc:
+                raise CommandError(f'Nothing was imported: {exc}')
+            if run:
                 self.stdout.write(self.style.SUCCESS(
-                    f'PayrollRun {run.cycle_code} created — '
+                    f'PayrollRun {run.cycle_code} built: '
                     f'{run.employee_count} employees, net total {run.total_net}.'
                 ))
         else:

@@ -15,7 +15,7 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from apps.rbac.utils import create_audit_log
 from ..models import PurchaseOrder
 from .document_filenames import build_procurement_pdf_filename
-from .purchase_order_content import purchase_order_content_fingerprint
+from .purchase_order_content import purchase_order_content_fingerprint, vendor_issue
 from .purchase_order_exports import build_purchase_order_pdf
 from .purchase_order_lifecycle import (
     lock_purchase_order,
@@ -144,6 +144,9 @@ def _reserve_transmission(order_id, actor, payload):
         return order, existing, True
 
     _validate_order(order)
+    supplier_issue = vendor_issue(order.vendor)
+    if supplier_issue:
+        raise ValidationError({'vendor': supplier_issue})
     _require_fresh(payload.get('expected_updated_at'), order.updated_at)
     accepted = next((
         row for row in attempts

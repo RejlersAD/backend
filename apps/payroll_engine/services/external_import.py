@@ -144,7 +144,7 @@ def apply_external_file(
 
     # ── Parse workbook ────────────────────────────────────────────────────────
     try:
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)  # read_only re-parses the sheet for every cell
         ws = wb.active
     except Exception as exc:
         raise ValueError(f'Cannot open file: {exc}') from exc
@@ -155,6 +155,13 @@ def apply_external_file(
             f'Could not detect required column headers in {original_filename}. '
             f'Expected: {list(profile.get("field_aliases", {}).keys())}'
         )
+
+    # The comparison adds every paid-leave column together. Only the first one listed
+    # (annual vacation) belongs in the payslip's annual leave.
+    leave_aliases = profile.get('field_aliases', {}).get('leave_days') or []
+    if leave_aliases:
+        col_map = {col: field for col, field in col_map.items()
+                   if field != 'leave_days' or _norm(ws.cell(header_row, col).value) == _norm(leave_aliases[0])}
 
     # ── Build payslip lookup by employee_no ───────────────────────────────────
     payslip_lookup: dict[str, Payslip] = {}
@@ -171,11 +178,21 @@ def apply_external_file(
     compose_cfg = profile.get('compose', {})
     compose_full_name = compose_cfg.get('full_name', {})
 
-    # Also build name → payslip lookup as fallback
-    name_to_payslip: dict[str, Payslip] = {
-        (s.employee.full_name or '').strip().lower(): s
-        for s in payslip_lookup.values()
-    }
+    header_cols = {_norm(ws.cell(header_row, col).value): col for col in range(1, ws.max_column + 1)}
+    name_cols = [header_cols[_norm(part)] for part in compose_full_name.get('parts') or []
+                 if _norm(part) in header_cols]
+
+    # Also build name → payslip lookup as fallback. A name shared by two people
+    # is left out, so a salary can never land on the wrong payslip.
+    name_to_payslip: dict[str, Payslip] = {}
+    shared_names: set[str] = set()
+    for slip in payslip_lookup.values():
+        name = _norm(slip.employee.full_name)
+        if name in name_to_payslip:
+            shared_names.add(name)
+        name_to_payslip[name] = slip
+    for name in shared_names:
+        del name_to_payslip[name]
 
     # ── Iterate data rows ─────────────────────────────────────────────────────
     rows_matched  = 0
@@ -198,18 +215,9 @@ def apply_external_file(
 
         # Compose full_name if available (Sympa)
         full_name_val = None
-        if compose_full_name.get('parts'):
-            parts: list[str] = []
-            for part_label in compose_full_name['parts']:
-                for col, field in col_map.items():
-                    if field == f'__compose_{part_label}' or \
-                       _norm(ws.cell(header_row, col).value) == _norm(part_label):
-                        v = str(row.get(col) or '').strip()
-                        if v:
-                            parts.append(v)
-                        break
-            if parts:
-                full_name_val = compose_full_name.get('separator', ' ').join(parts).lower()
+        if name_cols:
+            parts = [str(ws.cell(row_idx, col).value or '').strip() for col in name_cols]
+            full_name_val = _norm(compose_full_name.get('separator', ' ').join(p for p in parts if p)) or None
 
         # Find payslip
         slip: Optional[Payslip] = None

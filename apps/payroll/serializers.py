@@ -168,12 +168,39 @@ class EmployeeLeaveRecordSerializer(serializers.ModelSerializer):
     def get_leave_type_name(self, obj):
         return 'Annual Leave'
 
+    def validate_carryforward(self, value):
+        from .services.leave_accrual import MAX_CARRYFORWARD_DAYS, carryforward_exceeds_limit
+        if self.instance and carryforward_exceeds_limit(value, self.instance.year):
+            raise serializers.ValidationError(
+                f'Carry forward into {self.instance.year} cannot exceed {MAX_CARRYFORWARD_DAYS} days.')
+        return value
+
+    def to_representation(self, obj):
+        """Show approved leave in its month, so the months add up to the totals."""
+        from decimal import Decimal
+        from .services.leave_accrual import compute_running_balance
+        from .services.leave_sync import posted_leave_by_month
+        data = super().to_representation(obj)
+        posted = posted_leave_by_month([obj]).get(obj.pk)
+        if not posted:
+            return data
+        rows = [{'month': row.month, 'earned': row.earned, 'encashed': row.encashed,
+                 'taken': row.taken + posted.get(row.month, Decimal('0'))} for row in obj.monthly_breakdown.all()]
+        taken = {row['month']: row['taken'] for row in rows}
+        balances = compute_running_balance(obj.carryforward, rows)
+        for row in data['monthly_breakdown']:
+            row['taken'] = f"{taken[row['month']]:.4f}"
+            row['balance'] = f"{balances[row['month']]:.4f}"
+        return data
+
 
 class EmployeeLeaveRecordListSerializer(serializers.ModelSerializer):
     """Lightweight serializer for list view (no monthly breakdown)."""
     branch_display  = serializers.CharField(source='get_branch_display', read_only=True)
     # See EmployeeLeaveRecordSerializer above — no leave_type FK on this model.
     leave_type_name = serializers.SerializerMethodField()
+    # January..December annual leave taken: workbook history plus approvals.
+    taken_by_month  = serializers.SerializerMethodField()
 
     class Meta:
         model  = EmployeeLeaveRecord
@@ -182,12 +209,17 @@ class EmployeeLeaveRecordListSerializer(serializers.ModelSerializer):
             'job_title', 'joining_date', 'annual_entitlement', 'year',
             'branch', 'branch_display', 'leave_type_name',
             'total_earned', 'total_taken', 'total_encashed', 'leave_balance',
-            'carryforward', 'imported_at',
+            'carryforward', 'imported_at', 'taken_by_month',
         ]
         read_only_fields = ['id', 'imported_at']
 
     def get_leave_type_name(self, obj):
         return 'Annual Leave'
+
+    def get_taken_by_month(self, obj):
+        posted = self.context.get('posted_leave', {}).get(obj.pk, {})
+        stored = {row.month: row.taken for row in obj.monthly_breakdown.all()}
+        return [float(stored.get(month, 0) + posted.get(month, 0)) for month in range(1, 13)]
 
 
 # ────────────────────────────────────────────────────────────────────────────────

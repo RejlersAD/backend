@@ -117,9 +117,18 @@ class RequisitionRevisionAPITests(TestCase):
         pr.refresh_from_db()
         self.assertEqual(len(pr.price_remarks_data[HISTORY_KEY]), 1)
 
-    def test_nonissuer_reader_and_explicitly_denied_superadmin_cannot_reopen(self):
+    def test_colleague_with_update_role_may_reopen_and_is_recorded(self):
         pr = self.reject_pr()
         UserRole.objects.create(user_profile=self.engineer.rbac_profile, role=self.editor_role)
+        self.client.force_authenticate(self.engineer)
+        self.assertTrue(self.client.get(f'{fixtures.BASE}{pr.pk}/').data['can_reopen'])
+        self.assertEqual(self.reopen(pr).status_code, 200)
+        pr.refresh_from_db()
+        self.assertEqual(pr.issued_by_id, self.issuer.pk)
+        self.assertEqual(pr.price_remarks_data[HISTORY_KEY][0]['reopened_by_id'], str(self.engineer.pk))
+
+    def test_nonissuer_reader_and_explicitly_denied_superadmin_cannot_reopen(self):
+        pr = self.reject_pr()
         self.client.force_authenticate(self.engineer)
         self.assertFalse(self.client.get(f'{fixtures.BASE}{pr.pk}/').data['can_reopen'])
         self.assertEqual(self.reopen(pr).status_code, 403)

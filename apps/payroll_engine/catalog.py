@@ -52,6 +52,26 @@ PAYMENT_MODES: List[Dict] = [
 ]
 DEFAULT_PAYMENT_MODE = 'WPS'
 
+# The one payment file each method belongs to. Cash and cheque are in no file.
+PAYMENT_FILE_BY_MODE: Dict[str, str] = {
+    'WPS': 'wps', 'WPS-RSI': 'wps',
+    'BANK_TRANSFER': 'bank', 'BANK_TRANSFER_RSI': 'bank',
+}
+
+
+def payment_mode_code(raw) -> str:
+    """The known code for a stored method, or '' if it is not one.
+
+    Employee records default to lower-case 'bank_transfer', so case is ignored.
+    """
+    code = str(raw or '').strip().upper()
+    return code if any(mode['code'] == code for mode in PAYMENT_MODES) else ''
+
+
+def payment_file_for(raw) -> str:
+    """'wps', 'bank', or '' for methods that are in no file."""
+    return PAYMENT_FILE_BY_MODE.get(payment_mode_code(raw), '')
+
 
 # ── Fixed earning columns (stored directly on Payslip) ──────────────
 # These are the 4 standard earnings every payslip has, modelled as
@@ -332,13 +352,15 @@ def normalise_payment_mode(raw) -> str:
     """Map any Excel string to a known code. Defaults to DEFAULT_PAYMENT_MODE."""
     if not raw:
         return DEFAULT_PAYMENT_MODE
-    s = str(raw).strip().upper().replace(' ', '').replace('–', '-').replace('—', '-')
+    s = str(raw).strip().upper().replace(' ', '').replace('–', '-').replace('—', '-').replace('_', '-')
     aliases = {
         'WPS': 'WPS',
         'WPS-RSI': 'WPS-RSI',
         'WPSRSI': 'WPS-RSI',
         'BANKTRANSFER': 'BANK_TRANSFER',
+        'BANK-TRANSFER': 'BANK_TRANSFER',        # the stored code, as downloaded
         'BANKTRANSFER-RSI': 'BANK_TRANSFER_RSI',
+        'BANK-TRANSFER-RSI': 'BANK_TRANSFER_RSI',
         'CHQ': 'CHEQUE',
         'CHEQUE': 'CHEQUE',
         'CASH': 'CASH',

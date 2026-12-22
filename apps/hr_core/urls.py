@@ -1,11 +1,16 @@
-from django.urls import include, path
+from django.urls import include, path, re_path
 from rest_framework.routers import DefaultRouter
+from .help_desk import (
+    HelpDeskAccessView, HelpDeskDetailView, HelpDeskListView, HelpDeskPassView,
+    HelpDeskReplyView, HelpDeskReportFileView, HelpDeskReportView, HelpDeskResolveView, HelpDeskSummaryView,
+)
 from .recruitment import RecruitmentCandidateViewSet, RecruitmentOpeningViewSet
 from .recruitment_forms import RecruitmentInvitationsView, RecruitmentInvitationCommandView, RecruitmentFormReviewView, RecruitmentFormExportView, RecruitmentFormSchemaView
 from .recruitment_sync import RecruitmentPositionSyncView
 from .recruitment_public_links import RecruitmentApplicationLinksView, RecruitmentApplicationLinkRevokeView
 from .recruitment_cv import RecruitmentAttachmentView, RecruitmentCandidatePhotoView
 
+from .assigned_approvals import AssignedApprovalsView
 from .views import (
     ContinuousFeedbackViewSet,
     DevelopmentActionViewSet,
@@ -74,6 +79,16 @@ router.register(r'privacy-requests', HRPrivacyRequestViewSet, basename='hr-priva
 router.register(r'retention-policies', HRRetentionPolicyViewSet, basename='hr-retention-policy')
 
 urlpatterns = [
+    path('help-desk/', HelpDeskListView.as_view(), name='hr-help-desk'),
+    path('help-desk/access/', HelpDeskAccessView.as_view(), name='hr-help-desk-access'),
+    path('help-desk/summary/', HelpDeskSummaryView.as_view(), name='hr-help-desk-summary'),
+    path('help-desk/report/', HelpDeskReportView.as_view(), name='hr-help-desk-report'),
+    re_path(r'^help-desk/report/(?P<extension>pdf|xlsx)/$', HelpDeskReportFileView.as_view(), name='hr-help-desk-report-file'),
+    path('help-desk/<int:pk>/', HelpDeskDetailView.as_view(), name='hr-help-desk-detail'),
+    path('help-desk/<int:pk>/reply/', HelpDeskReplyView.as_view(), name='hr-help-desk-reply'),
+    path('help-desk/<int:pk>/resolve/', HelpDeskResolveView.as_view(), name='hr-help-desk-resolve'),
+    path('help-desk/<int:pk>/pass/', HelpDeskPassView.as_view(), name='hr-help-desk-pass'),
+    path('assigned-approvals/', AssignedApprovalsView.as_view({'get': 'list'}), name='hr-assigned-approvals'),
     path('recruitment-position-sync/', RecruitmentPositionSyncView.as_view()),
     path('recruitment-application-links/', RecruitmentApplicationLinksView.as_view()),
     path('recruitment-application-links/<int:pk>/revoke/', RecruitmentApplicationLinkRevokeView.as_view()),

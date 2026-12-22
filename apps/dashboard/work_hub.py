@@ -115,7 +115,10 @@ def _leave(user, year):
                     description='Recorded annual ledger balance for the selected year, not a selected-month projection. No accrual or ledger synchronization runs on this read.')
 
     def build():
-        code = _self_code(user)
+        # The ledger carries the employee master's code; the profile may hold another number.
+        from apps.payroll.services.leave_workforce_sync import own_leave_code
+        linked = _model('hr_core', 'EmployeeMaster').objects.filter(user=user).exists()
+        code = own_leave_code(user) if linked else _self_code(user)
         if not code:
             raise SourceUnavailable('A unique employee code must be linked to your profile before your leave balance can be shown.')
         Ledger = _model('payroll', 'EmployeeLeaveRecord')

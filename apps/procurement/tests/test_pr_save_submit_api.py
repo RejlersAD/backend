@@ -16,7 +16,7 @@ from apps.notifications.models import Notification
 from apps.procurement.models import PurchaseRequisition
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService
 from apps.procurement.views import PurchaseRequisitionViewSet
-from apps.rbac.models import Module, Permission, Role, RoleModule, RolePermission, UserRole
+from apps.rbac.models import AuditLog, Module, Permission, Role, RoleModule, RolePermission, UserPermissionOverride, UserRole
 from apps.rbac.module_actions import ensure_module_actions
 from apps.rbac.route_guard import secure_module_endpoints
 
@@ -182,15 +182,46 @@ class PurchaseRequisitionSaveSubmitAPITests(TestCase):
         self.assertEqual(pr.approval_workflow_config, original)
         self.assert_no_new_notifications()
 
-    def test_other_editor_cannot_explicitly_submit_issuers_draft(self):
+    def test_colleague_with_update_role_submits_issuers_draft_and_is_audited(self):
         pr = self.save_new()
         UserRole.objects.create(user_profile=self.engineer.rbac_profile, role=self.editor_role)
         self.client.force_authenticate(self.engineer)
         response = self.request('post', pr, action='submit/')
-        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.status_code, 200, response.data)
+        pr.refresh_from_db()
+        self.assertEqual(pr.status, 'submitted')
+        self.assertEqual(pr.issued_by_id, self.issuer.pk)
+        audit = AuditLog.objects.get(resource_id=str(pr.pk), metadata__command='submit_requisition')
+        self.assertEqual(audit.user, self.engineer)
+        self.assertEqual(audit.metadata['submitted_for_issuer_id'], str(self.issuer.pk))
+
+    def test_colleague_without_update_or_with_explicit_denial_cannot_submit(self):
+        pr = self.save_new()
+        self.client.force_authenticate(self.engineer)
+        self.assertEqual(self.request('post', pr, action='submit/').status_code, 403)
+        UserRole.objects.create(user_profile=self.engineer.rbac_profile, role=self.editor_role)
+        for permission in Permission.objects.filter(module__code='procurement_requisitions', action='update'):
+            UserPermissionOverride.objects.update_or_create(
+                user_profile=self.engineer.rbac_profile, permission=permission, defaults={'allowed': False})
+        cache.clear()
+        self.client.force_authenticate(get_user_model().objects.get(pk=self.engineer.pk))
+        self.assertEqual(self.request('post', pr, action='submit/').status_code, 403)
         pr.refresh_from_db()
         self.assertEqual(pr.status, 'draft')
         self.assert_no_new_notifications()
+
+    def test_colleague_with_full_role_still_cannot_delete_or_cancel(self):
+        pr = self.save_new()
+        for permission in Permission.objects.filter(module__code='procurement_requisitions', action='delete'):
+            RolePermission.objects.create(role=self.editor_role, permission=permission)
+        UserRole.objects.create(user_profile=self.engineer.rbac_profile, role=self.editor_role)
+        cache.clear()
+        self.client.force_authenticate(self.engineer)
+        self.assertEqual(self.request('delete', pr).status_code, 403)
+        self.assertEqual(self.request(
+            'post', pr, {'reason': 'A valid cancellation reason.'}, action='cancel/').status_code, 403)
+        pr.refresh_from_db()
+        self.assertEqual(pr.status, 'draft')
 
     def test_new_and_saved_unconfirmed_pr_prices_need_no_vat_choice_or_approval_notice(self):
         pr = self.save_new()
@@ -343,14 +374,14 @@ class PurchaseRequisitionSaveSubmitAPITests(TestCase):
                         self.assertEqual(pr.updated_at, timestamp)
         self.assert_no_new_notifications()
 
-    def test_stale_token_does_not_bypass_submission_issuer_check(self):
+    def test_colleague_cannot_submit_over_a_newer_save(self):
         pr = self.save_new()
         token = pr.updated_at.isoformat()
         pr.save()
         UserRole.objects.create(user_profile=self.engineer.rbac_profile, role=self.editor_role)
         self.client.force_authenticate(self.engineer)
         response = self.request('post', pr, {'expected_updated_at': token}, action='submit/')
-        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(response.status_code, 409, response.data)
         self.assert_no_new_notifications()
 
     def test_creation_rejects_a_precondition_for_a_nonexistent_record(self):

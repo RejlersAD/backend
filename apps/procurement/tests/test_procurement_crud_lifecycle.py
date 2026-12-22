@@ -327,12 +327,17 @@ class ProcurementCRUDLifecycleTests(TestCase):
         self.pr.refresh_from_db()
         self.assertEqual(self.pr.vendor_selection_reason, 'Historical vendor recommendation')
 
-    def test_native_pr_attachment_respects_same_owner_rule_as_edit(self):
+    def test_native_pr_attachment_respects_same_update_rule_as_edit(self):
         other = get_user_model().objects.create_user('other-issuer')
         self.pr.issued_by = other
         self.pr.save(update_fields=['issued_by'])
-        response = self.client.post(f'{BASE}requisitions/{self.pr.pk}/upload_attachment/', {}, format='multipart')
-        self.assertEqual(response.status_code, 403)
+        url = f'{BASE}requisitions/{self.pr.pk}/upload_attachment/'
+        # A colleague with the update grant passes the guard (no file was sent).
+        self.assertEqual(self.client.post(url, {}, format='multipart').status_code, 400)
+        permission = Permission.objects.get(module__code='procurement_requisitions', action='update')
+        RolePermission.objects.filter(role=self.role, permission=permission).delete()
+        cache.clear()
+        self.assertEqual(self.client.post(url, {}, format='multipart').status_code, 403)
 
     def test_order_form_cannot_supply_cleanup_ownership(self):
         order = self.order()

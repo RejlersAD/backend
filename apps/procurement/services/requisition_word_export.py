@@ -17,6 +17,8 @@ from docx.shared import Mm, Pt, RGBColor
 from .approval_integrity import stage_signature_issue
 from .procurement_vat import CENT, decimal_amount
 from .purchase_order_approval_artwork import approval_image_stream
+from .requisition_budget import budget_with_currency
+from .requisition_rich_text import append_rich_text, is_rich_text, plain_text
 
 
 DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -116,6 +118,17 @@ def _approval_rows(record):
     return rows
 
 
+def applicable_single_source_justification(text, vendors, metadata):
+    """Text to print on the PR, or '' when the request is not single source.
+
+    The form hides this field once several suppliers are shortlisted but keeps
+    the saved text, so an outdated explanation must not reach the document.
+    """
+    metadata = metadata if isinstance(metadata, dict) else {}
+    competitive = isinstance(vendors, list) and len(vendors) > 1 and metadata.get('selection_type') != 'single_source'
+    return '' if competitive else str(text or '').strip()
+
+
 class _CompanyForm:
     """One continuous editable grid, using the existing company PR proportions."""
 
@@ -186,11 +199,15 @@ def _label(cell, label, value):
     return paragraph
 
 
-def _section(cell, label, value):
+def _section(cell, label, value, *, document=None):
     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
     heading = _write(cell, label, bold=True)
     heading.paragraph_format.space_after = Mm(5.5)
-    cell.add_paragraph(_text(value))
+    # 198 mm form width less the cell margins.
+    if document is not None and is_rich_text(value) and append_rich_text(
+            cell, value, document=document, width=Mm(198 - 2 * 2.3).pt):
+        return
+    cell.add_paragraph(_text(plain_text(value) if is_rich_text(value) else value))
 
 
 def _role_label(stage, index, level_one_index, labels):
@@ -253,7 +270,7 @@ def build_purchase_requisition_docx(record):
     project, icv = form.row(form.TWO, 24.5)
     _label(project, 'Project/Department:', record.get('project_department') or record.get('project'))
     _label(icv, 'ICV:', _icv(record, metadata))
-    _section(form.row(height=24.7)[0], '1. Description and Reason for Purchase:', record.get('description_reason'))
+    _section(form.row(height=24.7)[0], '1. Description and Reason for Purchase:', record.get('description_reason'), document=document)
     _label(form.row(height=11.3)[0], '2. Preferred Supplier (if any):',
            record.get('preferred_supplier_if_any') or record.get('supplier_name'))
 
@@ -265,9 +282,8 @@ def build_purchase_requisition_docx(record):
     total = _first(record.get('total_price'), record.get('net_total_excl_vat'))
     items = record.get('items') or metadata.get('price_lines') or []
     items = [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
-    budget = _first(metadata.get('budget_in_aed'), record.get('estimated_budget'))
-    budget_currency = 'AED' if metadata.get('budget_in_aed') not in (None, '') else currency
-    budget_text = f'Budget → {_money(budget, budget_currency)}' if budget is not None else ''
+    budget, budget_currency = budget_with_currency(record.get('estimated_budget'), currency, metadata)
+    budget_text = f'Budget → {_money(budget, budget_currency)}' if budget not in (None, '') else ''
     if not items:
         items = [{'description': record.get('price_description'), 'total': total}]
     for index, item in enumerate(items):
@@ -290,11 +306,16 @@ def build_purchase_requisition_docx(record):
     _label(form.row()[0], 'Negotiation Remarks:', record.get('price_remarks') or metadata.get('negotiation_remarks'))
     _label(form.row()[0], 'PO Reference:', record.get('po_number_reference'))
     recommendation = form.row(height=40.2)[0]
-    _section(recommendation, 'Purchase recommendation', record.get('purchase_recommendation') or record.get('notes'))
+    _section(recommendation, 'Purchase recommendation', record.get('purchase_recommendation') or record.get('notes'), document=document)
     if metadata.get('attachment_reference'):
         reference = recommendation.add_paragraph(_text(metadata['attachment_reference']))
         reference.paragraph_format.space_before = Mm(3)
         reference.runs[0].underline = True
+
+    justification = applicable_single_source_justification(
+        record.get('single_source_justification'), record.get('selected_vendors'), metadata)
+    if justification:
+        _section(form.row(height=18)[0], 'Single source justification', justification)
 
     _write(form.row(height=6.8)[0], 'APPROVALS', bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
     for cell, label in zip(form.row(form.APPROVAL, 6.8), ['', 'Name', 'Signature', 'Status', 'Approval Timestamp']):

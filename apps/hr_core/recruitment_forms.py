@@ -1,6 +1,7 @@
 """Scoped external forms and explicit HR invitation/review commands (HR-REC-02)."""
 import hashlib
 import io
+import logging
 import secrets
 from datetime import timedelta
 from urllib.parse import urlsplit
@@ -20,6 +21,8 @@ from .governance import audit
 from .models import RecruitmentApplicationLink, RecruitmentCandidate, RecruitmentFormInvitation, RecruitmentFormSubmission, RecruitmentOpening
 from .recruitment import RecruitmentHRPermission
 from .recruitment_form_schema import DECLARATION, VERSION, schema_for, validate_form, display_sections
+
+logger = logging.getLogger(__name__)
 
 
 def digest(value):
@@ -176,6 +179,32 @@ class RecruitmentInvitationCommandView(HRFormsView):
         return Response(summary(invitation))
 
 
+def send_correction_link(request, invitation):
+    """Give the candidate a way back to their own form.
+
+    Only a hash of the private link is stored, and a candidate who applied through a shared link
+    may no longer have theirs. A new private link replaces the old one and is emailed to the
+    address on the form; HR also receives it, to share another way if the email fails.
+    """
+    token = secrets.token_urlsafe(32)
+    link = invitation_link(token)
+    invitation.token_hash, invitation.session_hash = digest(token), ''
+    invitation.save(update_fields=['token_hash', 'session_hash', 'updated_at'])
+    if not invitation.recipient:
+        return {'correction_link': link, 'correction_email': 'no_email'}
+    name = invitation.candidate.name if invitation.candidate_id else 'candidate'
+    try:
+        send_email(invitation.recipient, f'Rejlers - please update your {invitation.get_kind_display()}',
+                   f'Hello {name},\n\nHR asked you to correct your {invitation.get_kind_display()}:\n\n'
+                   f'{invitation.correction_note}\n\nOpen your form here:\n{link}\n\n'
+                   f'The link expires on {invitation.expires_at:%d %B %Y}. Please keep it private.\n\nRejlers HR')
+    except Exception:
+        logger.warning('Correction link email failed for form invitation %s', invitation.pk)
+        return {'correction_link': link, 'correction_email': 'failed'}
+    event(request, invitation, 'Correction link emailed to candidate')
+    return {'correction_link': link, 'correction_email': 'sent'}
+
+
 class RecruitmentFormReviewView(HRFormsView):
     business_approval_actions = ('RecruitmentFormReviewView',)
 
@@ -209,8 +238,10 @@ class RecruitmentFormReviewView(HRFormsView):
             return Response({'detail': 'The submission changed. Reload before reviewing.'}, status=409)
         action = request.data.get('action')
         if action == 'verify':
-            if (invitation.opening_id and not invitation.opening.is_open) or (invitation.kind == 'pre_onboarding' and invitation.candidate.interview_outcome != 'suitable'):
-                raise ValidationError({'detail': 'The position or interview outcome is no longer eligible for verification.'})
+            if invitation.opening_id and not invitation.opening.is_open:
+                raise ValidationError({'detail': 'This position is closed, so the form cannot be verified. Reopen the position first.'})
+            if invitation.kind == 'pre_onboarding' and invitation.candidate.interview_outcome != 'suitable':
+                raise ValidationError({'detail': 'Record a "Suitable" interview outcome for this candidate (Edit candidate) before verifying the pre-onboarding form.'})
             invitation.state = 'verified'
             invitation.correction_note = ''
         elif action == 'correction':
@@ -223,6 +254,9 @@ class RecruitmentFormReviewView(HRFormsView):
             raise ValidationError({'action': 'Choose verify or correction.'})
         invitation.save(update_fields=['state', 'correction_note', 'updated_at'])
         event(request, invitation, 'Form verified by HR' if action == 'verify' else 'Form correction requested by HR')
+        # A submitted CV link stays closed (HR sends a new CV link); a pre-onboarding form reopens.
+        if action == 'correction' and invitation.kind == 'pre_onboarding':
+            return Response({**summary(invitation), **send_correction_link(request, invitation)})
         return Response(summary(invitation))
 
 
@@ -292,43 +326,6 @@ class CandidateFormTemplateView(PublicFormView):
         return Response(schema_for(kind))
 
 
-def pre_onboarding_verification(invitation, *, send_code=False, code='', email=None):
-    now = timezone.now()
-    if send_code:
-        if invitation.otp_sent_at and now - invitation.otp_sent_at < timedelta(seconds=60):
-            return Response({'detail': 'Please wait one minute before requesting another code.'}, status=429)
-        from rest_framework.serializers import EmailField
-        try:
-            recipient = EmailField().run_validation(email if email is not None else invitation.recipient)
-        except ValidationError:
-            raise ValidationError({'detail': 'Enter a valid personal email address in the form.'})
-        verification = f'{secrets.randbelow(1000000):06d}'
-        try:
-            send_email(recipient, 'Rejlers - pre-onboarding verification code', f'Your one-time verification code is {verification}. It expires in 10 minutes. Do not share this code.')
-        except Exception:
-            return Response({'detail': 'The verification email could not be sent. Please contact HR.'}, status=502)
-        invitation.recipient = recipient
-        invitation.verified_email = ''
-        invitation.otp_hash = digest(verification)
-        invitation.otp_expires_at = now + timedelta(minutes=10)
-        invitation.otp_sent_at = now
-        invitation.otp_attempts = 0
-        invitation.save(update_fields=['recipient', 'verified_email', 'otp_hash', 'otp_expires_at', 'otp_sent_at', 'otp_attempts', 'updated_at'])
-        return Response({'verification_required': True, 'code_sent': True})
-    if not code:
-        return Response({'verification_required': True})
-    if not isinstance(code, str) or not invitation.otp_hash or not invitation.otp_expires_at or invitation.otp_expires_at <= now or invitation.otp_attempts >= 5:
-        raise PermissionDenied('The verification code is expired or unavailable. Request a new code.')
-    invitation.otp_attempts += 1
-    invitation.save(update_fields=['otp_attempts', 'updated_at'])
-    if not secrets.compare_digest(digest(code), invitation.otp_hash):
-        return Response({'detail': 'Incorrect verification code.'}, status=403)
-    invitation.otp_hash = ''
-    invitation.verified_email = invitation.recipient
-    invitation.save(update_fields=['otp_hash', 'verified_email', 'updated_at'])
-    return None
-
-
 class CandidateFormAccessView(PublicFormView):
     @transaction.atomic
     def post(self, request):
@@ -342,14 +339,11 @@ class CandidateFormAccessView(PublicFormView):
         require_active(invitation)
         if invitation.kind == 'cv' and invitation.submissions.exists():
             return Response({'closed': True, 'kind': 'cv', 'state': 'submitted'})
-        if invitation.kind == 'pre_onboarding' and (invitation.recipient or invitation.candidate_id or not invitation.application_link_id):
-            result = pre_onboarding_verification(invitation, send_code=request.data.get('send_code') is True, code=request.data.get('code', ''))
-            if result is not None:
-                return result
+        # The private link is the only key: no emailed code (HR decision, December 2026).
         session = secrets.token_urlsafe(32)
         invitation.session_hash = digest(session)
         invitation.session_expires_at = min(timezone.now() + timedelta(hours=1), invitation.expires_at)
-        invitation.save(update_fields=['session_hash', 'session_expires_at', 'otp_hash', 'updated_at'])
+        invitation.save(update_fields=['session_hash', 'session_expires_at', 'updated_at'])
         return Response({'session': session})
 
 
@@ -392,19 +386,12 @@ class CandidateFormSessionView(PublicFormView):
             'expires_at': invitation.expires_at, 'location': invitation.opening.location if invitation.opening_id else '', 'public_application': bool(invitation.application_link_id),
             'department': invitation.opening.department if invitation.opening_id else '', 'schema': schema_for(invitation.kind), 'data': draft,
             'revision': invitation.draft_revision, 'state': invitation.state, 'correction_note': invitation.correction_note,
-            'verified_email': invitation.verified_email, 'version': invitation.submissions.count(), 'attachments': [attachment_summary(item) for item in latest_attachments(invitation)]})
+            'version': invitation.submissions.count(), 'attachments': [attachment_summary(item) for item in latest_attachments(invitation)]})
 
     @transaction.atomic
     def post(self, request):
         invitation = session_invitation(request)
         action = request.data.get('action')
-        if action in ('send_code', 'verify_email'):
-            if invitation.kind != 'pre_onboarding' or invitation.state in ('submitted', 'verified'):
-                raise ValidationError({'detail': 'Email confirmation is available on an editable pre-onboarding form.'})
-            if action == 'verify_email' and str(request.data.get('email', '')).strip().casefold() != invitation.recipient.casefold():
-                raise ValidationError({'detail': 'Your email changed. Request a new verification code.'})
-            result = pre_onboarding_verification(invitation, send_code=action == 'send_code', code=request.data.get('code', ''), email=request.data.get('email'))
-            return result if result is not None else Response({'verified_email': invitation.verified_email, 'email_verified': True})
         if action not in ('save', 'submit'):
             raise ValidationError({'action': 'Choose save or submit.'})
         if invitation.state in ('submitted', 'verified'):
@@ -412,10 +399,6 @@ class CandidateFormSessionView(PublicFormView):
         if request.data.get('revision') != invitation.draft_revision:
             return Response({'detail': 'This draft changed in another session. Reload before saving.'}, status=409)
         data = validate_form(invitation.kind, request.data.get('data'), final=action == 'submit')
-        if action == 'submit' and invitation.kind == 'pre_onboarding':
-            email = data['contact']['email']
-            if not invitation.verified_email or email.casefold() != invitation.verified_email.casefold():
-                raise ValidationError({'detail': 'Confirm your personal email address before submitting the form.', 'verification_required': True})
         from .recruitment_cv import latest_attachments
         attachments = latest_attachments(invitation)
         if action == 'submit' and invitation.kind == 'cv' and not any(item.kind == 'photo' for item in attachments):
@@ -428,8 +411,6 @@ class CandidateFormSessionView(PublicFormView):
                 identity, contact = data['identity'], data['contact']
                 name = f"{identity['first_name']} {identity['family_name']}".strip()
                 email, mobile, nationality = contact['email'], contact['phone'], identity['nationality']
-                if email.casefold() != invitation.recipient.casefold():
-                    raise ValidationError({'detail': 'Use the email address verified for this application.'})
             if len(name) > 200 or len(email) > 254 or len(nationality) > 100:
                 raise ValidationError({'detail': 'Candidate name, email or nationality exceeds the supported length.'})
             # A shared link never merges or exposes an existing person's record.

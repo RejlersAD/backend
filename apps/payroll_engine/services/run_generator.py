@@ -26,6 +26,7 @@ from ..models import (
 )
 from .attendance import compute_monthly_hours
 from .calculator import recompute_payslip_totals, recompute_run_totals
+from .pay_items import hand_entered_lines, line_source, release_adjustments
 
 
 class GenerationError(Exception):
@@ -108,24 +109,28 @@ def generate_monthly_run(
 
     Args:
         working_days: Total working days for this month (HR-supplied).
-                      Defaults to catalog.DEFAULT_WORKING_DAYS_PER_MONTH (22).
+                      When omitted, a rebuild keeps the run's value and a new run
+                      uses catalog.DEFAULT_WORKING_DAYS_PER_MONTH (22).
         attendance_snapshot: Payroll-ready attendance facts from
             ``services.attendance.get_attendance_summary()``.
 
     If a run for the period already exists:
       - ``overwrite=False`` (default) → raises GenerationError
-      - ``overwrite=True`` AND the existing run is Draft → wipes & re-runs
+      - ``overwrite=True`` AND the existing run is Draft → refreshes each
+        payslip from the employee record, leave and attendance. Bonuses,
+        deductions and manual lines already on the payslip are kept.
       - ``overwrite=True`` AND the existing run is NOT Draft → raises
     """
     from ..catalog import DEFAULT_WORKING_DAYS_PER_MONTH
     _validate_unique_active_identities()
-    effective_working_days = int(working_days) if working_days is not None else DEFAULT_WORKING_DAYS_PER_MONTH
 
-    if PayrollAdjustment.objects.filter(target_year=year, target_month=month, status=AdjustmentStatus.PENDING).exists():
-        from .adjustment_period import require_current_or_future
-        require_current_or_future(year, month)
-
-    existing = PayrollRun.objects.filter(year=year, month=month).first()
+    # Adjustments are checked for a past month when they are created. Here they must
+    # be paid, even when last month's payroll is generated after the month has ended.
+    existing = PayrollRun.objects.select_for_update().filter(year=year, month=month).first()
+    if working_days is not None:
+        effective_working_days = int(working_days)
+    else:
+        effective_working_days = existing.working_days_in_month if existing else DEFAULT_WORKING_DAYS_PER_MONTH
     if existing:
         if not overwrite:
             raise GenerationError(
@@ -136,10 +141,6 @@ def generate_monthly_run(
             raise GenerationError(
                 f"Cannot overwrite a {existing.status} run. Revert to Draft first."
             )
-        PayrollAdjustment.objects.filter(applied_to__run=existing, ot_conversion__isnull=False).update(
-            status=AdjustmentStatus.PENDING, applied_to=None, applied_at=None)
-        # Wipe slips so we can regenerate
-        existing.payslips.all().delete()
         run = existing
         run.notes = note or run.notes
         run.working_days_in_month = effective_working_days
@@ -223,6 +224,22 @@ def generate_monthly_run(
         PayrollEmployee.objects.filter(is_active=True, employee_id__isnull=False)
     ).order_by('full_name')
 
+    # Rebuilding updates payslips in place, so their lines and change history survive.
+    current_slips = {}
+    if existing:
+        leaving = existing.payslips.exclude(employee_id__in=[emp.pk for emp in employees])
+        blocked = sorted(set(hand_entered_lines(payslip__in=leaving).values_list(
+            'payslip__employee__employee_number', flat=True)))
+        if blocked:
+            raise GenerationError(
+                'These employees are no longer in payroll but have lines entered by hand on this '
+                f"draft: {', '.join(blocked)}. Remove those lines, or make the employees active "
+                'again, then rebuild.'
+            )
+        release_adjustments(leaving)
+        leaving.delete()
+        current_slips = {slip.employee_id: slip for slip in existing.payslips.all()}
+
     # Pull live "Total Hours" from the biometric Time Sheet Summary.
     # Keyed by employee_code which matches PayrollEmployee.employee_no.
     hours_map = compute_monthly_hours(year, month) if HOURS_FROM_TIMESHEET else {}
@@ -249,7 +266,7 @@ def generate_monthly_run(
         target_year=year,
         target_month=month,
         status=AdjustmentStatus.PENDING,
-    ).select_related('employee')
+    ).select_related('employee', 'ot_conversion')
     for adj in pending:
         adj_map.setdefault(adj.employee_id, []).append(adj)
 
@@ -274,9 +291,11 @@ def generate_monthly_run(
         _ot = Decimal(str(_snap.get('ot_hours') or '0.00'))
         _att_status = _snap.get('attendance_status') or 'missing'
 
-        slip = Payslip(
-            run=run,
-            employee_id=emp.pk,
+        slip = current_slips.get(emp.pk)
+        is_new = slip is None
+        if is_new:
+            slip = Payslip(run=run, employee_id=emp.pk)
+        for field, value in dict(
             hours=resolved_hours,
             basic=emp.basic,
             housing=emp.housing,
@@ -297,11 +316,12 @@ def generate_monthly_run(
             # Seed public holiday days from the run-level count; HR can override per payslip
             public_holiday_days=_D(str(run.public_holidays_in_month)),
             status=Status.DRAFT,
-        )
+        ).items():
+            setattr(slip, field, value)
         slip.save()
 
         # Carry-forward line items from prior period
-        if emp.pk in carry_map:
+        if is_new and emp.pk in carry_map:
             for src in carry_map[emp.pk]:
                 PayslipLineItem.objects.create(
                     payslip=slip,
@@ -322,7 +342,7 @@ def generate_monthly_run(
                 label=adj.label,
                 description=adj.description,
                 amount=adj.amount,
-                source=LineItemSource.ADJUSTMENT,
+                source=line_source(adj),
             )
             adj.status = AdjustmentStatus.APPLIED
             adj.applied_to = slip

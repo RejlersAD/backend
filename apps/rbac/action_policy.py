@@ -152,6 +152,8 @@ SELF_SERVICE_ACTIONS = {
     # own payslips from released runs (PayslipViewSet._my_released_payslips).
     # Every other payslip operation stays module-gated.
     'PayslipViewSet': {'mine', 'mine_download'},
+    # Only the signed-in person's own pending decisions (assigned_approvals.py).
+    'AssignedApprovalsView': {'list'},
 }
 
 # These operations perform their own requester/stage-assignee checks. They do
@@ -166,6 +168,17 @@ RECORD_SCOPED_ACTIONS = {
         'eng_manager_approve', 'eng_manager_reject', 'manager_projects_approve',
         'manager_projects_reject', 'process_dynamic_approval', 'process_dynamic_rejection',
     },
+    # Approvers outside HR: the decision is open only to the person the record is
+    # currently assigned to (each view's record_scoped_approval_allowed). It never
+    # opens the HR or payroll registers, which keep their module grants.
+    ('apps.payroll.views', 'LeaveRequestViewSet'): {'approve', 'reject', 'rm_approve', 'rm_reject', 'refer_to'},
+    ('apps.payroll.views', 'DailyWorkLogViewSet'): {'approve', 'reject'},
+    ('apps.hr_core.views', 'OvertimeRequestViewSet'): {'approve', 'reject'},
+    ('apps.hr_core.views', 'EmployeeServiceRequestViewSet'): {'approve', 'reject'},
+    ('apps.hr_core.views', 'PromotionCaseViewSet'): {'approve', 'reject'},
+    ('apps.hr_core.views', 'PerformanceGoalViewSet'): {'approve'},
+    ('apps.site_visits.views', 'SiteVisitRequestViewSet'): {'approve', 'reject'},
+    ('apps.onboarding.views', 'OffboardingRecordViewSet'): {'project_manager_decision', 'exit_review'},
 }
 
 READ_OPERATIONS = {'list', 'retrieve', 'preview', 'stats', 'statistics', 'summary',
@@ -210,8 +223,8 @@ CREATE_OPERATIONS = {
     'generate_dg_datasheet', 'generate_forecast', 'generate_lv_switchgear_datasheet', 'generate_qr',
     'generate_smart_datasheet', 'generate_switchgear_datasheet', 'generate_transformer_datasheet',
     'generate_upload_url', 'governance_comments', 'governance_items', 'import_boq', 'import_excel',
-    'import_full_xlsx', 'import_reviewed', 'import_signed_pdf', 'import_xlsx', 'intelligent_generate',
-    'library_watch_start', 'link_opportunity', 'materialize', 'my_signature', 'my_digital_stamp', 'output_drawings', 'process',
+    'import_full_xlsx', 'import_reviewed', 'import_signed_pdf', 'import_xlsx', 'intelligent_generate', 'kpi_ask',
+    'library_watch_start', 'link_opportunity', 'materialize', 'my_signature', 'my_digital_stamp', 'outcomes', 'output_drawings', 'process', 'radai_training',
     'force_fresh_extract', 'quality_check', 're_extract', 'recommend_vendors', 'reserve_number',
     'resolve_compare_choice', 'run_assurance',
     'run_three_way_match', 'save_output', 'score_lead', 'send_email', 'send_test_mail',

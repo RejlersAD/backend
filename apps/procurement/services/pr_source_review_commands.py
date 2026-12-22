@@ -22,8 +22,9 @@ def edit_requisition_source_review(requisition_id, actor, payload):
     except ValidationError as exc:
         raise ValidationError({'expected_updated_at': exc.detail}) from exc
     pr = PurchaseRequisition.objects.select_for_update().get(pk=requisition_id)
-    if str(pr.issued_by_id) != str(actor.pk) and not RequisitionWorkflowService._is_super_admin(actor):
-        raise PermissionDenied('Only the requisition issuer may modify this source review.')
+    if not RequisitionWorkflowService.can_maintain(pr, actor):
+        raise PermissionDenied(
+            'Only the requisition issuer or a colleague with Purchase Requisition update permission may modify this source review.')
     metadata = deepcopy(pr.price_remarks_data or {})
     digest = (metadata.get('signed_document_verification') or {}).get('document_sha256')
     if not digest or digest != payload['document_sha256']:

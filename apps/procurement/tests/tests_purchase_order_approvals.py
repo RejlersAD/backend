@@ -258,7 +258,7 @@ class PurchaseOrderApprovalAssignmentTests(SimpleTestCase):
             user=actor, signature_image='',
         )
         locked = SimpleNamespace(
-            id='po-id',
+            id='po-id', vendor=SimpleNamespace(name='Supplier', status='active'),
             approval_log=[{
                 'stage': 'Final Management Sign-off',
                 'user_id': 'jarmo-id',

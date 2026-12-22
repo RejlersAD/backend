@@ -27,12 +27,17 @@ from django.db import transaction
 
 from .. import catalog
 from ..config import DEFAULT_EMPLOYEE_HOURS
-from ..models import PayrollAdjustment, PayrollEmployee
-from .calculator import to_decimal
+from ..models import PayrollAdjustment, PayrollEmployee, PayrollRun
+from .calculator import quantize, to_decimal
+from .pay_items import excel_adjustments, pair_with_lines
 
 
 class PayrollIdentityConflict(ValueError):
     """An import row conflicts with an existing canonical payroll identity."""
+
+
+class PayrollImportConflict(ValueError):
+    """The file cannot be applied without losing or doubling pay items."""
 
 
 @dataclass
@@ -40,6 +45,7 @@ class ImportSummary:
     employees_created: int = 0
     employees_updated: int = 0
     adjustments_created: int = 0
+    items_kept: int = 0
     rows_skipped: int = 0
     warnings: list = field(default_factory=list)
 
@@ -48,6 +54,7 @@ class ImportSummary:
             'employees_created':    self.employees_created,
             'employees_updated':    self.employees_updated,
             'adjustments_created':  self.adjustments_created,
+            'items_kept':           self.items_kept,
             'rows_skipped':         self.rows_skipped,
             'warnings':             list(self.warnings),
         }
@@ -153,58 +160,111 @@ def _upsert_employee(row: dict, summary: ImportSummary) -> PayrollEmployee:
     return employee
 
 
-def _materialise_adjustments(
-    row: dict,
-    employee: PayrollEmployee,
-    target_year: int,
-    target_month: int,
-    summary: ImportSummary,
-) -> None:
-    """Read the Other Pay / Deduction columns of a row and create
-    pending PayrollAdjustment entries for the target period.
-    """
-    # Earning side (Other Allowance + Other Pay)
-    for amount_field, detail_field, default_code, default_label in [
-        ('other_allowance', None,                'other_earning', 'Other Allowance'),
-        ('other_pay_amount', 'other_pay_details', 'leave_payout',  'Other Earning'),
-    ]:
-        amt = to_decimal(row.get(amount_field))
-        if amt <= 0:
-            continue
-        description = ''
-        if detail_field:
-            description = _normalise_str(row.get(detail_field), 255)
-        label = description.split(' - ')[0].strip() if description else default_label
-        PayrollAdjustment.objects.create(
-            employee_id=employee.pk,
-            target_year=target_year,
-            target_month=target_month,
-            kind=catalog.LineItemKind.EARNING,
-            component_code=default_code,
-            label=label or default_label,
-            description=description,
-            amount=amt,
-            status=catalog.AdjustmentStatus.PENDING,
-        )
-        summary.adjustments_created += 1
+def _plain(text) -> str:
+    """Lower-case text with single spaces, for comparing Excel cells with RADAI items."""
+    return ' '.join(str(text or '').split()).lower()
 
-    # Deduction side
-    amt = to_decimal(row.get('deduction_amount'))
-    if amt > 0:
-        description = _normalise_str(row.get('deduction_details'), 255)
-        label = description.split(' - ')[0].strip() if description else 'Deduction'
-        PayrollAdjustment.objects.create(
-            employee_id=employee.pk,
-            target_year=target_year,
-            target_month=target_month,
-            kind=catalog.LineItemKind.DEDUCTION,
-            component_code='other_deduction',
-            label=label or 'Deduction',
-            description=description,
-            amount=amt,
-            status=catalog.AdjustmentStatus.PENDING,
-        )
-        summary.adjustments_created += 1
+
+class _PeriodItems:
+    """Applies the Other Pay / Deduction columns next to the items RADAI already holds.
+
+    A downloaded master sheet adds every payslip item into one amount and joins
+    their descriptions with "; ". On re-import, items named in that text are
+    recognised and only the rest of the amount becomes a new item. Items the file
+    does not name are kept. Items from an earlier import are replaced, but only for
+    employees who are in the new file.
+
+    The caller must rebuild the draft afterwards to put the result on payslips.
+    """
+
+    def __init__(self, year: int, month: int, summary: ImportSummary):
+        self.year, self.month, self.summary = year, month, summary
+        self.run = PayrollRun.objects.select_for_update().filter(year=year, month=month).first()
+        if self.run and not self.run.is_editable:
+            raise PayrollImportConflict(
+                f'Run {self.run.cycle_code} is "{self.run.status}". Only a Draft run can be '
+                'replaced by an import. Nothing was imported.'
+            )
+        self.held: dict = {}
+        self.conflicts: list = []
+
+    def _take_over(self, employee) -> list:
+        """Withdraw earlier Excel items and return [(kind, text, amount)] still held."""
+        period = dict(employee_id=employee.pk, target_year=self.year, target_month=self.month)
+        held = []
+        slip = self.run.payslips.filter(employee_id=employee.pk).first() if self.run else None
+        if slip:
+            lines = list(slip.line_items.all())
+            applied = list(slip.applied_adjustments.all())
+            pairs = pair_with_lines(applied, lines)
+            from_excel = set(excel_adjustments().filter(applied_to=slip).values_list('pk', flat=True))
+            old = {pairs[pk].pk for pk in from_excel if pk in pairs}
+            old |= {line.pk for line in lines if line.source == catalog.LineItemSource.EXCEL}
+            slip.line_items.filter(pk__in=old).delete()
+            PayrollAdjustment.objects.filter(pk__in=from_excel).update(
+                status=catalog.AdjustmentStatus.CANCELLED, applied_to=None, applied_at=None)
+            held += [line for line in lines if line.pk not in old]
+        pending = PayrollAdjustment.objects.filter(status=catalog.AdjustmentStatus.PENDING, **period)
+        old_pending = list(excel_adjustments().filter(
+            status=catalog.AdjustmentStatus.PENDING, **period).values_list('pk', flat=True))
+        pending.filter(pk__in=old_pending).update(status=catalog.AdjustmentStatus.CANCELLED)
+        held += list(pending.exclude(pk__in=old_pending))
+        self.summary.items_kept += len(held)
+        return [(item.kind, item.description or item.label, to_decimal(item.amount)) for item in held]
+
+    def _remainder(self, employee, kind, amount, details):
+        """Amount and text left after the items already held are taken out."""
+        held = self.held[employee.pk]
+        original = ' '.join(str(details or '').split())
+        left = f'; {original}; '
+        # Longest first, so "Bonus" cannot claim part of "Bonus; second half".
+        for item in sorted((h for h in held if h[0] == kind), key=lambda h: -len(_plain(h[1]))):
+            needle = f'; {_plain(item[1])}; '
+            position = left.lower().find(needle) if needle != '; ; ' else -1
+            if position < 0:
+                continue
+            left = f'{left[:position]}; {left[position + len(needle):]}'
+            amount -= item[2]
+            held.remove(item)
+        return quantize(amount), left.strip('; ')
+
+    def add_row(self, row: dict, employee: PayrollEmployee) -> None:
+        if employee.pk not in self.held:
+            self.held[employee.pk] = self._take_over(employee)
+        for kind, amount_field, detail_field, code, default_label in (
+            (catalog.LineItemKind.EARNING, 'other_allowance', None, 'other_earning', 'Other Allowance'),
+            (catalog.LineItemKind.EARNING, 'other_pay_amount', 'other_pay_details', 'leave_payout', 'Other Earning'),
+            (catalog.LineItemKind.DEDUCTION, 'deduction_amount', 'deduction_details', 'other_deduction', 'Deduction'),
+        ):
+            amount = to_decimal(row.get(amount_field))
+            details = row.get(detail_field) if detail_field else ''
+            amount, details = self._remainder(employee, kind, amount, details)
+            if amount < 0:
+                self.conflicts.append(employee.employee_no)
+                continue
+            if amount == 0:
+                continue
+            description = _normalise_str(details, 255)
+            PayrollAdjustment.objects.create(
+                employee_id=employee.pk,
+                target_year=self.year,
+                target_month=self.month,
+                kind=kind,
+                component_code=code,
+                label=(description.split(' - ')[0].strip() or default_label)[:128],
+                description=description,
+                amount=amount,
+                status=catalog.AdjustmentStatus.PENDING,
+            )
+            self.summary.adjustments_created += 1
+
+    def finish(self) -> None:
+        if self.conflicts:
+            raise PayrollImportConflict(
+                'Nothing was imported. For these employee numbers the file shows a smaller amount '
+                f"than the items already in RADAI: {', '.join(sorted(set(self.conflicts)))}. "
+                'Change or remove the item in RADAI, then download the sheet again.'
+            )
 
 
 def _iter_data_rows(ws) -> Iterable[tuple[int, dict]]:
@@ -242,22 +302,19 @@ def import_full_payroll(file_or_path, year: int, month: int) -> ImportSummary:
     summary = ImportSummary()
     wb = _open_workbook(file_or_path)
     ws = wb[wb.sheetnames[0]]
-    # Wipe any prior pending adjustments for the period (idempotent re-imports)
-    PayrollAdjustment.objects.filter(
-        target_year=year, target_month=month,
-        status=catalog.AdjustmentStatus.PENDING,
-    ).delete()
+    items = _PeriodItems(year, month, summary)
     for _, row in _iter_data_rows(ws):
         employee = _upsert_employee(row, summary)
-        _materialise_adjustments(row, employee, year, month, summary)
+        items.add_row(row, employee)
+    items.finish()
     return summary
 
 
 @transaction.atomic
 def import_adjustments(file_or_path, year: int, month: int) -> ImportSummary:
-    """Only the Other Pay / Deduction columns get persisted. Existing
-    pending adjustments for the period are wiped first (so the upload is
-    authoritative). Employees that don't exist yet get auto-created from
+    """Only the Other Pay / Deduction columns get persisted. Items
+    from an earlier upload are replaced for the employees in the file; items
+    added in RADAI are kept. Rebuild the draft afterwards. Employees that don't exist yet get auto-created from
     the row (so HR doesn't have to seed master separately).
     """
     from .adjustment_period import require_current_or_future
@@ -265,14 +322,12 @@ def import_adjustments(file_or_path, year: int, month: int) -> ImportSummary:
     summary = ImportSummary()
     wb = _open_workbook(file_or_path)
     ws = wb[wb.sheetnames[0]]
-    PayrollAdjustment.objects.filter(
-        target_year=year, target_month=month,
-        status=catalog.AdjustmentStatus.PENDING,
-    ).delete()
+    items = _PeriodItems(year, month, summary)
     for _, row in _iter_data_rows(ws):
         emp_no = str(row['employee_no']).strip()
         employee = PayrollEmployee.objects.filter(employee_no=emp_no).first()
         if not employee:
             employee = _upsert_employee(row, summary)
-        _materialise_adjustments(row, employee, year, month, summary)
+        items.add_row(row, employee)
+    items.finish()
     return summary

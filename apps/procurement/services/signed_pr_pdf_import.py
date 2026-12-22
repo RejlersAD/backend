@@ -25,6 +25,7 @@ from .pr_document_reconciliation import compare_existing_pr, reconcile_pr_po_lin
 from .pr_pdf_semantics import apply_pr_layout_semantics, approval_role
 from .document_filenames import build_procurement_pdf_filename
 from .pr_excel_import import _match_vendor
+from .requisition_budget import RECORDED_CURRENCY, keep_budget_currency
 from .requisition_source_documents import SIGNED_PR_TYPE, requisition_source_key
 from .pr_source_approval_review import (
     REVIEW_KEY, REVIEW_UNSET, SourceApprovalReviewConflict, normalize_source_approval_submission,
@@ -1253,6 +1254,8 @@ def import_signed_pr_pdf(
         pr.description_reason = fields["description_reason"] or pr.description_reason
         pr.preferred_supplier_if_any = fields["preferred_supplier"] or pr.preferred_supplier_if_any
         pr.price_description = pr.product_service
+        saved_budget = {}
+        keep_budget_currency(saved_budget, pr)
         financial_review_confirmed = create_new or bool(fields.get('canonical_financials'))
         if fields["price_lines"] and financial_review_confirmed:
             pr.items = _price_lines_as_items(fields["price_lines"])
@@ -1345,6 +1348,13 @@ def import_signed_pr_pdf(
             "approval_date_evidence": detected.get("approval_date_evidence", {}),
         },
     })
+    if not attach_only:
+        if fields["budget_in_aed"]:
+            metadata.pop(RECORDED_CURRENCY, None)
+        else:
+            # A PDF without a budget keeps the saved one, whose currency must
+            # not follow the PDF's purchase currency.
+            metadata.update(saved_budget)
     for correction in unknown_name_corrections:
         metadata.setdefault('source_approval_reviews', []).append({
             **correction, 'document_sha256': digest, 'reviewed_by_id': str(uploaded_by.pk),

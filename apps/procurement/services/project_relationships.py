@@ -27,6 +27,7 @@ from apps.procurement.models import (
     PurchaseOrder,
     PurchaseRequisition,
 )
+from .requisition_budget import price_or_budget
 
 
 EXPECTED_PROJECT_UNSET = object()
@@ -412,8 +413,10 @@ def build_project_reconciliation_payload(*, sample_limit=1000):
             if row:
                 identifier = row.pr_number
                 title = row.title or row.product_service or row.project_department
-                amount = float(row.total_price or row.estimated_budget or 0)
-                currency = row.currency
+                value, currency = price_or_budget(
+                    row.total_price, row.currency, row.estimated_budget, row.price_remarks_data,
+                )
+                amount = float(value or 0)
         elif record_type == 'purchase_order':
             row = po_by_id.get(record_id)
             if row:

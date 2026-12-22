@@ -7,6 +7,7 @@ from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.fields import empty
 
 from apps.rbac.models import UserProfile
 from .approval_integrity import stage_signature_issue
@@ -14,7 +15,10 @@ from .employee_display import employee_display_name
 from .notification_context import purchase_order_teams_context
 from .approval_eligibility import MODULE_PO, eligible_stage_assignee, position_matches_stage
 from .purchase_order_approval_artwork import DEFAULT_APPROVAL_STAMP_REFERENCE
-from .purchase_order_content import purchase_order_content_fingerprint, purchase_order_content_issue
+from .purchase_order_concurrency import check_purchase_order_precondition
+from .purchase_order_content import (
+    purchase_order_content_fingerprint, purchase_order_content_issue, revision_in_progress, vendor_issue,
+)
 
 
 TECHNICAL_STAGE = 'Technical Approval'
@@ -27,6 +31,7 @@ ACTIONABLE_ORDER_STATUSES = {'draft', 'sent', 'acknowledged', 'in_progress', 'pa
 def _order_is_actionable(order):
     return (
         str(getattr(order, 'status', 'draft') or '').strip().lower() in ACTIONABLE_ORDER_STATUSES
+        and not revision_in_progress(order)
         and not purchase_order_content_issue(order)
     )
 
@@ -489,7 +494,8 @@ def pending_entries_for(user, queryset):
 
 
 @transaction.atomic
-def record_decision(order, actor, decision, stage='', comment='', require_signature=False):
+def record_decision(order, actor, decision, stage='', comment='', require_signature=False,
+                    expected_updated_at=empty):
     from apps.procurement.models import PurchaseOrder
 
     if decision not in {'approve', 'reject'}:
@@ -501,7 +507,8 @@ def record_decision(order, actor, decision, stage='', comment='', require_signat
     if profile is None:
         raise PermissionDenied('Only an active RADAI employee may record a Purchase Order decision.')
     actor = profile.user
-    locked = PurchaseOrder.objects.select_for_update(of=('self',)).select_related('created_by').get(pk=order.pk)
+    locked = PurchaseOrder.objects.select_for_update(of=('self',)).select_related('created_by', 'vendor').get(pk=order.pk)
+    check_purchase_order_precondition(locked, expected_updated_at)
     content_issue = purchase_order_content_issue(locked)
     if content_issue:
         raise ValidationError(content_issue)
@@ -523,6 +530,9 @@ def record_decision(order, actor, decision, stage='', comment='', require_signat
     decision_at = timezone.now()
     signature = ''
     if decision == 'approve':
+        supplier_issue = vendor_issue(locked.vendor)
+        if supplier_issue:
+            raise ValidationError({'error': supplier_issue})
         signature = str(profile.signature_image or '').strip()
         if require_signature and not signature:
             raise ValidationError('Add your signature in Profile > My Signature before approving.')

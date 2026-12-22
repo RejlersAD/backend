@@ -167,7 +167,7 @@ SYSTEM_ROLES_CONFIG = [
         'code': 'hr_admin',
         'name': 'HR & Payroll Administrator',
         'level': 2,
-        'description': 'Full access to HR, Payroll, and Timesheet data. Sensitive role — grant only via Super Administrator.',
+        'description': 'For HR staff only. Opens all employee records, salaries, payslips, leave, attendance and onboarding. Not needed to approve requests: assigned approvals appear on the Approvals page without it.',
         'is_system_role': True,
         'badge_color': 'rose',
         'sensitive': True,

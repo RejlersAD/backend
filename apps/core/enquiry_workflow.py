@@ -6,6 +6,7 @@ from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
 
+from apps.core import hr_help_desk
 from apps.core.models import Enquiry, EnquiryActivity, EnquiryFeedback, EnquiryMessage, EnquiryRoutingRule
 
 
@@ -141,7 +142,7 @@ def _notify_requisition_stage_assignment(enquiry, *, sender=None):
     _notify(
         recipient, sender=sender,
         title=f'Approval required: {enquiry.reference}',
-        message=f'Talent requisition "{enquiry.subject}" awaits your approval ({label}).',
+        message=f'Man power request "{enquiry.subject}" awaits your approval ({label}).',
         action_url=f'/requisition-approvals/{enquiry.pk}', priority='HIGH',
         metadata={
             'enquiry_id': enquiry.pk, 'department': enquiry.department,
@@ -234,7 +235,7 @@ def decide_requisition_stage(enquiry, *, actor, decision, comment='', allow_over
         _notify(
             enquiry.requester, sender=actor,
             title=f'Requisition {decision}: {enquiry.reference}',
-            message=(f'{stage["label"]} {stage_word} your talent requisition "{enquiry.subject}".'
+            message=(f'{stage["label"]} {stage_word} your man power request "{enquiry.subject}".'
                      + (f' Comments: {stage["comment"]}' if stage['comment'] else '')
                      + (' It is now an open position in Talent Acquisition.' if opening else '')),
             action_url=f'/my-enquiries/{enquiry.pk}',
@@ -359,6 +360,13 @@ def notify_enquiry_assignment(enquiry, *, sender=None, title=None):
     recipient = enquiry.assigned_to
     if not recipient:
         return
+    if hr_help_desk.is_hr_enquiry(enquiry):
+        hr_help_desk.notify_hr(
+            enquiry, sender=sender, title=title or f'HR enquiry assigned to you: {enquiry.reference}',
+            message=f'{hr_help_desk.topic_label(enquiry)} · from {enquiry.name}', event='hr_enquiry_assignment',
+            priority='HIGH' if enquiry.urgency in ('high', 'urgent') else 'NORMAL',
+        )
+        return
     actionable = bool(enquiry.approval_required)
     if actionable and (not enquiry.assigned_at or not can_approve_enquiry(recipient, enquiry)):
         return
@@ -366,7 +374,7 @@ def notify_enquiry_assignment(enquiry, *, sender=None, title=None):
         recipient, sender=sender,
         title=title or f'{"Approval required" if actionable else "Request assigned"}: {enquiry.reference}',
         message=f'{enquiry.get_inquiry_type_display()} assigned to you: {enquiry.subject}',
-        action_url=f'/admin/enquiries/{enquiry.pk}',
+        action_url=hr_help_desk.workspace_url(enquiry),
         priority='HIGH' if actionable or enquiry.urgency in ('high', 'urgent') else 'NORMAL',
         metadata={
             'enquiry_id': enquiry.pk, 'department': enquiry.department,
@@ -383,7 +391,9 @@ def route_enquiry(enquiry, *, actor=None):
         inquiry_type=enquiry.inquiry_type, is_active=True,
     ).first()
     department, sla_hours = DEFAULT_ROUTING.get(enquiry.inquiry_type, DEFAULT_ROUTING['other'])
-    approval_required = enquiry.urgency in ('high', 'urgent') or enquiry.inquiry_type == 'talent_requisition'
+    is_hr = hr_help_desk.is_hr_enquiry(enquiry)
+    # HR answers its own enquiries: an urgent one is worked at once, without a separate approval step.
+    approval_required = not is_hr and enquiry.urgency in ('high', 'urgent') or enquiry.inquiry_type == 'talent_requisition'
     representative = None
     if rule:
         department, sla_hours = rule.department, rule.sla_hours
@@ -400,6 +410,8 @@ def route_enquiry(enquiry, *, actor=None):
             fallback = _hr_stage_candidates()
             representative = fallback[0] if fallback else None
         representative = _setup_requisition_stages(enquiry, representative)
+    if is_hr and representative and not hr_help_desk.can_use_help_desk(representative, 'update'):
+        representative = None  # Never hand a confidential HR enquiry to someone outside the HR team.
 
     enquiry.department = department
     enquiry.due_at = enquiry.created_at + timedelta(hours=sla_hours)
@@ -421,6 +433,8 @@ def route_enquiry(enquiry, *, actor=None):
     )
     if enquiry.inquiry_type == 'talent_requisition':
         _notify_requisition_stage_assignment(enquiry, sender=actor)
+    elif is_hr:
+        hr_help_desk.notify_new_enquiry(enquiry)
     else:
         notify_enquiry_assignment(enquiry, sender=actor)
     return enquiry
@@ -445,10 +459,13 @@ def add_response(enquiry, *, actor, body, is_internal=False, requester_reply=Fal
     now = timezone.now()
     if requester_reply:
         enquiry.status = 'in_progress'
+        if hr_help_desk.is_hr_enquiry(enquiry):
+            # The next step is HR's again, so HR's response time starts again.
+            enquiry.due_at = max(enquiry.due_at or now, now + timedelta(hours=hr_help_desk.HR_SLA_HOURS))
     elif not is_internal:
         enquiry.status = 'responded'
         enquiry.first_response_at = enquiry.first_response_at or now
-    enquiry.save(update_fields=['status', 'first_response_at', 'updated_at'])
+    enquiry.save(update_fields=['status', 'first_response_at', 'due_at', 'updated_at'])
     EnquiryActivity.objects.create(
         enquiry=enquiry, actor=actor,
         action='requester_replied' if requester_reply else (
@@ -463,6 +480,10 @@ def add_response(enquiry, *, actor, body, is_internal=False, requester_reply=Fal
         )
     elif not requester_reply and not is_internal:
         _email_external_response(enquiry, body)
+    elif requester_reply and hr_help_desk.is_hr_enquiry(enquiry):
+        hr_help_desk.notify_hr(enquiry, sender=actor, title=f'New reply: {enquiry.reference}',
+                               message=f'{enquiry.name} replied · {hr_help_desk.topic_label(enquiry)}',
+                               event='hr_enquiry_reply')
     return message
 
 
@@ -478,8 +499,9 @@ def escalate_enquiry(enquiry, *, actor=None, reason='SLA deadline exceeded'):
         enquiry.urgency = 'urgent'
     elif enquiry.urgency in ('low', 'normal'):
         enquiry.urgency = 'high'
-    enquiry.approval_required = True
-    if enquiry.approval_status == 'not_required':
+    is_hr = hr_help_desk.is_hr_enquiry(enquiry)
+    enquiry.approval_required = enquiry.approval_required if is_hr else True
+    if not is_hr and enquiry.approval_status == 'not_required':
         enquiry.approval_status = 'pending'
     enquiry.save(update_fields=[
         'escalation_level', 'escalated_at', 'escalation_reason', 'status', 'urgency',
@@ -489,6 +511,11 @@ def escalate_enquiry(enquiry, *, actor=None, reason='SLA deadline exceeded'):
         enquiry=enquiry, actor=actor, action='enquiry_escalated',
         details={'level': enquiry.escalation_level, 'reason': enquiry.escalation_reason},
     )
+    if is_hr:
+        hr_help_desk.notify_hr(enquiry, sender=actor, title=f'HR enquiry escalated: {enquiry.reference}',
+                               message=f'Level {enquiry.escalation_level} · {hr_help_desk.topic_label(enquiry)} · from {enquiry.name}',
+                               priority='HIGH', event='hr_enquiry_escalation', team=True)
+        return enquiry
     recipients = {user.pk: user for user in _manager_candidates(enquiry.department, approval_required=True)}
     if enquiry.assigned_to:
         recipients[enquiry.assigned_to.pk] = enquiry.assigned_to
@@ -499,7 +526,7 @@ def escalate_enquiry(enquiry, *, actor=None, reason='SLA deadline exceeded'):
         _notify(
             recipient, sender=actor, title=f'Escalated request: {enquiry.reference}',
             message=f'Level {enquiry.escalation_level}: {enquiry.escalation_reason}',
-            action_url=f'/admin/enquiries/{enquiry.pk}', priority='HIGH',
+            action_url=hr_help_desk.workspace_url(enquiry), priority='HIGH',
             metadata={'enquiry_id': enquiry.pk, 'escalation_level': enquiry.escalation_level,
                       'event_type': 'enquiry_escalation_information', 'requires_action': False},
         )
@@ -511,7 +538,8 @@ def propose_resolution(enquiry, *, actor, summary):
     summary = str(summary or '').strip()
     if not summary:
         raise ValueError('A resolution summary is required.')
-    if enquiry.approval_required and enquiry.approval_status != 'approved':
+    if (enquiry.approval_required and enquiry.approval_status != 'approved'
+            and not hr_help_desk.is_hr_enquiry(enquiry)):
         raise ValueError('Manager approval is required before proposing resolution.')
     enquiry.resolution_summary = summary
     enquiry.resolution_proposed_at = timezone.now()
@@ -553,19 +581,28 @@ def confirm_resolution(enquiry, *, actor=None, accepted=True, comment=''):
         enquiry.escalation_level = min(3, enquiry.escalation_level + 1)
         enquiry.escalated_at = now
         enquiry.escalation_reason = str(comment or 'Requester rejected the proposed resolution')
+        if hr_help_desk.is_hr_enquiry(enquiry):
+            enquiry.due_at = now + timedelta(hours=hr_help_desk.HR_SLA_HOURS)
         action = 'resolution_rejected'
     enquiry.save(update_fields=[
         'status', 'resolved_at', 'resolution_confirmed_at', 'escalation_level',
-        'escalated_at', 'escalation_reason', 'closed_at', 'updated_at',
+        'escalated_at', 'escalation_reason', 'closed_at', 'due_at', 'updated_at',
     ])
     EnquiryActivity.objects.create(
         enquiry=enquiry, actor=actor, action=action, details={'comment': str(comment or '')},
     )
-    if enquiry.assigned_to:
+    if hr_help_desk.is_hr_enquiry(enquiry):
+        if enquiry.assigned_to or not accepted:
+            hr_help_desk.notify_hr(
+                enquiry, sender=actor, title=f'Resolution {"confirmed" if accepted else "rejected"}: {enquiry.reference}',
+                message=f'{hr_help_desk.topic_label(enquiry)} · {enquiry.name}',
+                priority='NORMAL' if accepted else 'HIGH', event='hr_enquiry_resolution',
+            )
+    elif enquiry.assigned_to:
         _notify(
             enquiry.assigned_to, sender=actor,
             title=f'Resolution {"confirmed" if accepted else "rejected"}: {enquiry.reference}',
-            message=str(comment or enquiry.subject), action_url=f'/admin/enquiries/{enquiry.pk}',
+            message=str(comment or enquiry.subject), action_url=hr_help_desk.workspace_url(enquiry),
             priority='NORMAL' if accepted else 'HIGH', metadata={'enquiry_id': enquiry.pk},
         )
     return enquiry
@@ -600,7 +637,7 @@ def submit_feedback(enquiry, *, rating, comment='', would_recommend=None, actor=
         _notify(
             enquiry.assigned_to, sender=actor if getattr(actor, 'is_authenticated', False) else None,
             title=f'Feedback received: {enquiry.reference}', message=f'{rating}/5 rating received.',
-            action_url=f'/admin/enquiries/{enquiry.pk}', metadata={'enquiry_id': enquiry.pk, 'rating': rating},
+            action_url=hr_help_desk.workspace_url(enquiry), metadata={'enquiry_id': enquiry.pk, 'rating': rating},
         )
     return feedback
 
@@ -613,6 +650,8 @@ def process_sla_escalations(now=None):
     )
     processed = 0
     for enquiry in queryset.select_related('assigned_to'):
+        if hr_help_desk.is_hr_enquiry(enquiry) and not hr_help_desk.is_hr_overdue(enquiry, now):
+            continue  # Waiting for the employee, not for HR.
         # Escalate once at the deadline, then once per additional 24-hour breach.
         required_level = min(3, 1 + max(0, int((now - enquiry.due_at).total_seconds() // 86400)))
         if enquiry.escalation_level < required_level:

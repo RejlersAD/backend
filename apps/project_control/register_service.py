@@ -117,6 +117,18 @@ def import_workbook(project, upload, user):
                 info['kom_date'] = _date(row[1])
             elif label == 'project manager' and row[1] and str(row[1]).strip().casefold() != 'enter name':
                 info['project_manager'] = str(row[1]).strip()[:160]
+    notice = ''
+    if info.get('project_manager'):
+        # Same rule as the page: only an eligible RADAI user is recorded; otherwise the current name stays.
+        from .register_managers import MANAGER_POSITIONS, manager_options, match_manager
+        named = info.pop('project_manager')
+        current = EngineeringRegisterInfo.objects.filter(project=project).values_list('project_manager', flat=True).first()
+        person = match_manager(named, manager_options(project, user))
+        if person:
+            info['project_manager'] = person['label']
+        elif named != current:
+            notice = (f'The workbook names "{named}" as Project Manager, but no single active RADAI user with the position '
+                      f'{" or ".join(MANAGER_POSITIONS)} matches, so the Project Manager was not changed.')
     with transaction.atomic():
         existing = {row.doc_id: row for row in EngineeringDeliverable.objects.select_for_update()
                     .filter(project=project, is_deleted=False)}
@@ -134,7 +146,7 @@ def import_workbook(project, upload, user):
                 updated += 1
         EngineeringRegisterInfo.objects.update_or_create(project=project, defaults={
             **info, 'source': 'import', 'source_file': upload.name[:255], 'imported_at': timezone.now(), 'updated_by': user})
-    return {'created': created, 'updated': updated, 'problems': problems[:50]}
+    return {'created': created, 'updated': updated, 'problems': problems[:50], 'project_manager_notice': notice}
 
 
 def update_row(project, doc_id, data, user):
@@ -166,14 +178,33 @@ def update_row(project, doc_id, data, user):
 
 
 def update_info(project, data, user):
-    info, _ = EngineeringRegisterInfo.objects.get_or_create(project=project)
+    """Save the KOM date and Project Manager; returns the Project Manager change for the audit log, or None.
+
+    The Project Manager is chosen by `project_manager_id` (null clears it). A name typed before this rule stays as it
+    is, and may be sent back unchanged, but no new free text is accepted.
+    """
+    from .register_managers import chosen_manager
+    info = EngineeringRegisterInfo.objects.filter(project=project).first() or EngineeringRegisterInfo(project=project)
+    before, person = info.project_manager, None
+    if 'project_manager_id' in data:
+        if data['project_manager_id'] in (None, ''):
+            info.project_manager = ''
+        else:
+            person = chosen_manager(project, user, data['project_manager_id'])
+            info.project_manager = person['label']
+    elif 'project_manager' in data:
+        text = str(data['project_manager'] or '').strip()
+        if text and text != before:
+            raise ValidationError({'project_manager': 'Choose the Project Manager from the list of RADAI users. '
+                                                      'Refresh the page if you do not see the list.'})
+        info.project_manager = text
     if 'kom_date' in data:
         info.kom_date = _date(data['kom_date']) if data['kom_date'] else None
-    if 'project_manager' in data:
-        info.project_manager = str(data['project_manager'] or '').strip()[:160]
     info.updated_by = user
     info.save()
-    return info
+    if info.project_manager == before:
+        return None
+    return {'from': before, 'to': info.project_manager, 'user_id': person['user_id'] if person else None}
 
 
 def row_payload(row, today, by_id):

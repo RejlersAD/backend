@@ -11,7 +11,9 @@ from rest_framework.exceptions import ValidationError
 
 from ..models import PurchaseOrder, PurchaseRequisition, Vendor
 from .purchase_order_numbering import PurchaseOrderNumberService
+from .requisition_budget import AED, requisition_budget
 from .requisition_status import canonicalize_pr_status
+from .requisition_rich_text import plain_text
 from .employee_display import normalize_ceo_workflow
 from .pr_document_reconciliation import compare_existing_pr
 from .purchase_order_project_display import requisition_project_reference
@@ -33,7 +35,10 @@ class RequisitionConversionService:
 
     @classmethod
     def _total_amount(cls, pr):
-        raw_amount = pr.total_price if pr.total_price is not None else pr.estimated_budget
+        raw_amount = pr.total_price
+        if raw_amount is None and requisition_budget(pr)[1] == str(pr.currency or 'USD').upper():
+            # An AED budget cannot stand in for a price in another currency.
+            raw_amount = pr.estimated_budget
         try:
             amount = Decimal(str(raw_amount))
         except (InvalidOperation, TypeError, ValueError):
@@ -268,13 +273,13 @@ class RequisitionConversionService:
             payment_terms=str(pricing_data.get('payment_terms') or ''),
             project_number=project_reference,
             project_manager=pr.pm_name.get_full_name() if pr.pm_name else '',
-            budget=pr.estimated_budget,
+            budget=pr.estimated_budget if requisition_budget(pr)[1] == AED else None,
             items=cls._items(pr, item_amount),
             expected_delivery=pr.required_date,
-            scope_of_services=pr.description_reason or '',
+            scope_of_services=plain_text(pr.description_reason),
             approval_log=[*cls._approval_log(pr), *po_assignments],
             management_approver=po_assignments[-1]['approver'],
-            final_approver_notes=pr.purchase_recommendation or '',
+            final_approver_notes=plain_text(pr.purchase_recommendation),
             created_by=actor,
             notes=pr.notes or '',
             attachments=list(pr.attachments or []),

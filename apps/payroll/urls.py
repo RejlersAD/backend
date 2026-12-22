@@ -32,6 +32,8 @@ from .views import (
     master_payroll_download,
 )
 
+from .leave_year_views import leave_year
+
 app_name = 'payroll'
 
 router = DefaultRouter()
@@ -58,6 +60,7 @@ urlpatterns = [
     path('leave-encashment/status/', leave_encashment_status,               name='leave-encashment-status'),
     path('leave-encashment/preview/', leave_encashment_preview,             name='leave-encashment-preview'),
     path('leave-encashment/run/',    leave_encashment_run,                  name='leave-encashment-run'),
+    path('leave-year/',              leave_year,                            name='leave-year'),
     path('sync-leave-data/',         sync_leave_data,                       name='sync-leave-data'),
     path('generate-master-payroll/',                                   generate_master_payroll,  name='generate-master-payroll'),
     path('master-payroll-history/',                                    master_payroll_history,   name='master-payroll-history'),

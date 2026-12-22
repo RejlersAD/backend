@@ -6,7 +6,8 @@ from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
-from apps.rbac.approval_eligibility import approval_access, has_business_position, position_users
+from apps.rbac.approval_eligibility import (approval_access, assigned_approval_access, has_business_position,
+                                            position_users)
 
 from .models import (
     HRWorkflowDefinition,
@@ -95,8 +96,8 @@ class HRWorkflowService:
             from .overtime import FINAL_POSITIONS
             positions = FINAL_POSITIONS
         if assigned_to is not None:
-            if not approval_access(assigned_to, module):
-                raise ValidationError({'workflow': 'The designated approver needs active approval access before this stage can open.'})
+            if not assigned_approval_access(assigned_to, module):
+                raise ValidationError({'workflow': 'The designated approver needs an active RADAI account that is allowed to approve before this stage can open.'})
         elif not role_code or (
             not position_users(positions, module).exists()
             and not _leave_hr_fallback_exists(stage, instance)
@@ -169,8 +170,13 @@ class HRWorkflowService:
 
     @classmethod
     def can_act(cls, task, user):
-        if not cls.task_is_current(task) or not approval_access(user, cls.approval_module(task.instance)):
+        # A named person (line manager or assignee) decides by assignment alone. A
+        # stage owned by a position (HR, Finance) also needs the module grant.
+        module = cls.approval_module(task.instance)
+        if not cls.task_is_current(task) or not assigned_approval_access(user, module):
             return False
+        if task.instance.subject_type == 'hr.hr_helpdesk_request' and not approval_access(user, module):
+            return False  # Confidential HR matters stay with people who hold HR access.
         if task.instance.subject_type == 'hr.overtime_request':
             from .overtime import can_review
             return can_review(task, user)
@@ -184,7 +190,8 @@ class HRWorkflowService:
             return bool(manager and manager.user_id == user.pk)
         if task.assigned_to_id:
             return task.assigned_to_id == user.id
-        return bool(task.assigned_role_code and has_business_position(user, (task.assigned_role_code,)))
+        return bool(task.assigned_role_code and approval_access(user, module)
+                    and has_business_position(user, (task.assigned_role_code,)))
 
     @classmethod
     @transaction.atomic
@@ -301,7 +308,7 @@ class HRWorkflowService:
                     NotificationService.create_notification(recipient=recipient, category='APPROVAL',
                         title=('Reminder: ' if reminder else '') + 'Overtime approval',
                         message=f'{context.get("employee_name", "Employee")} / {context.get("requested_hours", "")} hours requested',
-                        action_url=f'/hr/leave?view=encashment&request={task.instance.subject_id}', action_label='Review overtime',
+                        action_url=f'/approvals?item=overtime:{task.instance.subject_id}', action_label='Review overtime',
                         metadata={'workflow_task_id': str(task.id), 'requires_action': True})
                 return
             is_leave = task.instance.subject_type == 'payroll.leave_request'
@@ -312,7 +319,7 @@ class HRWorkflowService:
                 NotificationService.create_notification(
                     recipient=recipient,
                     title=('Reminder: ' if reminder else '') + stage.name,
-                    message=(f'Please approve the leave request of {context.get("employee_name", "employee")} ? {context.get("days_requested", "")} days requested.' if is_leave else f'{task.instance.definition.name} requires your review.'),
+                    message=(f'Please approve the leave request of {context.get("employee_name", "employee")} — {context.get("days_requested", "")} days requested.' if is_leave else f'{task.instance.definition.name} requires your review.'),
                     category='APPROVAL',
                     priority='HIGH' if reminder else 'NORMAL',
                     action_url=f'/approvals?leave={task.instance.subject_id}' if is_leave else '/approvals',

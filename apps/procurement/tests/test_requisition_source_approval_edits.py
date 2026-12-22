@@ -235,8 +235,9 @@ class RequisitionSourceApprovalEditTests(TestCase):
         self.assertEqual(before['status'], 'draft')
         self.assertEqual(before['price_remarks_data']['source_approval_reviews'], [])
         self.storage_open.assert_not_called()
+        # A colleague may correct evidence, but not from an outdated copy.
         self.client.force_authenticate(self.reader)
-        self.assert_rejected_unchanged(payload, 403)
+        self.assert_rejected_unchanged(payload, 409)
         self.storage_open.assert_not_called()
 
     def test_invalid_source_version_tokens_cannot_read_storage_or_change_evidence(self):
@@ -345,10 +346,23 @@ class RequisitionSourceApprovalEditTests(TestCase):
         self.pr.refresh_from_db()
         self.assertEqual(self.pr.price_remarks_data['source_approval_reviews'][0]['reviewed_by_id'], str(self.admin.pk))
 
+    def test_colleague_with_update_grant_can_correct_source_evidence_and_is_recorded(self):
+        self.grant(self.reader, 'update', True)
+        self.client.force_authenticate(self.reader)
+        response = self.client.post(self.url, self.payload(), format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.pr.refresh_from_db()
+        self.assertEqual(self.pr.issued_by_id, self.owner.pk)
+        self.assertEqual(self.pr.price_remarks_data['source_approval_reviews'][0]['reviewed_by_id'], str(self.reader.pk))
+
     def test_read_permission_and_workflow_assignment_do_not_allow_nonissuer_mutation(self):
         self.pr.requested_by = self.reader
         self.pr.approval_workflow_config = [{'role': 'PM', 'user_id': str(self.reader.pk), 'status': 'pending'}]
         self.pr.save(update_fields=['requested_by', 'approval_workflow_config'])
+        UserPermissionOverride.objects.filter(
+            user_profile=self.profiles[self.reader.pk], permission=self.permissions['update'],
+        ).delete()
+        cache.clear()
         self.client.force_authenticate(self.reader)
         self.assert_rejected_unchanged(self.payload(), 403)
         self.storage_open.assert_not_called()
