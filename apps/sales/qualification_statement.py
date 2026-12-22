@@ -64,8 +64,8 @@ def _project_code(item, codes):
 
 
 def _document_reference(item):
-    name = str(item.get('source') or item.get('source_path') or '').replace('\\', '/').rsplit('/', 1)[-1]
-    name = re.sub(r'\.(?:pdf|docx?|xlsx?|msg)$', '', name, flags=re.I)
+    from proposal_engine.tender_fit import display_name
+    name = display_name(item.get('source') or item.get('source_path'))
     name = re.sub(r'\s*\(Q-?\d{6}\)\s*$', '', name, flags=re.I)
     clause = re.search(r'clause\s+[\d.]+', str(item.get('location') or ''), re.I)
     return ', '.join(filter(None, (name, clause.group(0) if clause else '')))
@@ -119,6 +119,8 @@ def rule_rows(part, pool, facts):
             values['subject'] = _subject_phrase(subjects)
         values['lump_sum'] = 'lump-sum ' if any(re.search(r'lump\s*-?\s*sum', text, re.I) for text in texts) else ''
         distinct = list(dict.fromkeys(references))
+        # "Scope of Work" adds nothing next to "Scope of Work, clause 3"
+        distinct = [ref for ref in distinct if not any(other != ref and other.startswith(ref + ', ') for other in distinct)]
         projects = [ref.split(': ', 1)[1] for ref in distinct if ref.startswith('Project No.: ')]
         if len(projects) == 1:
             values['package'] = f'Project No.: {projects[0]}'

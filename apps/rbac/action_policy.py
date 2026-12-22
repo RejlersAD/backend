@@ -337,7 +337,9 @@ def operation_action(request, view):
                              # The people picker serves only those who fill fields (Employee
                              # Master Data, work contacts); Finalize re-renders the proposal.
                              'technical_proposal_workspace_field_people': 'update',
-                             'technical_proposal_workspace_finalize': 'update'}
+                             'technical_proposal_workspace_finalize': 'update',
+                             # Confirming the tender's type of work changes what the next generation writes.
+                             'technical_proposal_workspace_work_type': 'update'}
         if operation in ('technical_proposal_workspace_evidence', 'technical_proposal_workspace_folder_update',
                          'technical_proposal_workspace_folder_source', 'technical_proposal_workspace_fields',
                          # DEC-TP-004: reading the tender analysis reads the proposal; queuing one changes it.

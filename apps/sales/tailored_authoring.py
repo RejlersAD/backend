@@ -20,7 +20,7 @@ GENERAL_METHOD = 'general_engineering.json'
 METHOD_FILES = {'drafting': 'as_built_drafting.json', 'feed': 'feed_engineering.json', 'study': 'engineering_study.json',
                 'detailed_design': 'detailed_design.json', 'epc': 'detailed_design.json',
                 'inspection': 'inspection_integrity.json', 'manpower': 'manpower_supply.json', 'pmc': 'pmc.json',
-                'hse_assurance': 'hse_assurance.json'}
+                'hse_assurance': 'hse_assurance.json', 'hse_studies': 'hse_studies.json'}
 METHOD_LISTS = ('understanding', 'objectives', 'scope_of_services', 'disciplines', 'inputs', 'roles', 'deliverables',
                 'review_process', 'qa', 'checks', 'hse', 'document_control', 'communication', 'risks', 'assumptions',
                 'exclusions', 'differentiators')
@@ -98,6 +98,12 @@ def official_title(analysis, crm_title=''):
     known = _title_words(crm_title)
     governing = (analysis or {}).get('governing') or {}
     titles = ((analysis or {}).get('fields') or {}).get('title') or []
+    # The scope document's own cover title names the work as the tender does (not an email subject or
+    # the CRM name); used when the tender has exactly one such title.
+    covers = {' '.join(str(item.get('value') or '').split()) for item in titles
+              if item.get('basis') == 'scope document cover' and item.get('verified')}
+    if len(covers) == 1:
+        return covers.pop()
     if 'title' in governing or 'title' in ((analysis or {}).get('needs_confirmation') or []):
         titles = [governing['title']] if governing.get('title') else []
     for item in titles:
@@ -160,8 +166,12 @@ def tidy_heading(text, title, client):
     capitalised sub-heading in sentence case keeping acronyms. The defined term COMPANY becomes the
     client's name; other long capitalised words ("CONTRACTOR") are written normally."""
     key = lambda value: re.sub(r'\W', '', str(value)).casefold()
+    letters = re.findall(r'[A-Za-z]', str(text))
+    in_capitals = bool(letters) and sum(letter.isupper() for letter in letters) >= 0.7 * len(letters)
     if key(text) == key(title):
         base = title
+    elif not in_capitals:   # already in normal case ("Package A – QRA and Related Studies"): as written
+        base = str(text)
     else:
         keep = {word for word in re.findall(r'[A-Za-z&/]+', title) if word.isupper() and len(word) > 1}
         words = []
@@ -200,12 +210,23 @@ def _method_file(name):
 
 
 def work_types(analysis):
-    """The tender's work types, strongest first: the classified type, then the types the analysis
-    found mixed with it (a FEED tender with study packages)."""
+    """The tender's work types: the ones a person confirmed (a mixed scope is confirmed as several),
+    else the classified type when the analysis is sure enough. An uncertain classification gives
+    none: no work-type method is chosen or mixed in by guess (RADAI_PROPOSAL_RULES §3)."""
     work = (analysis.get('classification') or {}).get('work_type') or {}
-    labels = {label.casefold(): key for key, label, _ in _work_type_options()}
-    found = [work.get('value')] + [labels.get(str(label).casefold()) for label in work.get('mixed_with') or []]
-    return [key for key in dict.fromkeys(found) if key]
+    known = {key for key, _, _ in _work_type_options()}
+    confirmed = (work.get('confirmed') or {}).get('values') or []
+    if confirmed:
+        return [key for key in dict.fromkeys(confirmed) if key in known]
+    if work.get('confidence') == 'low':
+        return []
+    return [work['value']] if work.get('value') in known else []
+
+
+def work_type_unconfirmed(analysis):
+    """True when the type of work is uncertain and no person has confirmed it."""
+    work = (analysis.get('classification') or {}).get('work_type') or {}
+    return not (work.get('confirmed') or {}).get('values') and work.get('confidence') == 'low'
 
 
 def _work_type_options():
@@ -245,7 +266,8 @@ def method_for(analysis):
     general = _method_file(GENERAL_METHOD)
     if not methods:
         return {**general, 'components': [{'work_type': 'general', 'title': general['title'],
-                                           'status': general.get('status')}]}
+                                           'status': general.get('status')}],
+                **({'unconfirmed': True} if work_type_unconfirmed(analysis) else {})}
     merged = _merge(methods)
     # The general method is the base: it fills only what the work-type methods do not cover.
     filled = [key for key in general if key not in merged]
@@ -307,6 +329,7 @@ def tender_values(analysis, facts):
         'work_order': work_order,
         'sites': ', '.join(sites) or '[Insert the work locations]',
         'client_standards': standards,
+        'acronyms': analysis.get('acronyms') or [],
         **quantity_values(analysis),
     }
 
@@ -390,6 +413,17 @@ def _document_number(pages):
     return ''
 
 
+def _scope_share(analysis, path):
+    """The share of a file's pages the tender analysis read as scope."""
+    total = scope = 0
+    for run in analysis.get('parts') or []:
+        if run.get('source') == path and run.get('from'):
+            pages = (run.get('to') or run['from']) - run['from'] + 1
+            total += pages
+            scope += pages if run.get('role') == 'scope' else 0
+    return scope / total if total else 0
+
+
 def scope_documents(sources, analysis, register=()):
     """[(number, code, title, [source], [(first page, last page)] or None)]: the tender's packages
     and the scope document of each. The package register (one TOR/SOW per package) comes first;
@@ -409,6 +443,11 @@ def scope_documents(sources, analysis, register=()):
     if out:
         return out
     runs = [run for run in analysis.get('parts') or [] if run.get('role') == 'scope' and run.get('source') in by_path]
+    # When the tender has a scope document of its own (a file that is mostly scope), a "scope of services"
+    # section inside another file (a contract annexure, a form) is not a further package.
+    dedicated = {path for path in {run['source'] for run in runs} if _scope_share(analysis, path) >= 0.6}
+    if dedicated:
+        runs = [run for run in runs if run['source'] in dedicated]
     if runs:
         grouped = {}
         for run in runs:
@@ -568,7 +607,7 @@ def technical_output_issues(requirements, outputs):
 def tailored_packages(sources, analysis, facts, register=()):
     """Every package with what its own scope document says (background, objectives, work,
     interfaces, deliverables, duration), for the scope and deliverables writers."""
-    from proposal_engine.scope_reader import read_scope
+    from proposal_engine.scope_reader import read_lots, read_scope
 
     basis = {str(p.get('code') or p.get('number')): p for p in (facts.get('_tender_basis') or {}).get('packages') or []}
     requirements = facts.get('_requirements') or []
@@ -579,24 +618,34 @@ def tailored_packages(sources, analysis, facts, register=()):
                  for page in _source_pages(source, first, last)]
         if not pages:
             continue
-        scope = read_scope(pages)
+        # Packages the scope document defines under its own headings ("PACKAGE A – …"): their services
+        # are listed per package; the rest of the document (shared requirements) is read as usual.
+        lots, rest = read_lots(pages)
+        scope = read_scope(rest if lots else pages)
+        scope['lots'] = lots
         source_path = _path(docs[0])
         rows = [row for row in requirements if (row.get('source_path') or row.get('source_file')) in {source_path, docs[0].get('source_name')}]
         for subject in ('background', 'objectives', 'work', 'interfaces', 'deliverables'):
             for item in scope[subject]:
                 item['answers'] = _answers(item, rows)
+        # The same scope read twice (one document filed under two names) is one package.
+        signature = tuple(' '.join(item['text'].split()).casefold() for subject in ('work', 'deliverables')
+                          for item in scope[subject]) + tuple(lot['title'] for lot in lots)
+        if signature and any(other.get('_signature') == signature for other in packages):
+            continue
         known = basis.get(code) or basis.get(str(number)) or {}
         duration = ((known.get('duration') or {}).get('value') if isinstance(known.get('duration'), dict)
                     else known.get('duration')) or (scope['periods'][0]['value'] if scope['periods'] else '')
         packages.append({'number': number, 'code': code, 'title': ' '.join(str(known.get('title') or title or '').split()),
                          'duration': duration, 'tor': '', 'document_number': _document_number(pages),
-                         'scope': scope, 'source': source_path})
+                         'scope': scope, 'source': source_path, '_signature': signature})
     if len(packages) == 1 and not packages[0]['title']:
         packages[0]['title'] = str(facts.get('tender_title') or '')
     if len(packages) == 1 and 'annual_staff' in controls:
         scope = packages[0]['scope']
         scope['work'] = [item for item in scope['work'] if not annual_staff_statement(item['text'])]
     for package in packages:
+        package.pop('_signature', None)
         package['title'] = package['title'] or f"Package {package['number']}"
     return packages
 
@@ -664,6 +713,18 @@ def has_scope(package, *subjects):
     return any((package.get('scope') or {}).get(subject) for subject in subjects or SCOPE_SUBJECTS)
 
 
+def without_repeats(texts):
+    """Each statement once (§5 "say each thing once"): a line repeated, or contained at the start of a
+    longer line of the same list, is left out; the first full wording is kept."""
+    keys = [tuple(re.findall(r'[a-z0-9]+(?:\.\d+)*', text.casefold())) for text in texts]
+    kept = []
+    for index, (text, key) in enumerate(zip(texts, keys)):
+        if key and not any(other[:len(key)] == key and (len(other) > len(key) or later < index)
+                           for later, other in enumerate(keys) if later != index):
+            kept.append(text)
+    return kept
+
+
 def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work', 'interfaces', 'duration')):
     """What this package's own scope document asks for, as Rejlers' understanding and commitments:
     background, objectives, the work Rejlers will carry out, the client's inputs and interfaces, and
@@ -685,6 +746,8 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
         texts = [t for t in texts if not re.search(r'\b(?:following|as\s+follows|below)\b', t, re.I)]
         if texts:
             blocks.append(_answering(_bullets(f"The work is to achieve the following for {client}:", texts), answers))
+    if 'work' in subjects and (package.get('scope') or {}).get('lots'):
+        blocks += lot_blocks(package, v)
     if 'work' in subjects:
         advisory = re.compile(
             r'^(?:the )?(?:contractor|consultant|supplier|vendor|bidder)\s+(?:should|may)\b', re.I)
@@ -706,6 +769,7 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
             return as_commitment(text, client)
 
         texts, answers = _scope_items(package, 'work', work_action)
+        texts = without_repeats(texts)
         if texts:
             blocks.append(_answering(_bullets('Rejlers will:', texts), answers))
         recommendations, recommendation_answers = _scope_items(
@@ -720,6 +784,38 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
             blocks.append(_answering(_bullets(f"Inputs, interfaces and exclusions specified by {client}:", texts), answers))
     if 'duration' in subjects and package.get('duration'):
         blocks.append(_p(f"The duration stated in the tender for this scope is {package['duration']}."))
+    return blocks
+
+
+def lot_name(lot, acronyms=()):
+    from proposal_engine.tender_analysis import title_case
+
+    title = title_case(lot['title'], set(acronyms)) if lot['title'].isupper() else lot['title']
+    return f"{lot['kind']} {lot['code']} – {title}"
+
+
+def lot_blocks(package, v):
+    """The packages one scope document defines, each with the services the tender lists under it (in
+    the proposal's terms), then the open choice of what Rejlers offers: never confirmed automatically
+    (RADAI_PROPOSAL_RULES §7)."""
+    from proposal_engine.scope_reader import as_statement
+
+    lots = package['scope']['lots']
+    blocks = [_p(f"The scope is organised in {len(lots)} packages. The services listed by {v['client']} "
+                 f"under each package are:")]
+    for lot in lots:
+        blocks.append({'type': 'heading', 'level': 3, 'text': lot_name(lot, v.get('acronyms') or ())})
+        groups = {}
+        for item in lot['items']:
+            text = as_statement(item['text'], v['client']).rstrip('.')
+            if text:
+                groups.setdefault(item.get('group') or '', []).append(text)
+        if not groups:
+            blocks.append(_p(f"The services of this package are as stated in {_terms_of_reference(package)}."))
+        for group, items in groups.items():
+            blocks.append(_bullets(f'{group}:' if group else '', items))
+    blocks.append(_p('[Insert the packages Rejlers offers for and, for each, the services delivered with Rejlers staff '
+                     'and those delivered through approved specialist subcontractors]'))
     return blocks
 
 
@@ -1393,7 +1489,9 @@ def deliverable_remarks(text, name):
         pieces.append('Format: ' + ', '.join(formats))
     if timing:
         pieces.append('Timing / issue: ' + '; '.join(timing))
-    remainder = text.replace(name, '', 1)
+    # Only the words after the deliverable's name; a clause the name was rewritten from is not printed.
+    found = str(text).casefold().find(str(name).casefold())
+    remainder = str(text)[found + len(name):] if found >= 0 and name else ''
     if not formats and not timing and re.search(r'\b(?:as built|for approval|for review|with all|including)\b',
                                                 remainder, re.I):
         pieces.append(' '.join(remainder.split())[:180])
@@ -1980,11 +2078,16 @@ def _point_to_earlier(blocks, state, number):
         if out and out[-1].get('pointer') == owner:
             continue
         heading = out.pop() if out and out[-1].get('type') == 'heading' else None
+        if out and out[-1].get('pointer') == owner:
+            # several repeated packages in a row: one pointer to the item that holds them all
+            out[-1] = {**_p(f"See {_item_ref(owner, state.get('titles'))}."), 'pointer': owner}
+            continue
         subject = (heading or {}).get('text') or ''
         if subject[1:2].islower():
             subject = subject[:1].lower() + subject[1:]
         where = _item_ref(owner, state.get('titles'))
-        out.append({**_p(f"For the {subject}, see {where}." if subject else f"See {where}."),
+        lead = 'For' if re.match(r'(?:how|what|why|who|when|where)\b', subject) else 'For the'
+        out.append({**_p(f"{lead} {subject}, see {where}." if subject else f"See {where}."),
                     'pointer': owner})
     return out
 
@@ -2156,6 +2259,11 @@ def tailored_section(section, analysis, facts, cfg, state=None):
             return [_p(f"For Rejlers' {SUBJECT_NAMES.get(name, 'answer')}, see {_item_ref(owner, titles)}.")]
         return writer(method, values)
 
+    if method and method.get('unconfirmed') and section.get('parts'):
+        work = (analysis.get('classification') or {}).get('work_type') or {}
+        findings.append(finding('ERROR', 'WORK_TYPE_UNCONFIRMED',
+                                f"{label}: the type of work is uncertain (read as {work.get('label') or 'not found'}); "
+                                f"confirm it, then generate again. Until then this section uses only the general method."))
     if method and method.get('status') != 'approved':
         drafts = [c['title'] for c in method.get('components') or [] if c.get('status') != 'approved'] or [method['title']]
         findings.append(finding('ERROR', 'METHOD_NOT_APPROVED',

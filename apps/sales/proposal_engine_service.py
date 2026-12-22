@@ -696,6 +696,29 @@ def _check_technical_output(content, pdf, docx):
     meta['technical_issues'] = issues
     content['build_findings'] = [f for f in content['build_findings'] if f.get('code') != 'TECHNICAL_CONFLICT']
     content['build_findings'].extend(finding('ERROR', 'TECHNICAL_CONFLICT', issue) for issue in issues)
+    _check_tender_fit(content)
+
+
+FIT_CODES = {'INTERNAL_FILE_NAME_PRINTED', 'TENDER_WORDING_PASTED', 'CLIENT_NAME_INCONSISTENT'}
+
+
+def _check_tender_fit(content):
+    """The written text checked against the tender (proposal_engine.tender_fit): internal file names,
+    pasted tender clauses, a client name the tender never uses. Each finding is on its section."""
+    from proposal_engine.tender_fit import section_fit
+    from .technical_proposal_authoring import finding
+
+    context = (content.get('build_meta') or {}).get('fit_context')
+    if not context:
+        return
+    found = section_fit(content.get('sections') or [], context)
+    content['build_findings'] = [f for f in content['build_findings'] if f.get('code') not in FIT_CODES]
+    for section in content.get('sections') or []:
+        section['findings'] = [f for f in section.get('findings') or [] if f.get('code') not in FIT_CODES]
+        for severity, code, message in found.get(section['key'], []):
+            item = finding(severity, code, f"{section['title']}: {message}") | {'section': section['key']}
+            section['findings'].append(item)
+            content['build_findings'].append(item)
 
 
 def finalize_blockers(content):
@@ -2408,6 +2431,15 @@ def _generate(quote, actor, job, report, selection):
     update_matrix(content, traceability, (latest.content.get('compliance_matrix') or []) if prior else [],
                   responses=responses)
     if tailored:
+        client_entry = next((item for item in (tailored_analysis.get('fields') or {}).get('client') or []
+                             if item.get('tier', 0) < 0), {})
+        content['build_meta']['fit_context'] = {
+            'company': ((cfg.get('company') or {}).get('short_name') or 'Rejlers'),
+            'source_paths': [s.get('source_path') or s.get('source_name') or '' for s in sources],
+            'crm_client': client_entry.get('value') or '',
+            'crm_mentions': client_entry.get('tender_mentions'),
+            'tender_client': ((tailored_analysis.get('client_contact') or {}).get('legal_name') or ''),
+        }
         _check_technical_output(content, pdf, docx)
     # The tender scope of this generation (DEC-TP-002); recorded with the version, not stored in it.
     content['_tender_scope'] = build_scope(facts=facts, provenance=provenance, pool=pool, config=cfg,

@@ -1833,6 +1833,13 @@ class QuoteViewSet(viewsets.ModelViewSet):
         return Response({'job': job}, status=status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK,
                         headers=headers)
 
+    @action(detail=True, methods=['post'], url_path='workspace/tender-analysis/work-type')
+    def technical_proposal_workspace_work_type(self, request, pk=None):
+        """A person confirms the tender's type of work; the next generation's methods follow it."""
+        from .tender_analysis import confirm_work_type
+        return Response(confirm_work_type(request.user, pk, dict(request.data)),
+                        headers={'Cache-Control': 'no-store, private'})
+
     @action(detail=True, methods=['get'], url_path=r'workspace/jobs/(?P<job_id>[^/]+)')
     def technical_proposal_workspace_job(self, request, pk=None, job_id=None):
         """Standard build job status; `latest` returns the proposal's most recent job."""

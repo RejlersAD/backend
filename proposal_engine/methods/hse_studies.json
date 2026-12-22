@@ -1,0 +1,105 @@
+{
+  "work_type": "hse_studies",
+  "title": "HSE impact assessment and HSE studies",
+  "status": "draft",
+  "approved_by": "",
+  "basis": "Normal practice for HSE impact assessments, process safety, environmental and occupational health studies in oil, gas and process facilities, written for the Rejlers method library. Not taken from any proposal; to be approved by a named Rejlers engineer.",
+  "purpose": "Give {client} HSE studies that identify the credible hazards and impacts of the facilities and activities in scope, assess the risks against the {client} acceptance criteria and show how they are reduced to as low as reasonably practicable (ALARP).",
+  "understanding": [
+    "{client} needs HSE studies that are technically sound, comply with its HSE requirements and give clear, ranked recommendations that its teams can act on.",
+    "For each study Rejlers agrees the study basis with {client} first, collects and verifies the input data, carries out the assessments and workshops with the {client} teams, and issues the reports through a documented review so that every recommendation can be traced to its basis."
+  ],
+  "objectives": [
+    "Agree the study basis, data, assumptions and acceptance criteria with {client} before the assessment starts",
+    "Identify the credible hazards, impacts and receptors of the facilities and activities in scope",
+    "Assess the risks against the {client} acceptance criteria and demonstrate ALARP",
+    "Record every recommendation with its owner and basis, and close the comments of {client}"
+  ],
+  "scope_of_services": [
+    ["Study basis", "Agree the scope, data, assumptions, scenarios and acceptance criteria of each study with {client}."],
+    ["Data collection and verification", "Collect the drawings, data and records, visit the site where needed and confirm that the data are adequate."],
+    ["Workshops", "Prepare, chair and record the HSE workshops with the {client} teams, and track the actions they raise."],
+    ["Assessment and modelling", "Carry out the assessments and the modelling with validated methods and the software agreed with {client}."],
+    ["Reporting and close-out", "Issue the draft and final reports, present the results and close the comments and recommendations."]
+  ],
+  "steps": [
+    ["Kick-off and study basis", "Agree the scope, the data, the assumptions and the acceptance criteria with {client}.", "Study basis and data request"],
+    ["Data collection and site visit", "Collect and verify the input data; visit the site where the study needs it.", "Data register and site visit record"],
+    ["Workshops and assessments", "Carry out the workshops and the assessments with the {client} teams.", "Workshop records and assessment files"],
+    ["Draft report and presentation", "Issue the draft report with its recommendations and present the results.", "Draft study report"],
+    ["Final report and close-out", "Answer the comments of {client}, issue the final report and the native files.", "Final study report, native files and comment register"]
+  ],
+  "durations": [5, 10, 20, 10, 10],
+  "inputs": [
+    "The study scope and the facilities, units or activities it covers",
+    "Process, layout and equipment data, drawings and models of the facilities in scope",
+    "The {client} HSE requirements, acceptance criteria and previous studies",
+    "Site access and the participation of the {client} teams in the workshops"
+  ],
+  "roles": [
+    ["Study manager", "Single point of contact for {client}; plans and controls the studies"],
+    ["Technical lead", "Owns the study basis, the methods and the technical quality of the results"],
+    ["Workshop chairman and scribe", "Chair and record the workshops"],
+    ["Engineers and specialists", "Carry out the assessments and the modelling"],
+    ["Document controller", "Data register, reports, native files and the comment register"]
+  ],
+  "mobilization": [
+    ["Letter of award", "Confirm the study manager and the technical lead", 3],
+    ["Kick-off meeting", "Agree the study basis, data request and schedule with {client}", 7],
+    ["Data and site access", "Receive the input data; arrange site visits and inductions", 14]
+  ],
+  "deliverables": [
+    "Study basis and data request",
+    "Workshop records and action registers",
+    "Draft and final study reports with recommendations",
+    "Native files of the models and calculations",
+    "Comment and recommendation close-out register"
+  ],
+  "review_process": [
+    "Every report is checked by the technical lead before it is issued to {client}.",
+    "Model inputs, assumptions and results are checked by an engineer who did not prepare them.",
+    "{client} comments ({review_period}) are answered in a comment register before the final issue."
+  ],
+  "qa": [
+    "A study quality plan based on the Rejlers quality management system",
+    "A study basis agreed with {client} before the assessment starts",
+    "Independent checking of the inputs, assumptions and results of each model",
+    "Review of every report by the technical lead before issue"
+  ],
+  "checks": [
+    "The input data are verified and recorded in the data register",
+    "The scenarios, assumptions and acceptance criteria are those agreed with {client}",
+    "Every recommendation has a basis, an owner and a status"
+  ],
+  "hse": [
+    ["Site visits", "All site visits under the {client} site rules, permits and escort"],
+    ["Stop work authority", "Rejlers staff stop and report any unsafe act or condition they observe"],
+    ["HSE responsibility", "[Insert the name of the Rejlers HSE coordinator for this contract]"]
+  ],
+  "document_control": [
+    "Reports, workshop records and registers are numbered and revised under the {client} document control procedure.",
+    "Native files of the models and calculations are issued with each report so that {client} can review and re-run them."
+  ],
+  "communication": [
+    ["Kick-off meeting", "At the start of each study", "Scope, study basis, data request and schedule"],
+    ["Progress report and meeting", "Weekly or as agreed", "Progress, data gaps, risks and open actions"],
+    ["Results presentation", "At the draft and final report", "Results, recommendations and comments"]
+  ],
+  "risks": [
+    ["Input data missing or out of date", "Data gaps listed at the start; assumptions agreed with {client} and recorded"],
+    ["Workshop participants not available", "Workshops scheduled with {client} at the kick-off; dates confirmed in advance"],
+    ["Late comments on the draft report", "Comment period agreed; open comments reported in the progress meetings"]
+  ],
+  "assumptions": [
+    "{client} provides the input data, site access and the participation of its teams in the workshops.",
+    "{client} review time ({review_period}) is outside the Rejlers time."
+  ],
+  "exclusions": [
+    "Implementation of the study recommendations, unless the tender includes it"
+  ],
+  "differentiators": [
+    "A study basis agreed with {client} before the work starts, so that the results are accepted the first time.",
+    "Recommendations traced to their basis and tracked to closure in one register."
+  ],
+  "tender_values": ["client", "work_order", "review_period", "sites", "duration"]
+}
