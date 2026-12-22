@@ -399,17 +399,10 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
             if not legacy_customer:
                 evidence = analysis_snapshot.get('unified_evidence', {})
                 resolved = evidence.get('selected', {}) if isinstance(evidence, dict) else {}
-                blocked = [field for field, key in (
-                    ('deal_name', 'project_name'), ('client_reference', 'tender_reference'),
-                    ('estimated_value', 'estimated_value'), ('currency', 'currency'),
-                    ('submission_due_date', 'due_date'), ('expected_close_date', 'expected_award_date'),
-                    ('scope_type', 'scope_type'), ('description', 'scope_summary'),
-                ) if isinstance(resolved.get(key), dict)
-                    and resolved[key].get('status') == 'manual_review_required']
-                if blocked:
-                    raise serializers.ValidationError({
-                        'source_token': f"Resolve conflicting evidence for: {', '.join(blocked)}. Reload after review.",
-                    })
+                # Conflicting evidence is never filled in below (only verified or
+                # likely values are). The reviewer settles it in the form: their
+                # entry, or a blank, is what is saved. The reviewed snapshot,
+                # conflict included, stays in the audit event.
                 defaults = {
                     'deal_name': ('project_name',),
                     'client_reference': ('tender_reference', 'rfq_reference', 'pr_reference', 'opportunity_reference'),
