@@ -82,7 +82,37 @@ def _hr_stage_candidates():
     if users:
         return users
     from apps.rbac.approval_eligibility import position_users
-    return _by_workload(list(position_users(HR_STAGE_FALLBACK_POSITIONS, 'enquiry_management')))
+    users = list(position_users(HR_STAGE_FALLBACK_POSITIONS, 'enquiry_management'))
+    if users:
+        return _by_workload(users)
+    # HR staff working the HR Help Desk usually have no general enquiry grant; they are still
+    # HR, so a Man Power Request's HR stage must never be left with nobody to approve it.
+    from apps.core import hr_help_desk
+    return _by_workload(hr_help_desk.hr_team())
+
+
+def is_hr_stage_decider(user, enquiry):
+    """Any HR Help Desk member may decide a Man Power Request's HR Approval stage."""
+    from apps.core import hr_help_desk
+    stages, index = requisition_stage_state(enquiry)
+    return bool(enquiry.inquiry_type == 'talent_requisition' and enquiry.approval_status == 'pending'
+                and enquiry.status not in ('resolved', 'closed', 'spam')
+                and 0 <= index < len(stages) and stages[index].get('key') == 'hr'
+                and user and user.is_authenticated and hr_help_desk.is_hr_staff(user)
+                and hr_help_desk.can_use_help_desk(user, 'update'))
+
+
+def heal_unassigned_requisitions(*, actor=None):
+    """Give stuck Man Power Requests (current stage without approver) an approver now."""
+    stuck = []
+    for row in Enquiry.objects.filter(inquiry_type='talent_requisition', approval_status='pending').exclude(
+            status__in=['resolved', 'closed', 'spam']).only('pk', 'requisition_details'):
+        stages, index = requisition_stage_state(row)
+        if 0 <= index < len(stages) and not stages[index].get('approver_id'):
+            stuck.append(row.pk)
+    for pk in stuck:
+        with transaction.atomic():
+            assign_unassigned_requisition_stage(Enquiry.objects.select_for_update().get(pk=pk), actor=actor)
 
 
 def assign_unassigned_requisition_stage(enquiry, *, actor=None):
@@ -176,7 +206,8 @@ def decide_requisition_stage(enquiry, *, actor, decision, comment='', allow_over
     if enquiry.approval_status != 'pending' or not (0 <= index < len(stages)):
         raise ValueError('There is no pending approval stage.')
     stage = stages[index]
-    if not allow_override and stage.get('approver_id') != actor.pk and enquiry.assigned_to_id != actor.pk:
+    if (not allow_override and stage.get('approver_id') != actor.pk and enquiry.assigned_to_id != actor.pk
+            and not is_hr_stage_decider(actor, enquiry)):
         raise PermissionError('Only the current stage approver may decide this requisition.')
 
     now = timezone.now()
@@ -333,6 +364,8 @@ def can_approve_enquiry(user, enquiry):
             and enquiry.approval_required and enquiry.approval_status == 'pending'
             and enquiry.status not in ('resolved', 'closed', 'spam')
             and requisition_current_approver_id(enquiry) == user.pk):
+        return True
+    if is_hr_stage_decider(user, enquiry):
         return True
     positions = _department_head_positions(enquiry.department)
     return eligible_approver(

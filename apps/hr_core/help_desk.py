@@ -181,6 +181,9 @@ class HelpDeskReportFileView(HelpDeskView):
 
 class HelpDeskListView(HelpDeskView):
     def get(self, request):
+        # Man Power Requests stuck at a stage with no approver get one as soon as HR looks.
+        from apps.core.enquiry_workflow import heal_unassigned_requisitions
+        heal_unassigned_requisitions(actor=request.user)
         params, now = request.query_params, timezone.now()
         views = _views(_queue(), request.user, now)
         view = params.get('view') or 'open'
