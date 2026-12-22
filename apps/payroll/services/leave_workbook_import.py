@@ -159,7 +159,7 @@ def _approved_by_month(code: str, year: int) -> dict[int, Decimal]:
     return dict(months)
 
 
-def build_plan(sheets: list[dict], year: int, summary: set[str] | None = None) -> list[dict]:
+def build_plan(sheets: list[dict], year: int, summary: set[str] | None = None, branch: str = 'RAD') -> list[dict]:
     counts = defaultdict(int)
     for sheet in sheets:
         if sheet['number']:
@@ -200,9 +200,9 @@ def build_plan(sheets: list[dict], year: int, summary: set[str] | None = None) -
             row['reason'] = f'Carry forward of {sheet["carryforward"]:.2f} days is above the limit for {year}.'
             continue
         record = EmployeeLeaveRecord.objects.filter(employee_code=code, year=year).first()
+        row['_branch'] = employee.branch if employee.branch in SUPPORTED_BRANCHES else branch
         if record is None and employee.branch not in SUPPORTED_BRANCHES:
-            row['reason'] = 'The employee has no branch (RAD or RIN) in RADAI, so no leave ledger can be created.'
-            continue
+            row['notes'].append(f'No branch on the employee record: the leave record is created under {branch}.')
         row['action'] = 'update' if record else 'create'
         row['_record'] = record
         if code != number:
@@ -224,7 +224,7 @@ def _apply_row(row: dict, year: int) -> None:
             employee_code=code, year=year, employee_name=_employee_name(employee),
             department=employee.department or None,
             job_title=employee.job_title_uae or employee.designation or employee.job_title_finland or None,
-            joining_date=employee.join_date, branch=employee.branch,
+            joining_date=employee.join_date, branch=row['_branch'],
         )
     else:
         record = EmployeeLeaveRecord.objects.select_for_update().get(pk=record.pk)
@@ -258,9 +258,9 @@ def _apply_row(row: dict, year: int) -> None:
     row['taken'] = record.total_taken
 
 
-def _run(data: bytes, file_name: str, year: int) -> dict:
+def _run(data: bytes, file_name: str, year: int, branch: str) -> dict:
     sheets, summary = read_workbook(data, year)
-    rows = build_plan(sheets, year, summary)
+    rows = build_plan(sheets, year, summary, branch)
     for row in rows:
         row['_file_name'] = file_name
         if row['action'] != 'skip':
@@ -287,18 +287,18 @@ def _summary(rows, data, year):
             'create': count('create'), 'skip': count('skip'), 'rows': public}
 
 
-def preview(data: bytes, file_name: str, year: int) -> dict:
+def preview(data: bytes, file_name: str, year: int, branch: str = 'RAD') -> dict:
     """What ``apply`` would do, worked out for real and then rolled back."""
     with transaction.atomic():
-        result = _run(data, file_name, year)
+        result = _run(data, file_name, year, branch)
         transaction.set_rollback(True)
     return result
 
 
-def apply(data: bytes, file_name: str, year: int, expected_hash: str) -> dict:
+def apply(data: bytes, file_name: str, year: int, expected_hash: str, branch: str = 'RAD') -> dict:
     """Save the import. Refused unless the file is the one that was previewed."""
     if not expected_hash or expected_hash != file_hash(data):
         raise WorkbookError('This is not the file that was previewed. Preview it again before saving.')
     with transaction.atomic():
-        return _run(data, file_name, year)
+        return _run(data, file_name, year, branch)
 

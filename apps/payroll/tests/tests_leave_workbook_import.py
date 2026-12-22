@@ -168,14 +168,12 @@ class LeaveWorkbookImportTests(LeaveLedgerBase):
         self.employee('22010')
         self.employee('22011', status='suspended')
         self.employee('22012')
-        self.employee('22013', branch='')
         data = workbook(
             dict(title='No number', number='Senior Engineer', carry=1),
             dict(title='Dup 1', number=22010, carry=1), dict(title='Dup 2', number=22010, carry=2),
             dict(title='Unknown', number=29999, carry=1),
             dict(title='Suspended', number=22011, carry=1),
             dict(title='Old year', number=22012, carry=1, year=2025),
-            dict(title='No branch', number=22013, carry=1),
         )
         rows = self.rows(self.post(data))
         reasons = {title: row['reason'] for title, row in rows.items()}
@@ -186,7 +184,14 @@ class LeaveWorkbookImportTests(LeaveLedgerBase):
         self.assertIn('No employee with number 29999', reasons['Unknown'])
         self.assertIn('suspended', reasons['Suspended'])
         self.assertIn('No "Year 2026" section', reasons['Old year'])
-        self.assertIn('no branch', reasons['No branch'])
+
+    def test_employee_without_branch_gets_the_workbook_branch(self):
+        self.employee('22013', branch='')
+        data = workbook(dict(title='A', number=22013, carry=1))
+        preview = self.post(data)
+        self.assertEqual(self.rows(preview)['A']['action'], 'create')
+        self.post(data, mode='apply', file_hash=preview.data['file_hash'])
+        self.assertEqual(EmployeeLeaveRecord.objects.get(employee_code='22013').branch, 'RAD')
 
     def test_sheet_missing_from_the_summary_is_left_out(self):
         self.employee('22001')

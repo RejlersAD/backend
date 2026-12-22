@@ -1789,14 +1789,17 @@ def sync_leave_data(request):
         year = int(request.data.get('year') or timezone.localdate().year)
     except (TypeError, ValueError):
         return Response({'error': 'Year must be a number.'}, status=400)
+    branch = (request.data.get('branch') or 'RAD').strip().upper()
+    if branch not in ('RAD', 'RIN'):
+        return Response({'error': 'Branch must be RAD or RIN.'}, status=400)
     mode = (request.data.get('mode') or 'preview').strip().lower()
     if mode not in ('preview', 'apply'):
         return Response({'error': 'Mode must be preview or apply.'}, status=400)
     data = upload.read()
     try:
         if mode == 'preview':
-            return Response(importer.preview(data, upload.name, year))
-        result = importer.apply(data, upload.name, year, request.data.get('file_hash') or '')
+            return Response(importer.preview(data, upload.name, year, branch))
+        result = importer.apply(data, upload.name, year, request.data.get('file_hash') or '', branch)
     except importer.WorkbookError as exc:
         return Response({'error': str(exc)}, status=400)
     audit(actor=request.user, action='payroll.leave_workbook_import', object_type='payroll.leave_year',
