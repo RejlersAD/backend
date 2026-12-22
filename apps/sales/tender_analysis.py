@@ -299,6 +299,10 @@ def run_analysis(quote, actor, job):
             f'{error.stage} exceeded {error.seconds} seconds; quantity/form review is required.'
         )
     analysis['table_errors'] = table_errors
+    analysis['duplicate_sources'] = precedence.get('duplicate_sources') or []
+    confirmed_work = _carried_confirmation(quote, job)
+    if confirmed_work:
+        analysis['classification']['work_type']['confirmed'] = confirmed_work
     analysis['source_guard'] = flagged
     analysis['excluded_sources'] = sorted(excluded)
     analysis['inputs'] = {'tender_sources': len(analysis['sources']), 'ai_used': False,
@@ -311,7 +315,9 @@ def run_analysis(quote, actor, job):
             'message': 'Tender analysis complete; proposal writing can begin'}
 
 
-ANALYSIS_VERSION = 26  # Client form tables keep their merged cells over pages; unreliable forms keep the client's pages.
+ANALYSIS_VERSION = 27  # Duplicate files read once; HSE studies work type; phases and glossaries do not vote;
+                        # defined terms are not part headings; the scope document's cover title.
+                        # 26: client form tables keep their merged cells over pages; unreliable forms keep the client's pages.
                         # 25: preserve approval triggers before wrapped client acronyms.
                         # 19: source-linked submission manifest and explicit instruction order.
                         # 18: include all explicitly numbered form pages when rebuilding the tender analysis.
@@ -324,6 +330,68 @@ ANALYSIS_VERSION = 26  # Client form tables keep their merged cells over pages; 
                         # 15: a form table's first row is a header only when it holds column titles;
                         # 16: a capitals form title may hold a number ("ATTACHMENT 2 …"); 17: bold terms beside
                         # their meanings as a definitions table, bold titles apart from their text, column widths
+
+
+MAX_WORK_TYPES = 3
+
+
+def work_type_options():
+    from proposal_engine.tender_analysis import WORK_TYPES
+
+    return [{'value': key, 'label': label} for key, label, _ in WORK_TYPES]
+
+
+def _carried_confirmation(quote, job):
+    """The work type a person confirmed for the same tender selection (same snapshot and sources),
+    kept when the analysis is run again; a changed tender is confirmed again."""
+    from .models import ProposalBuildJob
+
+    if (job.summary or {}).get('confirmed_work_type'):
+        return job.summary['confirmed_work_type']
+    earlier = ProposalBuildJob.objects.filter(
+        quote=quote, summary__mode=ANALYSIS_MODE, status='succeeded', source_snapshot=job.source_snapshot,
+        summary__has_key='confirmed_work_type').exclude(pk=job.pk).order_by('-created_at')
+    for item in earlier.only('pk', 'source_keys', 'summary').iterator():
+        if sorted(item.source_keys) == sorted(job.source_keys):
+            return item.summary['confirmed_work_type']
+    return None
+
+
+def confirm_work_type(actor, quote_id, payload):
+    """POST: a person confirms the tender's type of work (one to three work types) on the current
+    analysis. The proposal's methods follow it on the next generation. Audited."""
+    from django.utils import timezone
+
+    from .models import ProposalBuildJob
+    from .proposal_workspace_service import _quote
+    from .workflow import _audit
+
+    payload = payload or {}
+    values = payload.get('work_types')
+    known = {item['value']: item['label'] for item in work_type_options()}
+    if (not isinstance(payload, dict) or set(payload) - {'work_types'} or not isinstance(values, list)
+            or not 1 <= len(values) <= MAX_WORK_TYPES or not all(isinstance(v, str) and v in known for v in values)):
+        raise ValidationError({'work_types': f'Choose one to {MAX_WORK_TYPES} work types from the list.'})
+    values = list(dict.fromkeys(values))
+    with transaction.atomic():
+        quote = _quote(actor, quote_id, write=True, lock=True)
+        job = (ProposalBuildJob.objects.select_for_update()
+               .filter(quote=quote, summary__mode=ANALYSIS_MODE, status='succeeded').order_by('-created_at').first())
+        if job is None or not (job.summary or {}).get('analysis'):
+            raise ValidationError({'detail': 'Analyse the tender before confirming its type of work.'})
+        confirmed = {'values': values, 'labels': [known[value] for value in values],
+                     'by': getattr(actor, 'get_full_name', lambda: '')() or getattr(actor, 'username', ''),
+                     'at': timezone.now().isoformat()}
+        summary = dict(job.summary)
+        summary['confirmed_work_type'] = confirmed
+        summary['analysis'] = {**summary['analysis'], 'classification': {
+            **summary['analysis']['classification'],
+            'work_type': {**summary['analysis']['classification']['work_type'], 'confirmed': confirmed}}}
+        job.summary = summary
+        job.save(update_fields=['summary', 'updated_at'])
+        _audit(quote.deal, actor, 'technical_proposal_work_type_confirmed',
+               data={'quote_id': str(quote.pk), 'job_id': str(job.pk), 'work_types': values})
+    return {'confirmed': confirmed, 'job_id': str(job.pk)}
 
 
 def current_analysis(quote, snapshot, source_keys, *, job_id=None):
@@ -376,4 +444,5 @@ def analysis_projection(actor, quote_id):
         'analysis': (done.summary or {}).get('analysis') if done else None,
         'analysed_at': done.updated_at.isoformat() if done else None,
         'source_snapshot': done.source_snapshot if done else None,
+        'work_type_options': work_type_options(),
     }
