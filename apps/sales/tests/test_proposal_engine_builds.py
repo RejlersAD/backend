@@ -163,6 +163,24 @@ class AuthoredProposalTests(TestCase):
         self.assertTrue(b''.join(word.streaming_content).startswith(b'PK'))
         self.assertEqual(self.proposal_documents().filter(name__endswith='.docx').count(), 0)  # Word not in folder
 
+    def test_ai_usage_evidence_is_kept_in_the_version_and_the_ai_budget_ledger(self):
+        from apps.ai_budget.models import AISpend
+
+        def metered(payload, schema, **kwargs):
+            return {**fake_provider(payload, schema, **kwargs), 'provider': 'anthropic', 'model': 'claude-sonnet-5-5',
+                    'usage': {'available': True, 'input_tokens': 1000, 'output_tokens': 500}}
+
+        with patch('apps.sales.email_ai_provider.analyze_technical_proposal_sources', side_effect=metered):
+            meta = self.build().content['build_meta']
+        usage = meta['ai_usage']
+        self.assertGreater(usage['requests'], 0)
+        self.assertEqual((usage['completed'], usage['input_tokens']), (usage['requests'], 1000 * usage['requests']))
+        self.assertEqual([m['model'] for m in usage['models']], ['claude-sonnet-5-5'])
+        self.assertEqual(Decimal(usage['cost_usd']), Decimal('0.007') * usage['requests'])
+        spend = AISpend.objects.filter(source='technical-proposal', request_id=meta['job_id'])
+        self.assertEqual(spend.count(), usage['requests'])
+        self.assertEqual(sum(row.cost_usd for row in spend), Decimal(usage['cost_usd']))
+
     def test_content_is_traceable_and_unsupported_statements_are_removed(self):
         content = self.build().content
         self.assertEqual(content['template_version'], 'rejlers_authored_v1')
