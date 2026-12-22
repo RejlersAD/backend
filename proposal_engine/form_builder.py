@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import re
 
+from .form_tables import (block as table_block, continues, join, page_fills, page_lines, read_grid)
+
 BLANK = re.compile(r'[._…]*(?:_{3,}|\.{5,}|…{2,}|\.{2,}…|…\.{2,})[._…]*|\[\s*[…\.]{2,}\s*\]|\(\s*[…\.]{3,}\s*\)')
-RUNNING_HEAD = re.compile(r'page\s+\d+\s+of\s+\d+|^classification\s*:|^rfq\s*[:#]|^tender\s+no\.?\s*[:#]?\s*\S+$|^\d{1,3}$|^`$',
+RUNNING_HEAD = re.compile(r'page\s+\d+\s+(?:of|/)\s+\d+|^(?:[A-Za-z&]+\s+){0,2}classification\s*:|^rfq\s*[:#]|^tender\s+no\.?\s*[:#]?\s*\S+$|^\d{1,3}$|^`$',
                           re.I)
 PAGE_OF = re.compile(r'page\s+(\d+)\s+of\s+(\d+)', re.I)
 STOP = {'signed', 'copy', 'of', 'the', 'and', 'a', 'an', 'to', 'for', 'with', 'by', 'valid', 'completed', 'duly',
@@ -184,6 +186,9 @@ def _document_label(before, after):
     return ''
 
 
+FIELD_COLON = re.compile(r'[A-Za-z)]\s*:\s*$')   # a second label on the line ("… ____ Month: ____") names its own blank
+
+
 def mark_fields(text):
     """Blanks become `{{field:<label>}}`, the label being the words just before the blank."""
     out, last = [], 0
@@ -192,6 +197,7 @@ def mark_fields(text):
         after = text[match.end():]
         line_start = text.rfind('\n', 0, match.start()) + 1
         label = ('company name' if BIDDER_NAMED.match(after) else _document_label(before, after)
+                 or (_label(before) if out and FIELD_COLON.search(before) and last > line_start else '')
                  or _label(text[line_start:match.start()]) or _label(before))
         out.append(re.sub(r'[ \t]{2,}$', ' ', before) + '{{field:' + label + '}}')
         last = match.end()
@@ -274,8 +280,8 @@ def _title_layout(box, rules, width):
 
 
 def _answer_lines(rules, texts, areas, height):
-    """Ruled lines for a written answer (two or more alike, one under the other): (top, length) per
-    group. A line that starts right after a label ("Name ____") is that label's field, not an answer."""
+    """Ruled lines for a written answer (two or more alike, one under the other): (top, length,
+    number of lines) per group. A line that starts right after a label ("Name ____") is that label's field, not an answer."""
     lines = sorted((r for r in rules if r[3] <= 1.5 and r[2] - r[0] >= 150 and height * 0.09 < r[1] < height * 0.92
                     and not _inside((r[0], r[1], r[2], r[1]), areas)
                     and not any(0 <= r[0] + 2 - t[2] <= 152 and abs(t[3] - r[1]) <= 8 for t in texts)),
@@ -288,14 +294,29 @@ def _answer_lines(rules, texts, areas, height):
         else:
             groups.append([line])
     # Text between the lines (a label in each row) makes them a grid's rows, not a space to write in.
-    return [(group[0][1], group[0][2] - group[0][0]) for group in groups if len(group) >= 2
+    return [(group[0][1], group[0][2] - group[0][0], len(group)) for group in groups if len(group) >= 2
             and not any(group[0][1] < (t[1] + t[3]) / 2 < group[-1][1] and t[2] > group[0][0] - 150
                         and t[0] < group[0][2] for t in texts)]
 
 
+def _signing_area(page, table):
+    """True for the client's signing boxes: every text beside or inside the drawn boxes is a signing
+    label ("Signature", "Date", "Address" …), three or more of them."""
+    left, top, right, bottom = table.bbox
+    texts = []
+    for block in page.get_text('dict', clip=(0, top, page.rect.width, bottom))['blocks']:
+        for line in block.get('lines') or []:
+            middle = (line['bbox'][1] + line['bbox'][3]) / 2
+            text = ' '.join(''.join(span['text'] for span in line['spans']).split())
+            if text and top <= middle <= bottom:
+                texts.append(text)
+    return len(texts) >= 3 and all(LABEL_ONLY.match(text) for text in texts)
+
+
 def _signing_table(run, rules):
-    """Signing labels ("Signature", "Date", "Name" …) as one two-column table, in the order the client's
-    boxes print them: row by row (the rule above each label's box), left to right."""
+    """Signing labels ("Signature", "Date", "Name" …) as one table, in the order the client's boxes
+    print them: row by row (the rule above each label's box), left to right. Labels the client prints
+    side by side ("Signature … Date …") stay side by side."""
     top = min(item[1]['_signing'][1] for item in run) - 15
 
     def key(block):
@@ -306,9 +327,51 @@ def _signing_table(run, rules):
         tops = [y for rx0, y, rx1, _ in rules if top <= y <= centre and rx0 < box[2] + 120 and rx1 > box[2]]
         return (max(tops) if tops else box[1], box[0])
 
-    labels = [re.sub(r':\s*\{\{field:.*\}\}$', '', block['text']) for block in sorted((item[1] for item in run), key=key)]
+    ordered = sorted((item[1] for item in run), key=key)
+    labels = [re.sub(r':\s*\{\{field:.*\}\}$', '', block['text']) for block in ordered]
+    if pairs := _side_by_side(ordered, labels, key):
+        return pairs
     return {'type': 'table', 'columns': ['', ''], 'header': False, 'signing': True,
             'rows': [[label, f'{{{{field:{label}}}}}'] for label in labels]}
+
+
+def _side_by_side(ordered, labels, key):
+    """The signing table with two label/box pairs per row, as the client's boxes stand, or None."""
+    lefts = sorted({round(block['_signing'][0]) for block in ordered if block.get('_order') is None})
+    if len(lefts) < 2 or lefts[-1] - lefts[0] < 120:
+        return None
+    middle = (lefts[0] + lefts[-1]) / 2
+    rows = []   # [top, left label, right label]
+    for block, label in zip(ordered, labels):
+        side = 2 if block['_signing'][0] > middle else 1
+        top = key(block)[0]
+        if rows and abs(rows[-1][0] - top) <= 6 and rows[-1][side] is None and (side == 2 or rows[-1][2] is None):
+            rows[-1][side] = label
+        else:
+            rows.append([top, None, None])
+            rows[-1][side] = label
+    if not any(left and right for _, left, right in rows) or any(left is None for _, left, _ in rows[:1]):
+        return None
+    text, layout = [], []
+    for index, (_, left, right) in enumerate(rows):
+        cells, entry = ['', '', '', ''], [{}, {}, {}, {}]
+        if left:
+            cells[0], cells[1] = left, '{{field:%s}}' % left
+        else:   # a second right-hand label beside a tall box (Telephone over Fax number)
+            owner = next(i for i in range(index - 1, -1, -1) if rows[i][1])
+            entry[0] = entry[1] = None
+            for column in (0, 1):
+                layout[owner][column]['down'] = (layout[owner][column].get('down') or 1) + 1
+        if right:
+            cells[2], cells[3] = right, '{{field:%s}}' % right
+        else:
+            entry[1], entry[2], entry[3] = {'span': 3}, None, None
+        text.append(cells)
+        layout.append(entry)
+    if any(layout[i][1] and layout[i][1].get('span') and layout[i][1].get('down') for i in range(len(layout))):
+        return None
+    return {'type': 'table', 'columns': [], 'signing': True, 'rows': text, 'cell_layout': layout,
+            'column_shares': [18, 32, 18, 32]}
 
 
 def _pair_bare_labels(items):
@@ -380,6 +443,19 @@ def _bold_line(line):
     return all('bold' in span['font'].casefold() or span['flags'] & 16 for span in spans)
 
 
+def _other_size(above, box, text):
+    """A new text printed in clearly larger or smaller letters under a list or note."""
+    return (abs((above[3] - above[1]) - (box[3] - box[1])) > 1.8 and box[1] >= above[3] - 2 and text[:1].isupper())
+
+
+def _foot(page):
+    """Top of the page's foot when it prints its own page number there ("Page 1 of 3"), else its height."""
+    height = page.rect.height
+    tops = [line['bbox'][1] for block in page.get_text('dict')['blocks'] for line in block.get('lines') or []
+            if line['bbox'][1] > height * 0.88 and PAGE_OF.search(''.join(span['text'] for span in line['spans']))]
+    return min(tops) - 1 if tops else height
+
+
 def _beside(box, others):
     """A line printed just right of this one on the same row (a term and its definition)."""
     return any(abs(other[1] - box[1]) <= 2.5 and 5 <= other[0] - box[2] <= 80 for other in others)
@@ -413,22 +489,6 @@ def _pair_definitions(items):
     return out
 
 
-def _column_shares(table, count):
-    """The client's column widths (percent) from the PDF table's widest row, or None."""
-    try:
-        rows = [[cell for cell in row.cells] for row in table.rows]
-    except Exception:
-        return None
-    for cells in sorted(rows, key=lambda cells: -sum(1 for cell in cells if cell)):
-        if len(cells) == count and all(cells):
-            widths = [cell[2] - cell[0] for cell in cells]
-            total = sum(widths)
-            if total > 0 and all(width > 0 for width in widths):
-                return [round(100 * width / total, 1) for width in widths]
-        break
-    return None
-
-
 def _continuation_rules(page, tables):
     """Close a missing top border where parallel rules extend above the first detected row."""
     lines = []
@@ -446,73 +506,86 @@ def _continuation_rules(page, tables):
     return lines
 
 
-def _questionnaire_tables(table, raw):
-    """Merged cells are None, not answer boxes. Keep successive rows with the same physical columns together."""
-    groups = []
-    spanning = {}
-    for geometry, values in zip(table.rows, raw):
-        cells = []
-        for index, (box, value) in enumerate(zip(geometry.cells, values)):
-            if box:
-                spanning[index] = box
-            elif index in spanning and spanning[index][3] > geometry.bbox[1] + 1:
-                # Keep the width of a vertical merge, but never duplicate its text.
-                box = spanning[index]
-            if box:
-                cells.append((box, _clean(value or '')))
-        if not cells:
-            continue
-        widths = [box[2] - box[0] for box, _ in cells]
-        total = sum(widths)
-        shares = [round(100 * width / total, 2) for width in widths]
-        row = [re.sub(r'[ \t]*\n(?![ \t]*(?:name|signature|signed|date)\b)[ \t]*', ' ', value, flags=re.I)
-               for _, value in cells]
-        if not groups or groups[-1][2] != shares:
-            groups.append((geometry.bbox, [row], shares))
-        else:
-            bbox, rows, _ = groups[-1]
-            rows.append(row)
-            groups[-1] = (_union(bbox, geometry.bbox), rows, shares)
-    return groups
+def _running(pdf, first, last):
+    """The texts a controlled form repeats at the head or foot of its pages (document code, title,
+    classification, version). The head prints once, at the start of the form; the foot is page furniture."""
+    found = []
+    for number in range(first, last + 1):
+        page = pdf[number - 1]
+        height, seen = page.rect.height, []
+        for block in page.get_text('dict')['blocks']:
+            for line in block.get('lines') or []:
+                text = ' '.join(''.join(span['text'] for span in line['spans']).split())
+                if text and (line['bbox'][3] < height * 0.14 or line['bbox'][1] > height * 0.9):
+                    seen.append(_running_key(text))
+        found.append(seen)
+    if len(found) < 2:
+        return set()
+    counts = {}
+    for seen in found:
+        for key in set(seen):
+            counts[key] = counts.get(key, 0) + 1
+    return {key for key, count in counts.items() if key and count >= 2}
 
 
-def page_blocks(page):
-    """Blocks of one form page in reading order."""
-    height, width = page.rect.height, page.rect.width
+def _running_key(text):
+    return re.sub(r'\d+', '#', ' '.join(re.findall(r'[a-z0-9]+', str(text).casefold())))
+
+
+def _is_running(text, running):
+    key = _running_key(text)
+    if not key or not running:
+        return False
+    words = set(key.split())
+    return key in running or any(len(words & set(item.split())) >= 0.7 * len(words | set(item.split())) for item in running)
+
+
+def _table_running(grid, page, running):
+    """True when the table is the running head or foot of the page (its lines repeat on the others)."""
+    top, bottom = grid.bbox[1], grid.bbox[3]
+    if not running or not (bottom < page.rect.height * 0.14 or top > page.rect.height * 0.9):
+        return False
+    texts = [line.text for cell in grid.cells for line in cell['lines']]
+    return bool(texts) and sum(_is_running(text, running) for text in texts) >= len(texts) / 2
+
+
+def page_blocks(page, running=frozenset(), first=True):
+    """Blocks of one form page in reading order. A table keeps its positioned cells (`_grid`) for
+    `extract`, which joins tables that run over a page. `running` texts print once: the head on the
+    form's first page; the foot is left to the proposal's own pages."""
+    height, width, foot = page.rect.height, page.rect.width, _foot(page)
     tables, grids, data_areas = [], [], []
     found = page.find_tables().tables
     extra = _continuation_rules(page, found)
     if extra:
         found = page.find_tables(add_lines=extra).tables
-    for table in found:
-        raw = table.extract()
-        rows = [[_clean(cell or '').replace('\uf06f', '☐') for cell in row] for row in raw]
-        rows = [row for row in rows if any(row)]
-        cells = [cell for row in rows for cell in row]
-        if cells and sum(1 for cell in cells if cell) / len(cells) < 0.35:
-            # A signing grid (mostly empty boxes): its labels are the answers the bidder gives
-            # ("Signature with official seal      Date: ……" is two labels; the blanks are not part of them).
-            parts = [_clean(BLANK.sub('', part)).strip(' :') for row in raw for cell in row
-                     for part in re.split(r'\n|[ \t]{3,}', cell or '')]
-            labels = [part for part in parts if part]
-            if labels and all(GRID_LABEL.fullmatch(part) for part in labels):
-                grids.append((table.bbox, list(dict.fromkeys(labels))))
-            else:
-                data_areas.append(table.bbox)
-                tables.extend(_questionnaire_tables(table, raw))
-            continue
-        # A cell's text wrapped over several printed lines is one text; a list line keeps its own line.
-        rows = [[re.sub(r'[ \t]*\n(?![ \t]*(?:[•▪\-–]|\(?[a-z0-9]{1,3}[.)])\s)[ \t]*', ' ', cell) for cell in row]
-                for row in rows]
-        # An empty cell in a labelled row is an answer the bidder gives.
-        if not any('☐' in cell for cell in cells):
-            rows = [row[:1] + [cell or ('{{field:' + _label(row[0] or '') + '}}' if row[0] and index else cell)
-                               for cell in row[1:]] for index, row in enumerate(rows)]
-        if len(rows) >= 2 and len(rows[0]) >= 2:
-            data_areas.append(table.bbox)
-            tables.append((table.bbox, rows, _column_shares(table, len(rows[0]))))
-    grid_areas = [bbox for bbox, _ in grids]
     rules, boxes = _drawn(page)
+    marks = [box for box in boxes if any(_inside(box, [table.bbox]) for table in found)]
+    boxes = [box for box in boxes if box not in marks]
+    lines, fills = (page_lines(page, _symbols, marks), page_fills(page)) if found else ([], [])
+    for table in found:
+        if _signing_area(page, table):
+            grids.append((table.bbox, []))   # the client's signing boxes: their labels are read below
+            continue
+        grid = read_grid(table, lines, fills)
+        if grid is None:
+            continue
+        if _table_running(grid, page, running) and not (first and grid.bbox[1] < height / 2):
+            data_areas.append(table.bbox)
+            continue
+        texts = [line.text for cell in grid.cells for line in cell['lines']]
+        blank = sum(1 for cell in grid.cells if not cell['lines'])
+        parts = [_clean(BLANK.sub('', part)).strip(' :') for text in texts for part in re.split(r'[ \t]{3,}', text)]
+        labels = [part for part in parts if part]
+        if labels and blank > 0.65 * len(grid.cells) and all(GRID_LABEL.fullmatch(part) for part in labels):
+            grids.append((table.bbox, list(dict.fromkeys(labels))))   # a signing grid: labels and empty boxes
+            continue
+        if not texts:
+            continue
+        data_areas.append(table.bbox)
+        grid.title = grid.bbox[3] < height * 0.14   # the form's own title block: nothing to answer in it
+        tables.append(grid)
+    grid_areas = [bbox for bbox, _ in grids]
     items, since_signing, texts = [], 99, []   # items: (top, block, box)
     page_text = [block for block in page.get_text('dict')['blocks'] if block.get('type') == 0]
     # Plain lines that start a text (first in their block, or after a bold line): a bold line beside one
@@ -531,17 +604,19 @@ def page_blocks(page):
         for line in block['lines']:
             text = ''.join(_symbols(span) for span in line['spans']).strip()
             box, top = tuple(line['bbox']), line['bbox'][1]
-            if _inside(box, data_areas):
+            if _inside(box, data_areas) or top >= foot:
                 continue
             if not text or ((top < height * 0.09 or top > height * 0.92) and RUNNING_HEAD.search(text)):
+                continue
+            if _is_running(text, running) and (top < height * 0.14 and not first or top > height * 0.9):
                 continue
             if RUNNING_HEAD.search(text) and len(text) < 90 and (top < height * 0.12 or top > height * 0.9):
                 continue
             texts.append(box)
             last = segments[-1][-1] if segments else None
-            same_line = bool(last) and abs(last[2][3] - box[3]) <= 2 and box[0] >= last[2][2] - 1
+            same_line = bool(last) and (abs(last[2][3] - box[3]) <= 2 or _same_middle(last[2], box)) and box[0] >= last[2][2] - 1
             if (same_line and last[1] and not _bold_line(line) and box[0] - last[2][2] >= 5
-                    and not text.startswith(':') and not last[0].rstrip().endswith(':')):
+                    and not text.startswith((':', '–', '- ')) and not last[0].rstrip().endswith(':')):
                 same_line = False   # a bold term and its plain meaning beside it ("Purpose" "……"): two texts
             if re.fullmatch(r'[:.\-–]+', text) and not same_line:
                 continue   # the ":" column of a signing block ("TITLE" ":" on one line stays a label)
@@ -565,7 +640,8 @@ def page_blocks(page):
             # A bold title or term starts its own text, and so does the plain text after it ("1. Disclosure"
             # over its clause; a definition's term under the definition before it).
             if (not segments or tick or LABEL_LINE.match(text) or LABEL_LINE.match(last[0])
-                    or LABEL_BARE.match(last[0]) or bold != last[1] or (bold and _beside(box, starts))):
+                    or LABEL_BARE.match(last[0]) or bold != last[1] or (bold and _beside(box, starts))
+                    or _other_size(last[2], box, text)):
                 segments.append([])
             segments[-1].append((f'☐ {text}' if tick and not text.startswith('☐') else text, bold, box))
         for lines in segments:
@@ -588,23 +664,12 @@ def page_blocks(page):
         for offset, label in enumerate(label for label in labels if f'{label.casefold()}:' not in asked):
             items.append((bbox[1] + offset * 0.01, {'type': 'paragraph', 'text': f'{label}: {{{{field:{label}}}}}',
                                                     '_signing': tuple(bbox), '_order': offset}, None))
-    for top, length in _answer_lines(rules, texts, data_areas + grid_areas, height):
+    for top, length, count in _answer_lines(rules, texts, data_areas + grid_areas, height):
         x0 = next((r[0] for r in rules if r[1] == top), 0)
-        items.append((top, {'type': 'paragraph', 'text': ANSWER_LINE, 'answer_line': True}, (x0, top, x0 + length, top)))
-    for bbox, rows, shares in tables:
-        header = len(rows) > 1 and len(rows[0]) > 1 and not rows[0][0].isdigit() and _header_row(rows[0])
-        def marked(cell):
-            return mark_fields(cell.replace('\uf06f', '☐'))
-
-        table = {'type': 'table', 'columns': [marked(c) for c in rows[0]] if header else [],
-                 'rows': [[marked(c) for c in row] for row in rows[1 if header else 0:]]}
-        # Leave narrow choice and year cells blank on paper, without guessing a response.
-        blanks = sum(cell == '' for row in table['rows'] for cell in row)
-        if blanks:
-            table['open_cells'] = blanks
-        if shares:
-            table['column_shares'] = shares   # the client's column widths
-        items.append((bbox[1], table, tuple(bbox)))
+        items.append((top, {'type': 'paragraph', 'text': '\n'.join([ANSWER_LINE] * count), 'answer_line': True},
+                      (x0, top, x0 + length, top)))
+    for grid in tables:
+        items.append((grid.bbox[1], {'type': 'table', '_grid': grid}, grid.bbox))
     ordered, run = [], []
     for item in sorted(items, key=_reading_order(items, width)) + [(None, {'type': 'end'}, None)]:
         if item[1].get('_signing'):
@@ -656,7 +721,7 @@ def _flow(text):
     out = lines[:1]
     for line in lines[1:]:
         # (a number needs its full stop or a second level: "Attachment" / "1 of this Appendix" runs on)
-        if re.match(r'^(?:[A-Za-z]\)|\(?[ivx]+\)|\d+(?:\.\d+)*\.\s|\d+(?:\.\d+)+\s|[•\-–]\s|ITEM\s+\d+\s*(?::|$)'
+        if re.match(r'^(?:[A-Za-z]\)|\(?[ivx]+\)|\d+(?:\.\d+)*\.\s|\d{1,2}\.(?=["“A-Z])|\d+(?:\.\d+)+\s|[•\-–]\s|ITEM\s+\d+\s*(?::|$)'
                     r'|[A-Z]{4,},?$)', line) \
                 or re.match(r'^\([A-Z]\)\s', line) and re.search(r'[.:;]\s*$', out[-1]) \
                 or out[-1].rstrip().endswith(':') \
@@ -695,10 +760,136 @@ def _clause_break(match):
 
 
 def extract(pdf, first, last):
-    blocks = []
+    blocks = _form_blocks(pdf, first, last)
+    for block in blocks:
+        block.pop('_reliable', None), block.pop('_repeated', None)
+    return blocks
+
+
+def _form_blocks(pdf, first, last):
+    running, blocks = _running(pdf, first, last), []
     for number in range(first, last + 1):
-        blocks += page_blocks(pdf[number - 1])
-    return _form_layout(_join_blocks(blocks))
+        found = page_blocks(pdf[number - 1], running, first=number == first)
+        # A table that runs over the page is one table: its last part, then the next page's first block.
+        if blocks and found and '_grid' in blocks[-1] and '_grid' in found[0] \
+                and continues(blocks[-1]['_grid'], found[0]['_grid']):
+            blocks[-1] = {'type': 'table', '_grid': join(blocks[-1]['_grid'], found[0]['_grid'])}
+            found = found[1:]
+        blocks += found
+    out = []
+    for block in blocks:
+        if '_grid' not in block:
+            out.append(block)
+            continue
+        table = table_block(block['_grid'], _header_row)
+        if table is None:
+            continue
+        for row, cells in zip(table['rows'], table['cell_layout']):
+            for column, value in enumerate(row):
+                row[column] = mark_fields(value)
+        out.append(table)
+    return _form_layout(_join_blocks(out))
+
+
+WORDS = re.compile(r'[^\W_]+')
+
+
+def tables_of(page):
+    return [table.bbox for table in page.find_tables().tables]
+
+
+def _shaded_outside(page, tables):
+    """True when the client drew shaded label or note boxes that are not part of any table (a highlighted
+    word is not a box): the rebuilt form would lose them."""
+    height = page.rect.height
+    for (x0, y0, x1, y1), rgb in page_fills(page):
+        if y1 < height * 0.1 or y0 > height * 0.9 or _inside((x0, y0, x1, y1), tables) or x1 - x0 < 40 or y1 - y0 < 9:
+            continue
+        lines = [line for block in page.get_text('dict', clip=(x0, y0, x1, y1))['blocks'] for line in block.get('lines') or []
+                 if ''.join(span['text'] for span in line['spans']).strip()]
+        if lines and y1 - y0 > 1.7 * (lines[0]['bbox'][3] - lines[0]['bbox'][1]) - 1:
+            return True
+    return False
+
+
+def printed_area(pdf, first, last):
+    """The part of the client's pages that holds anything, the same on every page of the form: its
+    white margins are left out when the pages themselves are printed, so the text stays readable."""
+    import pymupdf
+
+    area, whole = pymupdf.Rect(), pdf[first - 1].rect
+    for number in range(first, last + 1):
+        page = pdf[number - 1]
+        if page.rect != whole:
+            return None
+        for box in ([block['bbox'] for block in page.get_text('dict')['blocks']]
+                    + [drawing['rect'] for drawing in page.get_drawings()]
+                    + [annotation.rect for annotation in page.widgets() or []]):
+            area |= pymupdf.Rect(box)
+    area = (area + (-8, -8, 8, 8)) & whole
+    return None if area.is_empty or area.width < whole.width * 0.4 or area.height < whole.height * 0.25 else area
+
+
+def _same_middle(left, right):
+    """Two texts on one line although a symbol makes one of them taller ("Pass" "– Put a tick mark (✓)")."""
+    return (abs((left[1] + left[3]) - (right[1] + right[3])) <= 2 and abs(left[3] - right[3]) <= 5)
+
+
+def fidelity(pdf, first, last, blocks):
+    """How completely the rebuilt form carries the client's pages: {'ok', 'missing', 'share', 'reason'}.
+    Every word (running heads aside) and every tick box of the pages must be in the blocks, and every
+    table must have resolved to one clean grid."""
+    from collections import Counter
+
+    running, wanted, boxes, lost_layout = _running(pdf, first, last), Counter(), 0, False
+    for number in range(first, last + 1):
+        page = pdf[number - 1]
+        height, foot = page.rect.height, _foot(page)
+        lost_layout = lost_layout or _shaded_outside(page, tables_of(page))
+        for block in page.get_text('dict')['blocks']:
+            for line in block.get('lines') or []:
+                if line['bbox'][1] >= foot:
+                    continue
+                text = ''.join(_symbols(span) for span in line['spans'])
+                top = line['bbox'][1]
+                if _is_running(text, running) or (RUNNING_HEAD.search(' '.join(text.split())) and len(' '.join(text.split())) < 90
+                                                  and (top < height * 0.12 or top > height * 0.9)):
+                    continue
+                boxes += text.count('☐')
+                wanted.update(word.casefold() for word in WORDS.findall(text))
+        boxes += len(_drawn(page)[1])
+    texts = []
+    for block in blocks:
+        texts += [str(block.get('text') or ''), *(str(item) for item in block.get('items') or [])]
+        for row in ([block['columns']] if block.get('columns') else []) + list(block.get('rows') or []):
+            texts += [str(cell) for cell in row]
+        if block.get('definition'):
+            texts.append(block['definition'])
+        texts.append(block.get('_repeated') or '')   # header rows the client prints on every page, kept once
+    built = '\n'.join(texts)
+    have = Counter(word.casefold() for word in WORDS.findall(re.sub(r'\{\{field:[^}]*\}\}', ' ', built)))
+    missing = wanted - have
+    # A row number spread over its cell ("1   0") is one number in the rebuilt form.
+    joined = Counter(digit for word, count in (have - wanted).items() if word.isdigit() for digit in word * count)
+    missing -= Counter({word: count for word, count in joined.items() if word in missing})
+    total = sum(wanted.values())
+    lost = sum(missing.values())
+    share = 1 - lost / total if total else 0.0
+    reason = ''
+    if not total:
+        reason = 'the pages have no readable text'
+    elif share < MIN_WORDS:
+        reason = f'{lost} of {total} words could not be placed'
+    elif built.count('☐') != boxes:
+        reason = f"{built.count('☐')} of {boxes} tick boxes were read"
+    elif any(block.get('_reliable') is False for block in blocks):
+        reason = 'a table could not be resolved to clean rows and columns'
+    elif lost_layout:
+        reason = 'answer boxes drawn outside a table could not be rebuilt'
+    return {'ok': not reason, 'share': round(share, 4), 'missing': sorted(missing)[:30], 'reason': reason}
+
+
+MIN_WORDS = 0.985
 
 
 def _form_layout(blocks):
@@ -818,6 +1009,13 @@ def read_forms(path, requests):
         heads = page_heads(pdf)
         for key, title in requests:
             spans = locate(pdf, title, heads)
-            if spans:
-                found[key] = [{'pages': list(span), 'blocks': extract(pdf, *span)} for span in spans]
+            for span in spans:
+                blocks = _form_blocks(pdf, *span)
+                checked = fidelity(pdf, *span, blocks)
+                for block in blocks:
+                    block.pop('_reliable', None), block.pop('_repeated', None)
+                # `original`: the rebuilt form is not a faithful copy, so the client's own pages print.
+                found.setdefault(key, []).append({'pages': list(span), 'blocks': blocks, 'fidelity': checked,
+                                                  **({} if checked['ok'] else {
+                                                      'original': True, 'original_reason': checked['reason']})})
     return found

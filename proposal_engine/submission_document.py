@@ -30,8 +30,8 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
 from lxml import etree
 
-from .rich_blocks import (W_NS, block_elements, element_blocks, fill_blocks, is_rich, paragraph_element,
-                          plain_to_rich, upload_titles as _upload_titles, w)
+from .rich_blocks import (FIGURE, LANDSCAPE_WIDTH, TABLE_GAP, W_NS, _space_before, block_elements, element_blocks,
+                          fill_blocks, is_rich, paragraph_element, plain_to_rich, upload_titles as _upload_titles, w)
 
 ANCHOR = 'RADAIPG'
 TOKEN = re.compile(r'\{\{(\w+)\}\}')
@@ -300,10 +300,11 @@ def _first_paragraph(elements):
 class _Images:
     """Uploaded documents as page pictures in the Word file (scans keep their own look)."""
 
-    def __init__(self, document, text_width, text_height):
+    def __init__(self, document, text_width, text_height, turned_height):
         self.document, self.width, self.height = document, text_width, text_height
+        self.turned_height = turned_height   # the text height of a landscape page
 
-    def elements(self, pictures, break_first=False, first_scale=1.0):
+    def elements(self, pictures, break_first=False, first_scale=1.0, turned=None):
         """`first_scale` < 1: the first page shares its page with the heading above it (tailored builds)."""
         out = []
         for index, path in enumerate(pictures):
@@ -313,6 +314,8 @@ class _Images:
                 ratio = image[0].rect.height / image[0].rect.width
             limit = int(self.height * (first_scale if index == 0 else 1.0))
             width = self.width
+            if turned is not None and ratio < 0.9:   # a client's landscape page keeps its reading size
+                width, limit = LANDSCAPE_WIDTH * EMU_PER_TWIP, int(self.turned_height * (first_scale if index == 0 else 1.0))
             height = int(width * ratio)
             if height > limit:
                 height, width = limit, int(limit / ratio)
@@ -326,7 +329,121 @@ class _Images:
             run = etree.SubElement(p, w('r'))
             etree.SubElement(run, w('drawing')).append(inline)
             out.append(p)
+            if turned is not None and ratio < 0.9:
+                turned.append(p)
         return out
+
+
+def _landscape_section(document, sect):
+    """Section properties of a turned page with the template's own margins, header and footer: the
+    same content, its right-hand tab moved to the wider page."""
+    turned = copy.deepcopy(sect)
+    size = turned.find(w('pgSz'))
+    width, height = size.get(w('w')), size.get(w('h'))
+    size.set(w('w'), height)
+    size.set(w('h'), width)
+    size.set(w('orient'), 'landscape')
+    margin = turned.find(w('pgMar'))
+    text = int(width) - int(margin.get(w('left'))) - int(margin.get(w('right')))
+    wide = int(height) - int(margin.get(w('left'))) - int(margin.get(w('right')))
+    kinds = {w('headerReference'): (RT.HEADER, 'header'), w('footerReference'): (RT.FOOTER, 'footer')}
+    for reference in [child for child in turned if child.tag in kinds]:
+        relation, name = kinds[reference.tag]
+        part = document.part.related_parts[reference.get(qn('r:id'))]
+        partname = document.part.package.next_partname(f'/word/{name}%d.xml')
+        clone = type(part).load(partname, part.content_type, etree.tostring(part.element), part.package)
+        clone.rels.update({key: rel for key, rel in part.rels.items()})
+        for tab in clone.element.iter(w('tab')):
+            if tab.get(w('pos')) and abs(int(tab.get(w('pos'))) - text) <= 60:
+                tab.set(w('pos'), str(wide))
+        reference.set(qn('r:id'), document.part.relate_to(clone, relation))
+    return turned
+
+
+def _section_end(properties):
+    """An (almost invisible) paragraph that ends a section with these page properties."""
+    paragraph = etree.Element(w('p'))
+    ppr = etree.SubElement(paragraph, w('pPr'))
+    spacing = etree.SubElement(ppr, w('spacing'))
+    for key, value in (('before', '0'), ('after', '0'), ('line', '20'), ('lineRule', 'exact')):
+        spacing.set(w(key), value)
+    ppr.append(copy.deepcopy(properties))
+    return paragraph
+
+
+def _ends_section(element):
+    return element.tag == w('p') and element.find(f'{w("pPr")}/{w("sectPr")}') is not None
+
+
+def _blank(element):
+    return (element.tag == w('p') and not _text(element).strip() and not _ends_section(element)
+            and element.find(f'.//{w("drawing")}') is None and element.find(f'.//{w("br")}') is None)
+
+
+def _drop_page_break(element):
+    """Without the page break it starts with: the new section already starts a page."""
+    if element.tag != w('p'):
+        return
+    for node in element.findall(f'{w("pPr")}/{w("pageBreakBefore")}'):
+        node.getparent().remove(node)
+    for run in element.findall(w('r')):
+        for node in run:
+            if node.tag == w('br') and node.get(w('type')) == 'page':
+                run.remove(node)
+                return
+            if node.tag in (w('t'), w('drawing')):
+                return
+
+
+def _place_wide_tables(content, wide, portrait, landscape):
+    """A table too wide for the portrait page prints on a landscape page, with the heading above it;
+    the pages before and after it stay portrait."""
+    def heading(element):
+        style = element.find(f'{w("pPr")}/{w("pStyle")}') if element.tag == w('p') else None
+        return style is not None and str(style.get(w('val')) or '').startswith('Heading')
+
+    for table in wide:
+        start = content.index(table)
+        while start and (heading(content[start - 1]) or _blank(content[start - 1])):
+            start -= 1
+        if all(element.tag == w('p') and not _ends_section(element) and len(_text(element)) < 200
+               for element in content[:start]) and start <= 5:
+            start = 0   # a title and a line or two above the table: no page of their own
+        while start < content.index(table) and _blank(content[start]):
+            del content[start]
+        if start and _ends_section(content[start - 1]):
+            del content[start - 1]   # right after another wide table: the same landscape section goes on
+        else:
+            _drop_page_break(content[start])
+            content.insert(start, _section_end(portrait))
+        content.insert(content.index(table) + 1, _section_end(landscape))
+    return content
+
+
+def _finish_sections(body, sect):
+    """No blank page after a landscape section, and page numbers that run on through every section."""
+    ends = [element for element in body if _ends_section(element)]
+    for element in ends:
+        properties = element.find(f'{w("pPr")}/{w("sectPr")}')
+        if properties.find(w('pgSz')).get(w('orient')) != 'landscape':
+            continue
+        after = element.getnext()
+        while after is not None and after is not sect and _blank(after) and after.getnext() is sect:
+            blank, after = after, after.getnext()
+            body.remove(blank)
+        if after is sect:   # the last page of the document is this landscape page
+            body.remove(element)
+            body.replace(sect, copy.deepcopy(properties))
+            break
+        _drop_page_break(after)
+    seen = False
+    for properties in body.iter(w('sectPr')):
+        number = properties.find(w('pgNumType'))
+        if number is None or number.get(w('start')) is None:
+            continue
+        if seen:
+            del number.attrib[w('start')]
+        seen = True
 
 
 def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, field_pictures=None):
@@ -344,14 +461,18 @@ def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, 
     margin = sect.find(w('pgMar'))
     text_w = (page_w - int(margin.get(w('left'))) - int(margin.get(w('right')))) * EMU_PER_TWIP
     text_h = (page_h - int(margin.get(w('top'))) - int(margin.get(w('bottom'))) - 1700) * EMU_PER_TWIP
-    images = _Images(document, text_w, text_h)
+    images = _Images(document, text_w, text_h, (
+        page_w - int(margin.get(w('top'))) - int(margin.get(w('bottom'))) - 300) * EMU_PER_TWIP)
     pictures = pictures or {}
-    anchor_keys = {}
+    anchor_keys, landscape, wide = {}, None, []
 
     def upload_writer(block):
         found = pictures.get(_norm(block['title']))
         if not found:
             return None
+        if block['title'].startswith(FIGURE):   # a client's own form page: its first page under the heading
+            return images.elements(found, break_first=bool(block.get('new_page')),
+                                   first_scale=1.0 if block.get('new_page') else 0.86, turned=wide)
         if block['title'].startswith(ENCLOSED_INLINE):   # right under its heading, on the same page
             return images.elements(found, first_scale=0.86)
         return images.elements(found, break_first=block['title'].startswith(ENCLOSED))
@@ -415,7 +536,8 @@ def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, 
                                 rpr.remove(old)
                         etree.SubElement(rpr, w('sz')).set(w('val'), '22')
                     title_p.addnext(note)
-            content = block_elements(entry['blocks'], upload_writer, picture_writer)
+            wide.clear()
+            content = block_elements(entry['blocks'], upload_writer, picture_writer, wide)
             if entry.get('divider') and content:   # the text starts on the page after its divider
                 first = content[0]
                 if first.tag != w('p'):
@@ -427,8 +549,11 @@ def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, 
                     first.insert(0, ppr)
                 if ppr.find(w('pageBreakBefore')) is None:
                     ppr.insert(1 if ppr.find(w('pStyle')) is not None else 0, etree.Element(w('pageBreakBefore')))
+            if wide:
+                landscape = landscape if landscape is not None else _landscape_section(document, sect)
+                content = _place_wide_tables(content, wide, sect, landscape)
             target = (next(p for p in group[1].iter(w('p')) if _text(p).strip()) if entry.get('divider')
-                      else _first_paragraph(content))
+                      else _first_paragraph([e for e in content if not _ends_section(e)]))
             group += content
         if anchors and target is not None:
             index = len(anchor_keys)
@@ -436,6 +561,8 @@ def compose(layout_path, values, entries, out, *, anchors=False, pictures=None, 
             _anchor(target, index)
         for element in group:
             sect.addprevious(element)
+    if landscape is not None:
+        _finish_sections(body, sect)
     for root in [body] + [rel.target_part.element for rel in document.part.rels.values()
                           if rel.reltype in (RT.HEADER, RT.FOOTER)]:
         _fill(root, values)
@@ -608,9 +735,15 @@ def _see_owner(block, owner):
 def _unanswered_tables(blocks):
     """Recount current answers after edits. Do not treat merged header padding as a question."""
     for block in blocks:
+        if block.get('type') == 'figure' and block.get('form_page'):
+            yield 'original page'   # printed as the client issued it: completed on the page itself
+            continue
         if block.get('type') != 'table' or block.get('source') != 'client_form':
             continue
         rows = block.get('rows') or []
+        if block.get('cell_layout'):
+            yield from _unanswered_cells(rows, block['cell_layout'])
+            continue
         parents = {str(row[0]).rsplit('.', 1)[0] for row in rows if row and re.fullmatch(r'\d+(?:\.\d+)+', str(row[0]))}
         for row in rows:
             if not row:
@@ -630,6 +763,28 @@ def _unanswered_tables(blocks):
                     answers = row[2:] if re.fullmatch(r'\d+(?:\.\d+)*', str(row[0])) else row[1:]
                     if answers and not any(str(cell).strip() for cell in answers):
                         yield 'blank row'
+
+
+def _unanswered_cells(rows, layout):
+    """The rows of a client's table whose answer cells are still blank. One entry answers a row of
+    choices (Yes / No / N/A); a row of years needs them all."""
+    if len(rows) != len(layout):
+        return
+    series = set()
+    for row, cells in zip(rows, layout):
+        named = {c for c, value in enumerate(row) if re.search(r'\byear\b', str(value), re.I) and len(str(value)) < 20}
+        series = named or series
+        if any(re.fullmatch(r'(?:\s*☐\s*)+', str(value)) for value in row):
+            yield 'choice'
+            continue
+        answers = [c for c, cell in enumerate(cells) if cell and cell.get('open') and c < len(row)]
+        if not answers:
+            continue
+        blank = [c for c in answers if not str(row[c]).strip()]
+        if len(blank) == len(answers):
+            yield 'blank row'
+        elif blank and set(answers) <= series:
+            yield 'incomplete series'
 
 
 def render_submission(config, facts, sections, converter, workdir, attachments=None, evidence_manifest=None,
@@ -745,8 +900,22 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
         entries.append({'key': key, 'kind': 'letter' if kind == 'letter' else 'section', 'divider': divider,
                         'blocks': blocks, 'divider_note': note})
 
+    # A heading that follows the table of the item before it keeps its distance from that table.
+    for before, entry in zip(entries, entries[1:]):
+        if not entry.get('divider') and entry.get('blocks') and before.get('blocks') \
+                and before['blocks'][-1]['type'] == 'table' and entry['blocks'][0]['type'] == 'paragraph':
+            entry['blocks'][0] = _space_before(entry['blocks'][0], TABLE_GAP)
+
     # Uploads replace their "Upload the …" line wherever the same document is asked for.
     pictures, replaced_sections = {}, set()
+    for key in printed:   # a client's own form pages and tender figures, stored as pictures
+        for block in (sections.get(key) or {}).get('blocks') or []:
+            if block.get('type') == 'figure' and block.get('figure_id'):
+                if block.get('image_path') and Path(block['image_path']).is_file():
+                    pictures[_norm(f"{FIGURE}{block['figure_id']}")] = [Path(block['image_path'])]
+                else:
+                    findings.append(('ERROR', 'PROPOSAL_FIGURE_MISSING',
+                                     f"{by_key[key]['title']}: a stored page picture is unavailable; blocks publication."))
     for key, files in (attachments or {}).items():
         titles = list(dict.fromkeys(_upload_titles(printed.get(key) or [])))
         records = (evidence_manifest or {}).get(key) or []
@@ -795,63 +964,66 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
                                  f"after the text; the \"Upload the …\" pages ({'; '.join(titles) or 'none'}) stay open."))
             pictures.setdefault(_norm(title), []).extend(page_pictures(path, converter, workdir / 'uploads'))
 
-    contents_rows = {}
-    pdf_path, docx_path = workdir / 'proposal.pdf', workdir / 'proposal.docx'
-    work_docx = workdir / 'proposal-paging.docx'
-    pages = {}
-    for attempt in range(4):
-        for entry in entries:
-            if entry['kind'] == 'contents':
-                entry['rows'] = [(str(by_key[e['key']].get('number') or ''), by_key[e['key']]['title'],
-                                  str(contents_rows.get(e['key'], 0)))
-                                 for e in entries if e['kind'] == 'letter' or (
-                                     e['kind'] == 'section' and by_key[e['key']].get('number')
-                                     and not by_key[e['key']].get('parent'))]
-        keys = compose(layout, values, entries, work_docx, anchors=True, pictures=pictures,
-                       field_pictures=field_pictures)
-        found, _ = anchor_pages(converter.to_pdf(work_docx))
-        if set(found) != set(keys):
-            raise SubmissionLayoutError(f'Page anchors missing in the converted proposal ({len(found)}/{len(keys)}).')
-        pages = {keys[index]: found[index] for index in sorted(found)}
-        if pages == contents_rows:
-            break
-        contents_rows = pages
-    else:
-        raise SubmissionLayoutError('The contents page numbers did not settle.')
     import pymupdf
 
-    for attempt in range(3):
-        compose(layout, values, entries, docx_path, anchors=False, pictures=pictures, field_pictures=field_pictures)
-        pdf_path.write_bytes(Path(converter.to_pdf(docx_path)).read_bytes())
-        # The invisible anchors can move a page break by a line: the contents numbers are checked
-        # against the dividers of the delivered PDF itself and corrected there.
-        with pymupdf.open(str(pdf_path)) as pdf:
-            texts = [_norm(page.get_text()) for page in pdf]
-        moved, cursor = {}, 0
-        for entry in entries:
-            if not entry.get('divider') or entry['key'] not in pages:
-                continue
-            title = _norm(entry['divider'])
-            expected = pages[entry['key']] - 1   # near its measured page: the contents list names it too
-            # The contents page also names every divider: of the pages near it that carry the title, the
-            # divider is the one with the least other text.
-            candidates = [n for n in range(max(cursor, expected - 3), min(len(texts), expected + 4)) if title in texts[n]]
-            if not candidates:
-                continue
-            found = min(candidates, key=lambda n: (len(texts[n]), abs(n - expected)))
-            cursor = found + 1
-            if found + 1 != pages[entry['key']]:
-                moved[entry['key']] = found + 1
-        if not moved:
+    pdf_path, docx_path = workdir / 'proposal.pdf', workdir / 'proposal.docx'
+    contents_rows, pages = {}, {}
+    work_docx = workdir / 'proposal-paging.docx'
+    for correction in range(MAX_CORRECTIONS + 1):
+        for attempt in range(4):
+            for entry in entries:
+                if entry['kind'] == 'contents':
+                    entry['rows'] = [(str(by_key[e['key']].get('number') or ''), by_key[e['key']]['title'],
+                                      str(contents_rows.get(e['key'], 0)))
+                                     for e in entries if e['kind'] == 'letter' or (
+                                         e['kind'] == 'section' and by_key[e['key']].get('number')
+                                         and not by_key[e['key']].get('parent'))]
+            keys = compose(layout, values, entries, work_docx, anchors=True, pictures=pictures,
+                           field_pictures=field_pictures)
+            found, _ = anchor_pages(converter.to_pdf(work_docx))
+            if set(found) != set(keys):
+                raise SubmissionLayoutError(f'Page anchors missing in the converted proposal ({len(found)}/{len(keys)}).')
+            pages = {keys[index]: found[index] for index in sorted(found)}
+            if pages == contents_rows:
+                break
+            contents_rows = pages
+        else:
+            raise SubmissionLayoutError('The contents page numbers did not settle.')
+        for attempt in range(3):
+            compose(layout, values, entries, docx_path, anchors=False, pictures=pictures, field_pictures=field_pictures)
+            pdf_path.write_bytes(Path(converter.to_pdf(docx_path)).read_bytes())
+            # The invisible anchors can move a page break by a line: the contents numbers are checked
+            # against the dividers of the delivered PDF itself and corrected there.
+            with pymupdf.open(str(pdf_path)) as pdf:
+                texts = [_norm(page.get_text()) for page in pdf]
+            moved, cursor = {}, 0
+            for entry in entries:
+                if not entry.get('divider') or entry['key'] not in pages:
+                    continue
+                title = _norm(entry['divider'])
+                expected = pages[entry['key']] - 1   # near its measured page: the contents list names it too
+                # The contents page also names every divider: of the pages near it that carry the title, the
+                # divider is the one with the least other text.
+                candidates = [n for n in range(max(cursor, expected - 3), min(len(texts), expected + 4)) if title in texts[n]]
+                if not candidates:
+                    continue
+                found = min(candidates, key=lambda n: (len(texts[n]), abs(n - expected)))
+                cursor = found + 1
+                if found + 1 != pages[entry['key']]:
+                    moved[entry['key']] = found + 1
+            if not moved:
+                break
+            pages.update(moved)
+            for entry in entries:
+                if entry['kind'] == 'contents':
+                    entry['rows'] = [(str(by_key[e['key']].get('number') or ''), by_key[e['key']]['title'],
+                                      str(pages.get(e['key'], 0)))
+                                     for e in entries if e['kind'] == 'letter' or (
+                                         e['kind'] == 'section' and by_key[e['key']].get('number')
+                                         and not by_key[e['key']].get('parent'))]
+        # The delivered pages are looked at: a heading left alone at the foot of a page moves to the next.
+        if correction == MAX_CORRECTIONS or not _move_stray_headings(pdf_path, docx_path, entries, pages):
             break
-        pages.update(moved)
-        for entry in entries:
-            if entry['kind'] == 'contents':
-                entry['rows'] = [(str(by_key[e['key']].get('number') or ''), by_key[e['key']]['title'],
-                                  str(pages.get(e['key'], 0)))
-                                 for e in entries if e['kind'] == 'letter' or (
-                                     e['kind'] == 'section' and by_key[e['key']].get('number')
-                                     and not by_key[e['key']].get('parent'))]
 
     with pymupdf.open(str(pdf_path)) as pdf:
         count = len(pdf)
@@ -877,7 +1049,7 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
     for key, blocks in printed.items():
         section = by_key[key]
         for title in _upload_titles(blocks):
-            if _norm(title) in pictures or title.startswith((SECTION_UPLOAD, ENCLOSED)):
+            if _norm(title) in pictures or title.startswith((SECTION_UPLOAD, ENCLOSED, FIGURE)):
                 continue
             entry = seen.get(_norm(title))
             if entry is None:
@@ -917,6 +1089,8 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
         if unanswered:
             section = by_key[key]
             open_forms.append((f"{section.get('number') or ''} {section['title']}".strip(),
+                               f"{len(unanswered)} original form page(s) to complete and sign on the page"
+                               if set(unanswered) == {'original page'} else
                                f"{len(unanswered)} unanswered table row(s); complete the entries or choices."))
     for name, reason in open_forms:
         findings.append(('ERROR', 'CLIENT_FORM_OPEN', f'{name}: {reason}; blocks publication.'))
@@ -924,6 +1098,36 @@ def render_submission(config, facts, sections, converter, workdir, attachments=N
             'generated': generated, 'layout': {}, 'evidence_pages': {}, 'excluded_evidence': {}, 'filled': {},
             'missing': missing, 'open_fields': open_fields, 'original_forms': originals, 'signed_forms': signed,
             'open_forms': [{'form': name, 'reason': reason} for name, reason in open_forms], 'page_count': count}
+
+
+MAX_CORRECTIONS = 2
+
+
+def _move_stray_headings(pdf_path, docx_path, entries, pages):
+    """Start a new page at each heading the PDF shows alone at the foot of a page (its text follows on
+    the next one). Returns how many were moved; the caller builds the document again."""
+    from .render_check import _key, headings_of, measure
+
+    stray = measure(pdf_path, headings_of(Document(str(docx_path))))['orphans']
+    moved = 0
+    for page, text in stray:
+        near = [e for e in entries if e.get('blocks') and pages.get(e['key'], 0) <= page]
+        for entry in sorted(near, key=lambda e: -pages.get(e['key'], 0)):
+            index = next((i for i, b in enumerate(entry['blocks']) if b['type'] == 'paragraph'
+                          and 'w:val="Heading' in ((b.get('rich') or {}).get('ppr') or '')
+                          and '<w:pageBreakBefore/>' not in b['rich']['ppr'] and _key(b.get('text')) == _key(text)), None)
+            if index is None:
+                continue
+            while index and 'w:val="Heading' in ((entry['blocks'][index - 1].get('rich') or {}).get('ppr') or ''):
+                index -= 1   # the headings above it go with it
+            block = entry['blocks'][index]
+            if index and '<w:pageBreakBefore/>' not in block['rich']['ppr']:
+                ppr = re.sub(r'(<w:pStyle\b[^>]*/>)((?:<w:keep(?:Next|Lines)/>)*)', r'\1\2<w:pageBreakBefore/>',
+                             block['rich']['ppr'], count=1)
+                entry['blocks'][index] = {**block, 'rich': {**block['rich'], 'ppr': ppr}}
+                moved += 1
+            break
+    return moved
 
 
 def _client_names(facts):

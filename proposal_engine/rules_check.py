@@ -65,7 +65,7 @@ def _check(passed, detail, items=()):
 
 
 def layout_check(pdf_path, page_map, template_fonts, margins_pt=None):
-    """Measured on every generated page: one page size, only the template's fonts (symbol glyphs
+    """Measured on every generated page: one page size (a page may be turned for a wide table), only the template's fonts (symbol glyphs
     fall back per character as in Word), and body text inside the side margins."""
     import pymupdf
 
@@ -77,7 +77,7 @@ def layout_check(pdf_path, page_map, template_fonts, margins_pt=None):
     with pymupdf.open(str(pdf_path)) as pdf:
         for number in sorted(editable) or range(1, pdf.page_count + 1):
             page = pdf[number - 1]
-            sizes.add((round(page.rect.width), round(page.rect.height)))
+            sizes.add(tuple(sorted((round(page.rect.width), round(page.rect.height)))))
             for block in page.get_text('rawdict')['blocks']:
                 for line in block.get('lines', []):
                     for span in line['spans']:
@@ -95,6 +95,17 @@ def layout_check(pdf_path, page_map, template_fonts, margins_pt=None):
     problems = list(dict.fromkeys(problems))
     return _check(not problems, f'{len(editable) or "all"} generated pages measured' +
                   (f'; {len(problems)} problem(s)' if problems else ''), problems)
+
+
+def rendered_check(measured, pdf_path, docx_path, content):
+    """The layout check with the defects seen in the delivered Word file and PDF (render_check)."""
+    from .render_check import check
+
+    found = check(pdf_path, docx_path, content.get('sections') or [])
+    items = [*measured['items'], *found]
+    return _check(measured['pass'] and not found, measured['detail'] + (
+        f'; {len(found)} formatting defect(s) in the Word file and PDF' if found else
+        '; Word file and PDF checked for cut-off text, broken tables, stray headings and blank pages'), items)
 
 
 def content_check(content):
@@ -196,11 +207,12 @@ def originality_check(paragraphs, references, threshold=0.5, tender_text=''):
                   (f'; {len(items)} to rewrite' if items else ''), items)
 
 
-def run(content, config, pdf_path, *, page_map=None, template_fonts=(), margins_pt=None, references=(),
+def run(content, config, pdf_path, *, docx_path=None, page_map=None, template_fonts=(), margins_pt=None, references=(),
         tender_text='', other_clients=None, findings=()):
     paragraphs = drafted_paragraphs(content, config)
     checks = {
-        'layout': layout_check(pdf_path, page_map, template_fonts, margins_pt),
+        'layout': rendered_check(layout_check(pdf_path, page_map, template_fonts, margins_pt), pdf_path, docx_path,
+                                 content),
         'content': content_check(content),
         'facts': facts_check(content, findings),
         'language': language_check(paragraphs, tender_text, other_clients),
