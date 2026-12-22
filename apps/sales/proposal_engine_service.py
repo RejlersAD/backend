@@ -910,7 +910,43 @@ def job_status(actor, quote_id, job_id):
             and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)):
         _dispatch(job.pk)
         job.refresh_from_db()
+    elif (job.status == 'running' and job.lease_until is not None and job.lease_until <= timezone.now()
+            and not getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False)):
+        _redispatch_expired(job.pk)
+        job.refresh_from_db()
     return _serialize_job(job)
+
+
+def _redispatch_expired(job_id):
+    """A running job whose lease ran out (its attempt failed, or its worker stopped) goes back to the
+    worker from the status poll, as dispatch_proposal_builds does on each Beat tick: the worker's
+    claim retries it, or marks it failed once MAX_ATTEMPTS are spent. Without this, a server with
+    no Beat process shows the last stage of a dead attempt for ever."""
+    now = timezone.now()
+    with transaction.atomic():
+        job = ProposalBuildJob.objects.select_for_update().filter(
+            pk=job_id, status='running', lease_until__lte=now).first()
+        if job is None:
+            return False
+        summary = dict(job.summary or {})
+        try:
+            previous = timezone.datetime.fromisoformat(str(summary.get('dispatch_attempt_at')))
+        except (TypeError, ValueError):
+            previous = None
+        if previous is not None and previous.tzinfo is None:
+            previous = timezone.make_aware(previous)
+        if previous is not None and (now - previous).total_seconds() < DISPATCH_RETRY_SECONDS:
+            return False
+        summary['dispatch_attempt_at'] = now.isoformat()
+        job.summary = summary
+        job.save(update_fields=['summary', 'updated_at'])
+    try:
+        proposal_task(job_id).delay(str(job_id))
+    except Exception as error:
+        logger.warning('Proposal job %s could not be re-dispatched (%s); Beat or the next poll retries it.',
+                       job_id, type(error).__name__)
+        return False
+    return True
 
 
 def due_build_ids(limit=20):

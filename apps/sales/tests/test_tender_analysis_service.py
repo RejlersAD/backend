@@ -19,7 +19,7 @@ from rest_framework.test import APIClient
 from apps.rbac.route_guard import secure_module_endpoints
 from apps.sales.models import Client, Deal, ProposalBuildJob, Quote, QuoteTechnicalProposalVersion, QuoteTenderScope
 from apps.sales.proposal_engine_service import (
-    _dispatch, _proposal_structure, _serialize_job, job_status, run_build_job,
+    MAX_ATTEMPTS, _dispatch, _proposal_structure, _serialize_job, job_status, run_build_job,
 )
 from apps.sales.views import QuoteViewSet
 from proposal_engine.precedence import apply_precedence
@@ -158,6 +158,40 @@ class TenderAnalysisServiceTests(TestCase):
         task.return_value.delay.assert_called_once_with(str(job.pk))
         self.assertEqual(returned['summary']['stage'], 'queued_for_worker')
         self.assertNotIn('dispatch_attempt_at', returned['summary'])
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_status_poll_returns_a_running_job_with_an_expired_lease_to_the_worker(self):
+        # The attempt failed (or its worker stopped): without Beat the page showed its last stage for ever.
+        job = ProposalBuildJob.objects.create(
+            quote=self.quote, requested_by=self.actor, status='running', attempts=1, error_code='build_failed',
+            lease_until=timezone.now() - timedelta(seconds=1),
+            summary={'stage': 'render_documents', 'message': 'Rendering the controlled Word and PDF proposal'},
+        )
+        with patch('apps.sales.proposal_engine_service.proposal_task') as task:
+            job_status(self.actor, self.quote.pk, job.pk)
+            job_status(self.actor, self.quote.pk, job.pk)   # a second poll within 30 s sends nothing more
+        task.return_value.delay.assert_called_once_with(str(job.pk))
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'running')   # the worker's claim retries it or marks it failed
+
+    @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+    def test_status_poll_leaves_a_running_job_with_a_live_lease_alone(self):
+        job = ProposalBuildJob.objects.create(
+            quote=self.quote, requested_by=self.actor, status='running', attempts=1,
+            lease_until=timezone.now() + timedelta(minutes=10), summary={'stage': 'render_documents'},
+        )
+        with patch('apps.sales.proposal_engine_service.proposal_task') as task:
+            job_status(self.actor, self.quote.pk, job.pk)
+        task.return_value.delay.assert_not_called()
+
+    def test_an_expired_job_that_spent_its_attempts_ends_failed_instead_of_running(self):
+        job = ProposalBuildJob.objects.create(
+            quote=self.quote, requested_by=self.actor, status='running', attempts=MAX_ATTEMPTS,
+            error_code='build_failed', lease_until=timezone.now() - timedelta(seconds=1),
+        )
+        self.assertEqual(run_build_job(job.pk), {'processed': False})
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.error_code), ('failed', 'attempts_exhausted'))
 
     def test_dispatch_failure_is_visible_and_keeps_the_durable_job_retryable(self):
         job = ProposalBuildJob.objects.create(

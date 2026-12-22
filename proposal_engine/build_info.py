@@ -19,7 +19,9 @@ SOURCE_SUFFIXES = ('.py', '.yaml', '.yml', '.docx', '.html', '.css')
 
 def _git(*args, timeout=60):
     try:
-        result = subprocess.run(['git', *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+        # Read-only: no index refresh, so a slow or timed-out call never leaves .git/index.lock behind.
+        result = subprocess.run(['git', '--no-optional-locks', *args], cwd=ROOT, capture_output=True, text=True,
+                                timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return result

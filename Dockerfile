@@ -76,6 +76,14 @@ COPY . .
 # by importing fitz, before the web server can encounter it during URL loading.
 RUN python scripts/check_pdf_runtime.py
 
+# Draft proposals render in the reviewed open font fallbacks (proposal_engine/convert.py
+# OPEN_FONT_FALLBACKS) when the template's own fonts are not installed. Without these aliases
+# fontconfig prints Verdana in DejaVu Sans and the converter stops the build.
+RUN cp fontconfig/65-radai-open-font-fallbacks.conf /etc/fonts/conf.d/ \
+    && fc-cache -f \
+    && fc-match -f '%{family}\n' Verdana | grep -Eq '^(Verdana|Liberation Sans)' \
+    && fc-match -f '%{family}\n' Arial | grep -Eq '^(Arial|Liberation Sans)'
+
 # Create necessary directories
 RUN mkdir -p /app/media /app/staticfiles /app/media/invoices
 
