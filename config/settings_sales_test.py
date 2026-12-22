@@ -12,6 +12,7 @@ INSTALLED_APPS = [  # noqa: F405
     'apps.payroll',
     'apps.payroll_engine',
     'apps.timesheet',  # apps.crs already comes from settings_test
+    *[app for app in ('apps.ai_budget',) if app not in INSTALLED_APPS],  # noqa: F405 - proposal AI usage ledger (AISpend)
 ]
 ROOT_URLCONF = 'config.urls_sales_test'
 # Optional AI senders are deliberately absent from this isolated registry.
