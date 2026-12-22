@@ -86,6 +86,12 @@ def _detail(enquiry):
         data.pop(key, None)
     data['is_manpower'] = desk.is_manpower_request(enquiry)
     data['awaiting_approval'] = desk.awaiting_approval(enquiry)
+    if data['is_manpower']:
+        from .models import RecruitmentOpening
+        opening = RecruitmentOpening.objects.filter(requisition=enquiry).only('pk', 'title', 'is_open').first()
+        data['talent_opening'] = ({'id': opening.pk, 'title': opening.title, 'is_open': opening.is_open}
+                                  if opening else None)
+        data['can_move_to_talent'] = enquiry.approval_status == 'approved'
     profile = getattr(enquiry.requester, 'rbac_profile', None) if enquiry.requester else None
     data['employee'] = {
         'employee_id': profile.employee_id, 'department': profile.department, 'job_title': profile.job_title,
@@ -342,6 +348,43 @@ class HelpDeskResolveView(HelpDeskCommandView):
         if enquiry.status == 'pending_confirmation':
             raise ValueError('The employee has already been asked to confirm the resolution.')
         propose_resolution(enquiry, actor=request.user, summary=request.data.get('summary'))
+
+
+class HelpDeskTalentAcquisitionView(HelpDeskCommandView):
+    """Move an approved Man Power Request to Talent Acquisition as an open position.
+
+    The position is created once (approval normally creates it already); the request is then
+    completed on the HR desk and the requester is told the position is open.
+    """
+    blocked_statuses = ('spam',)
+
+    def command(self, request, enquiry):
+        if not desk.is_manpower_request(enquiry):
+            raise ValueError('Only a Man Power Request can be moved to Talent Acquisition.')
+        if enquiry.approval_status == 'rejected':
+            raise ValueError('This Man Power Request was not approved, so it cannot become an open position.')
+        if enquiry.approval_status != 'approved':
+            raise ValueError('This Man Power Request is still waiting for approval. It can be moved to '
+                             'Talent Acquisition once every approver has approved it.')
+        from .requisition_handoff import open_requisition_position
+        opening = open_requisition_position(enquiry, actor=request.user)
+        if not opening.is_open:
+            opening.is_open = True
+            opening.save(update_fields=['is_open', 'updated_at'])
+        if enquiry.status not in ('resolved', 'closed'):
+            now = timezone.now()
+            enquiry.status, enquiry.resolved_at = 'resolved', now
+            enquiry.resolution_summary = f'Moved to Talent Acquisition as the open position "{opening.title}".'
+            enquiry.save(update_fields=['status', 'resolved_at', 'resolution_summary', 'updated_at'])
+            EnquiryActivity.objects.create(enquiry=enquiry, actor=request.user, action='moved_to_talent_acquisition',
+                                           details={'opening_id': opening.pk})
+            if enquiry.requester:
+                from apps.core.enquiry_workflow import _notify
+                _notify(enquiry.requester, sender=request.user, title=f'Position opened: {enquiry.reference}',
+                        message=f'Your man power request "{enquiry.subject}" is now an open position. '
+                                'HR is recruiting for it in Talent Acquisition.',
+                        action_url=f'/my-enquiries/{enquiry.pk}', metadata={'enquiry_id': enquiry.pk})
+        return Response({'success': True, 'opening_id': opening.pk, 'enquiry': _detail(self.enquiry(enquiry.pk))})
 
 
 class HelpDeskPassView(HelpDeskCommandView):
