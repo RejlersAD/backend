@@ -120,6 +120,23 @@ class SavedEmailConversationTests(CustomerMatchingFixtures, TestCase):
         self.assertEqual(output['analysis']['coverage']['messages_reviewed'], 1)
         self.assertFalse(output['analysis']['coverage']['original_identified'])
 
+    def test_webhook_intake_without_mailbox_can_be_original_request(self):
+        new_request = self.saved(
+            'webhook-new', 10, mailbox_connection=None, source_mailbox_address='', source_tenant_id='', conversation_id='',
+            subject='EOI 512 | Survey services',
+            body='Synthetic Utility Ltd invites you to participate in this EOI.\nSubmission is due by 8 September 2026 at 1:15 PM.',
+        )
+        information = self.get(new_request).data['extracted_information']
+        self.assertEqual(information['due_date'], '2026-09-08')
+        self.assertEqual(information['intelligence']['deadline_review']['status'], 'detected')
+        self.assertEqual(information['intelligence']['opportunity_detection']['status'], 'candidate')
+        forwarded = self.saved(
+            'webhook-forward', 10, mailbox_connection=None, source_mailbox_address='', source_tenant_id='', conversation_id='',
+            subject='FW: EOI 512 | Survey services', body='Please see below.',
+        )
+        detection = self.get(forwarded).data['extracted_information']['intelligence']['opportunity_detection']
+        self.assertNotEqual(detection['status'], 'candidate')
+
     def test_intake_read_revocation_prevents_history_query(self):
         permission = Permission.objects.get(module__code='sales_email_intake', action='read', is_active=True)
         UserPermissionOverride.objects.create(user_profile=self.owner.rbac_profile, permission=permission, allowed=False)
