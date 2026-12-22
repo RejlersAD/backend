@@ -236,7 +236,8 @@ def _compute_accrual(record, target_year, dry_run, reference_date, resync_totals
 
     for month in range(1, 13):
         ex  = existing.get(month)
-        earned   = compute_monthly_earned(joining, target_year, month, ent, today)
+        earned   = (_dec(ex.earned_override) if ex is not None and ex.earned_override is not None
+                    else compute_monthly_earned(joining, target_year, month, ent, today))
         taken    = _dec(ex.taken    if ex else 0)
         encashed = _dec(ex.encashed if ex else 0)
 

@@ -156,6 +156,29 @@ class LeaveWorkbookImportTests(LeaveLedgerBase):
         self.assertEqual(record.joining_date, date(2020, 1, 1))
         self.assertGreater(record.total_earned, Decimal('20'))
 
+    def test_earned_days_set_on_the_sheet_are_kept(self):
+        """Unpaid leave in March: the sheet earns nothing that month, and a recompute keeps it."""
+        self.employee('22001')
+        record = self.ledger(code='22001')
+        book = openpyxl.Workbook()
+        book.remove(book.active)
+        book.create_sheet('RAD - Summary Final').append(['Employee Number'])
+        book['RAD - Summary Final'].append([22001])
+        ws = sheet(book, 'A', 22001, 0)
+        for row in range(11, 23):
+            ws.cell(row, 2, 0 if row == 13 else 1.8333)
+        data = BytesIO()
+        book.save(data)
+        preview = self.post(data.getvalue())
+        self.assertIn('Earned days kept as on the sheet for Mar.', self.rows(preview)['A']['notes'])
+        self.post(data.getvalue(), mode='apply', file_hash=preview.data['file_hash'])
+        record.refresh_from_db()
+        self.assertEqual(record.monthly_breakdown.get(month=3).earned, 0)
+        before = record.total_earned
+        compute_accrual_for_record(record, 2026)
+        record.refresh_from_db()
+        self.assertEqual(record.total_earned, before)
+
     def test_identity_alias_matches_the_employee(self):
         person = self.employee('XAVIER.NADAR')
         EmployeeIdentityAlias.objects.create(employee=person, source='payroll', identifier_type='employee_number',

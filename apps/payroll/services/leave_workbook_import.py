@@ -18,7 +18,8 @@ Rules
   current staff: a sheet whose number is not on it is left out.
 * The workbook sets the carry forward, the leave taken and encashed per
   month, and the joining date on the leave ledger (E1), which RADAI uses to
-  work out earned days.
+  work out earned days. Where a month's earned days on the sheet differ from
+  that (unpaid leave, a part month), the sheet's figure is kept for that month.
 * Annual leave approved in RADAI that the workbook does not show is kept: per
   month, the larger of the workbook figure and RADAI's approved days counts.
 """
@@ -35,7 +36,10 @@ from django.db.models import Q
 
 from apps.hr_core.models import EmployeeIdentityAlias, EmployeeMaster
 from apps.payroll.models import EmployeeLeaveMonthly, EmployeeLeaveRecord, LeaveRequest
-from apps.payroll.services.leave_accrual import carryforward_exceeds_limit, compute_accrual_for_record
+from apps.payroll.services.leave_accrual import (
+    ANNUAL_LEAVE_DAYS, carryforward_exceeds_limit, compute_accrual_for_record, compute_monthly_earned,
+)
+from apps.payroll.services import leave_accrual
 from apps.payroll.services.leave_sync import leave_days_by_month
 from apps.payroll.services.leave_workforce_sync import (
     ELIGIBLE_EMPLOYMENT_STATUSES, SUPPORTED_BRANCHES, _employee_code, _employee_name,
@@ -52,6 +56,7 @@ MONTHS = {'jan': 1, 'january': 1, 'feb': 2, 'february': 2, 'mar': 3, 'march': 3,
           'september': 9, 'oct': 10, 'october': 10, 'nov': 11, 'november': 11, 'dec': 12, 'december': 12}
 PLACES = Decimal('0.0001')
 ZERO = Decimal('0')
+EARNED_TOLERANCE = Decimal('0.05')   # the sheets round a month to 1.83 days
 
 
 class WorkbookError(ValueError):
@@ -121,7 +126,8 @@ def read_workbook(data: bytes, year: int) -> tuple[list[dict], set[str] | None]:
                 for row in range(carry_row + 1, carry_row + 13):
                     month = MONTHS.get(str(ws.cell(row, 1).value or '').strip().lower())
                     if month:
-                        sheet['months'][month] = {'taken': _dec(ws.cell(row, 3).value),
+                        sheet['months'][month] = {'earned': _dec(ws.cell(row, 2).value),
+                                                  'taken': _dec(ws.cell(row, 3).value),
                                                   'encashed': _dec(ws.cell(row, 4).value)}
         sheets.append(sheet)
     if not sheets:
@@ -230,12 +236,24 @@ def _apply_row(row: dict, year: int) -> None:
         record = EmployeeLeaveRecord.objects.select_for_update().get(pk=record.pk)
     row['before'] = None if row['action'] == 'create' else record.leave_balance
     approved = _approved_by_month(code, year)
+    if sheet['joined']:
+        record.joining_date = sheet['joined']
+    today = leave_accrual.accrual_today()
+    last_month = 12 if year < today.year else today.month if year == today.year else 0
+    entitlement = record.annual_entitlement or ANNUAL_LEAVE_DAYS
     taken_total = encashed_total = extra = ZERO
+    set_by_hr = []
     for month in range(1, 13):
-        figures = sheet['months'].get(month, {'taken': ZERO, 'encashed': ZERO})
+        figures = sheet['months'].get(month, {'earned': None, 'taken': ZERO, 'encashed': ZERO})
+        override = None
+        if month <= last_month and figures.get('earned') is not None:
+            usual = compute_monthly_earned(record.joining_date, year, month, entitlement, today)
+            if abs(figures['earned'] - usual) > EARNED_TOLERANCE:
+                override = figures['earned']
+                set_by_hr.append(month)
         EmployeeLeaveMonthly.objects.update_or_create(
             record=record, month=month,
-            defaults={'taken': figures['taken'], 'encashed': figures['encashed']},
+            defaults={'taken': figures['taken'], 'encashed': figures['encashed'], 'earned_override': override},
         )
         taken_total += figures['taken']
         encashed_total += figures['encashed']
@@ -244,9 +262,10 @@ def _apply_row(row: dict, year: int) -> None:
             extra += kept
     if extra:
         row['notes'].append(f'Keeps {extra.normalize():f} day(s) approved in RADAI that the sheet does not show.')
+    if set_by_hr:
+        names = ', '.join(date(year, month, 1).strftime('%b') for month in set_by_hr)
+        row['notes'].append(f'Earned days kept as on the sheet for {names}.')
     record.carryforward = sheet['carryforward']
-    if sheet['joined']:
-        record.joining_date = sheet['joined']
     # Monthly rows hold the workbook; the record also holds leave posted by RADAI approvals.
     record.total_taken = taken_total + extra
     record.total_encashed = encashed_total
