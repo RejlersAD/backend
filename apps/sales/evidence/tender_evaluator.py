@@ -2,15 +2,40 @@
 
 import re
 from .tender_facts import (source_facts, fact_diagnostics, source_coverage, written_number_conflicts,
-                           decision_sources)
+                           decision_sources, summary_locations)
+from .commercial_terms import commercial_terms
 from .rejlers_review import build_rejlers_review, WEIGHTS
 from ..email_extraction import DATE_TOKEN, _date_value
 
 
 CLARIFY = 'Further client clarification required'
 # Stored evaluations from another version are rebuilt rather than served.
-EVALUATION_VERSION = 'tender_evaluation_v2_decision_sources'
+EVALUATION_VERSION = 'tender_evaluation_v6_commercial_terms'
 FACT_LIMIT = 40
+# Client-facing wording for a fact the tender leaves unresolved.
+CLIENT_QUESTIONS = {
+    'project_name': 'Please confirm the official project name for this tender.',
+    'client': 'Please confirm the contracting client entity for this tender.',
+    'scope': 'Please confirm the scope of work to be covered by the proposal.',
+    'disciplines': 'Please confirm the disciplines and roles required.',
+    'technologies': 'Please confirm the systems, software or technologies required.',
+    'deliverables': 'Please confirm the list of required deliverables.',
+    'timeline': 'Please confirm the project schedule, duration and key milestones.',
+    'locations': 'Please confirm the work location(s) and any required site presence.',
+    'key_risks': 'Please confirm any known project constraints the bidder should consider.',
+    'submission_details': 'Please confirm the bid submission date, time and method.',
+    'contract_type': 'Please confirm the contract type for this work.',
+    'commercial_model': 'Please confirm the pricing basis, for example lump sum or reimbursable rates.',
+    'payment_terms': 'Please confirm the payment terms.',
+    'clarification_deadline': 'Please confirm the deadline for submitting clarification questions.',
+}
+
+
+def client_question(row):
+    label = row['key'].replace('_', ' ')
+    if row.get('contradictory'):
+        return f'The tender documents give different values for the {label}. Please confirm which one applies.'
+    return CLIENT_QUESTIONS.get(row['key'], f'Please clarify the {label}.')
 
 def build_tender_evaluation(deal, compiled):
     all_sources = compiled.get('evidence_debug') or []
@@ -112,7 +137,7 @@ def build_tender_evaluation(deal, compiled):
 
     # Tender evidence cannot establish internal capability, capacity or margin.
     conditions = [
-        'Confirm the required scope matches approved Rejlers Abu Dhabi capabilities and delivery references.',
+        'Confirm the required scope matches approved Rejlers capabilities and delivery references.',
         'Confirm named resource availability and specialist requirements against the proposed schedule.',
         'Review the pricing basis, contract terms, and commercial exposure before committing to a bid.',
     ]
@@ -136,11 +161,11 @@ def build_tender_evaluation(deal, compiled):
 
     # Client clarification follows fact resolution, never an internal assessment
     # or absence of an estimated amount as a proxy for commercial terms.
-    clarifications_out = [{
-        'field': row['key'], 'question': f"Please clarify {row['key'].replace('_', ' ')}.",
+    # Cited source conflicts come first so the cap never drops them.
+    clarifications_out = written_number_conflicts(diagnostics) + [{
+        'field': row['key'], 'question': client_question(row),
         'why_material': row['reason'], 'evidence': project_facts[row['key']],
     } for row in field_diagnostics if row['status'] == 'Clarification Required' and not row['incomplete']]
-    clarifications_out.extend(written_number_conflicts(diagnostics))
     if len(clarifications_out) > 12:
         clarifications_out = clarifications_out[:12]
 
@@ -166,7 +191,7 @@ def build_tender_evaluation(deal, compiled):
         'opportunity_summary': {
             'project_name': project, 'client_name': client, 'client_reference': field_value('tender_reference'),
             'rfq_reference': field_value('rfq_reference'), 'country': 'Further client clarification required',
-            'location': '; '.join(list(dict.fromkeys(item['finding'] for item in project_facts['locations']))[:3])
+            'location': '; '.join(list(dict.fromkeys(summary_locations(project_facts['locations'])))[:3])
                         or 'Further client clarification required',
             'industry': 'Further client clarification required',
             'project_type': field_value('scope_type'), 'contract_type': fact_value('contract_type'),
@@ -201,6 +226,8 @@ def build_tender_evaluation(deal, compiled):
         'execution_risk': {'technical_risks': source_links([item for item in risks if re.search(r' technical | system | security | data ', f" {item.get('text','').casefold()} ")]),
                            'resource_risks': [], 'schedule_risks': [], 'commercial_risks': [],
                            'contractual_risks': source_links(risks), 'overall_assessment': 'Unknown', 'risk_score': None},
+        # Tender-stated terms with citations; compared with approved company criteria per viewer.
+        'commercial_terms': commercial_terms(diagnostics, all_sources, project_facts),
         'commercial_attractiveness': {'contract_model': fact_value('commercial_model'), 'fixed_price': None,
                                       'time_and_material': None, 'framework_agreement': None,
                                       'optional_scope': None, 'commercial_opportunities': [],
