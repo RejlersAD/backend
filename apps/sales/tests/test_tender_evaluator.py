@@ -195,14 +195,54 @@ class TenderEvaluatorFactExtractionTests(SimpleTestCase):
     def test_split_material_table_cells_and_named_systems_keep_page_evidence(self):
         text = ('Materials Master\n500,000\n(60,000 active)\n'
                 'The bidder shall use Tricentis Tosca for testing.\n'
-                'Connectivity models between vessels and shore include satellite links.\n'
-                'Historical data will remain in legacy systems in read-only mode.')
+                'The contractor shall keep historical data in the legacy systems in read-only mode.')
         facts = build_tender_evaluation(FakeDeal(), compiled_with(text))['opportunity_summary']['project_facts']
         self.assertTrue(any('Materials Master\n500,000\n(60,000 active)' in row['value']
                             for row in facts['scope']))
         self.assertTrue(any('Tricentis Tosca' in row['value'] for row in facts['technologies']))
-        self.assertTrue(any('satellite' in row['value'] for row in facts['technologies']))
         self.assertTrue(any('read-only' in row['value'] for row in facts['scope']))
+
+    def test_engineering_tender_facts_come_from_requirement_language_not_names(self):
+        text = ('Flare System Replacement Project\n'
+                'The Contractor shall perform FEED for the flare system replacement.\n'
+                'The facility is located in Mesaieed Industrial City.\n'
+                'The Contractor shall submit P&ID drawings and hydraulic calculations for approval.\n'
+                'The Consultant shall use AVEVA E3D for the 3D model.\n'
+                'Number of Drawings\n120\n'
+                'Revision Date\n2026\n'
+                'QAPCO Classification: Internal\n'
+                '<https://supplier.example.test/event?id=1>\n'
+                'Abu Dhabi National Oil Company has invited you to participate in an event.')
+        result = build_tender_evaluation(FakeDeal(), compiled_with(text))
+        facts = result['opportunity_summary']['project_facts']
+        values = lambda key: ' | '.join(row['value'] for row in facts[key])
+        self.assertEqual(result['opportunity_summary']['project_name'], 'Flare System Replacement Project')
+        self.assertIn('perform FEED', values('scope'))
+        self.assertIn('Number of Drawings\n120', values('scope'))
+        self.assertNotIn('Revision Date', values('scope'))
+        self.assertIn('Mesaieed', values('locations'))
+        self.assertNotIn('Abu Dhabi National Oil Company', values('locations'))
+        self.assertIn('hydraulic calculations', values('deliverables'))
+        self.assertIn('AVEVA E3D', values('technologies'))
+        self.assertNotIn('https://', ' '.join(values(key) for key in facts))
+        self.assertNotIn('Classification', ' '.join(values(key) for key in facts))
+
+    def test_labelled_project_name_wins_over_a_title_line(self):
+        text = 'Project Name: Labelled Name\nPipeline Integrity Assessment Project\n'
+        facts = build_tender_evaluation(FakeDeal(), compiled_with(text))['opportunity_summary']['project_facts']
+        self.assertEqual([row['value'] for row in facts['project_name']], ['Labelled Name'])
+
+    def test_document_codes_and_fragments_are_not_project_titles_or_deliverables(self):
+        text = ('AGAI-GDL-0029 Asset Integrity in Project\nScope of the Project\n'
+                'Following HSE Manuals and Standards as minimum shall be referred to.')
+        result = build_tender_evaluation(FakeDeal(), compiled_with(text))
+        self.assertEqual(result['opportunity_summary']['project_facts']['project_name'], [])
+        self.assertEqual(result['opportunity_summary']['project_facts']['deliverables'], [])
+
+    def test_coverage_skips_list_entries_and_document_codes(self):
+        rows = source_coverage([{'source_id': 'sow', 'source_name': 'SOW.pdf', 'chunks': [('Page 3',
+            '4 ADNOC Sour Gas: Onshore gas production\n1 HSE-MS-CP01 HSE Governance\n2 DESCRIPTION OF FACILITIES')]}])
+        self.assertEqual([row['title'] for row in rows], ['2 DESCRIPTION OF FACILITIES'])
 
     def test_known_facts_do_not_generate_generic_client_questions(self):
         result = build_tender_evaluation(FakeDeal(), compiled_with(SOW))
@@ -211,6 +251,10 @@ class TenderEvaluatorFactExtractionTests(SimpleTestCase):
         self.assertIn('payment_terms', missing)
         self.assertIn('contract_type', missing)
         self.assertNotIn('submission_details', missing)
+        questions = {row['field']: row['question'] for row in result['critical_clarifications']}
+        self.assertEqual(questions['payment_terms'], 'Please confirm the payment terms.')
+        self.assertNotIn('_', questions['contract_type'])
+        self.assertNotIn('Abu Dhabi', ' '.join(result['decision']['conditions']))
 
     def test_present_commercial_terms_do_not_require_an_estimated_budget(self):
         text = SOW + '\nContract type: Services\nCommercial model: Fixed price\nPayment terms: Net 30 days\nClarification deadline: 1 December 2026\n'
@@ -235,26 +279,28 @@ class TenderEvaluatorFactExtractionTests(SimpleTestCase):
         self.assertEqual(diag['status'], 'Extracted')
         self.assertFalse(diag['contradictory'])
 
-    def test_coverage_uses_sow_pages_when_email_mentions_the_same_topic(self):
+    def test_coverage_lists_the_scope_document_sections_with_pages(self):
         rows = source_coverage([
             {'source_id': 'email', 'source_name': 'Invitation.eml',
-             'chunks': [('Email body', 'IMOS may be reviewed.')]},
-            {'source_id': 'sow', 'source_name': '02. SOW.PDF',
-             'chunks': [('Page 18', 'SAP integration\nIMOS sends AP/AR invoices to SAP.')]},
+             'chunks': [('Email body', '1 Introduction\nPlease see the attached SOW.')]},
+            {'source_id': 'sow', 'source_name': '02. SOW.PDF', 'chunks': [
+                ('Page 2', '1 Introduction ........ 3\n6.1\nPACKAGE A - HSEIA AND ASSOCIATED STUDIES\nText.'),
+                ('Page 7', '6.2 Process Safety Studies\nThe Consultant shall perform HAZOP.'),
+                ('Page 9', '6.2 Process Safety Studies (continued)\n6.2 Process Safety Studies'),
+            ]},
         ])
-        imos = next(row for row in rows if row['title'] == 'IMOS voyage accounting')
-        self.assertEqual(imos['mentions'], 1)
-        self.assertEqual(imos['evidence'][0]['source_page'], 'Page 18')
-        self.assertEqual(imos['evidence'][0]['source_id'], 'sow')
+        titles = [row['title'] for row in rows]
+        self.assertEqual(titles[:2], ['6.1 PACKAGE A - HSEIA AND ASSOCIATED STUDIES', '6.2 Process Safety Studies'])
+        self.assertNotIn('1 Introduction', titles)
+        safety = rows[1]
+        self.assertEqual(safety['mentions'], 2)
+        self.assertEqual(safety['evidence'][0]['source_page'], 'Page 7')
+        self.assertEqual(safety['evidence'][0]['source_id'], 'sow')
 
-    def test_coverage_prefers_integration_flow_over_generic_system_mention(self):
+    def test_coverage_has_no_fixed_topic_list(self):
         rows = source_coverage([{'source_id': 'sow', 'source_name': 'SOW.pdf', 'chunks': [
-            ('Page 5', 'SAP integration with AMOS is in scope.'),
-            ('Page 18', 'AMOS->SAP: PO, inventory and goods movements.'),
-        ]}])
-        amos = next(row for row in rows if row['title'] == 'AMOS vessel management')
-        self.assertEqual(amos['mentions'], 2)
-        self.assertEqual(amos['evidence'][0]['source_page'], 'Page 18')
+            ('Page 5', 'SAP integration with AMOS is in scope.')]}])
+        self.assertEqual(rows, [])
 
     def test_conflicting_written_and_numeric_duration_becomes_cited_clarification(self):
         text = 'Hypercare lasts for the first ten (10) weeks of the eight (12) weeks period.'
@@ -264,6 +310,27 @@ class TenderEvaluatorFactExtractionTests(SimpleTestCase):
         self.assertIn('eight (12)', question['question'])
         self.assertEqual(question['evidence'][0]['source_page'], 'Page 1')
         self.assertIn(text, question['evidence'][0]['source_text'])
+
+    def test_compound_number_words_are_not_quantity_conflicts(self):
+        text = ('Not discharged within twenty-one (21) DAYS.\n'
+                'At least forty five (45) DAYS after the later date.\n'
+                'Hypercare lasts eight (12) weeks.')
+        result = build_tender_evaluation(FakeDeal(), compiled_with(text))
+        conflicts = [row['question'] for row in result['critical_clarifications']
+                     if row['field'] == 'source_quantity_conflict']
+        self.assertEqual(len(conflicts), 1)
+        self.assertIn('eight (12)', conflicts[0])
+
+    def test_on_site_work_and_long_lines_stay_out_of_the_summary_location(self):
+        text = ('Drawings shall be prepared based on site hand-markup drawings.\n'
+                'Offshore Installations (Safety Case) Regulations\n'
+                'Group Company A is located in the region with onshore and offshore assets across many sites.\n'
+                'The facility is located in Industrial Area 7.')
+        result = build_tender_evaluation(FakeDeal(), compiled_with(text))
+        values = [row['value'] for row in result['opportunity_summary']['project_facts']['locations']]
+        self.assertFalse(any('hand-markup' in value or 'Regulations' in value for value in values))
+        self.assertTrue(any('Group Company A' in value for value in values))
+        self.assertEqual(result['opportunity_summary']['location'], 'The facility is located in Industrial Area 7.')
 
     def test_incomplete_source_is_a_processing_gap_not_a_client_question(self):
         compiled = {'evidence_debug': [{'source_name': 'Unreadable.pdf', 'parse_status': 'failed', 'chunks': []}]}
@@ -340,6 +407,12 @@ class TenderFactsPipelineTests(PrivateFixtures, TestCase):
         self.assertEqual(evaluation['source_documents'][source_id]['folder'], 'tender')
         self.assertEqual(evaluation['source_documents'][source_id]['provider'], 'radai')
         self.assertTrue(evaluation['source_documents'][source_id]['file_id'].startswith('radai-'))
+        # Phase C results are prepared per viewer and never replace the recommendation.
+        self.assertEqual([row['term'] for row in evaluation['commercial_evidence']['terms']],
+                         ['contract_type', 'payment_period', 'delay_penalty_cap', 'retention'])
+        self.assertFalse(evaluation['commercial_evidence']['can_view_limits'])
+        self.assertEqual(evaluation['resource_evidence']['availability']['status'], 'unknown')
+        self.assertIn(evaluation['decision']['recommendation'], {'CONDITIONAL_GO', 'INSUFFICIENT_EVIDENCE'})
         self.assertEqual(evaluation['capability_assessment']['assessment'], 'Unknown')
 
     def test_refresh_without_new_files_rebuilds_only_the_decision(self):

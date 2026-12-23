@@ -78,9 +78,13 @@ def source_records(fields, *, source_type, source_name, source_id, source_locati
             'reason': 'The source identifies this as an RFQ reference.', 'source_id': source_id,
             'revision': revision['revision'], 'revision_date': revision.get('revision_date', ''),
         })
+    # The label is a whole word ("PR" in capitals: never the start of "protection" or "proposal") and the
+    # reference holds a digit, so ordinary words ("Opportunity for …") are never read as references.
+    reference = r'\s*[:#=\-]?\s*((?=[A-Z0-9_./-]*\d)[A-Z0-9][A-Z0-9_./-]{2,})'
+    label = r'(?:\s+(?:Reference|Ref(?:erence)?|No\.?|Number))?'
     for field, pattern in (
-        ('pr_reference', r'\b(?:PR|Purchase\s+Requisition)(?:\s+(?:Reference|Ref(?:erence)?|No\.?|Number))?\s*[:#=\-]?\s*([A-Z0-9][A-Z0-9_./-]{2,})'),
-        ('opportunity_reference', r'\bOpportunity(?:\s+(?:Reference|Ref(?:erence)?|No\.?|Number))?\s*[:#=\-]?\s*([A-Z0-9][A-Z0-9_./-]{2,})'),
+        ('pr_reference', r'\b(?:(?-i:PR)|Purchase\s+Requisition)\b' + label + reference),
+        ('opportunity_reference', r'\bOpportunity\b' + label + reference),
     ):
         matches = list(re.finditer(pattern, source_text or '', re.I))
         values = {match.group(1).strip('.,;') for match in matches}

@@ -24,6 +24,9 @@ from .evidence.evidence_engine import (build_unified_evidence, document_evidence
 from .evidence.revision_detector import revision_metadata
 from .evidence.opportunity_evidence import extract_opportunity_evidence
 from .evidence.tender_evaluator import EVALUATION_VERSION, build_tender_evaluation
+from .evidence.capability_evidence import capability_evidence
+from .evidence.commercial_evidence import commercial_evidence
+from .evidence.resource_evidence import resource_evidence
 from .models import Deal, OpportunityWorkspaceUpload
 from .opportunity_workspace import _actor, require_access, download_workspace_file
 
@@ -367,6 +370,24 @@ def analysis_projection(deal, actor, offset=None):
             and source.metadata.get('provider') in {'radai', 'sharepoint'}
             and source.metadata.get('file_id')
         }
+        # Company evidence is advisory; a library problem never hides the tender analysis.
+        try:
+            evaluation['capability_evidence'] = capability_evidence(evaluation)
+        except Exception:
+            logger.exception('Capability evidence could not be prepared for opportunity %s', deal.pk)
+            evaluation['capability_evidence'] = {'status': 'unavailable', 'requirements': [], 'counts': {},
+                                                 'library': {}, 'note': ''}
+        # Per viewer: HR headcounts and commercial limits only for users of those services.
+        try:
+            evaluation['resource_evidence'] = resource_evidence(evaluation, actor)
+        except Exception:
+            logger.exception('Resource evidence could not be prepared for opportunity %s', deal.pk)
+            evaluation['resource_evidence'] = {'status': 'unavailable', 'requirements': [], 'counts': {}}
+        try:
+            evaluation['commercial_evidence'] = commercial_evidence(evaluation, actor)
+        except Exception:
+            logger.exception('Commercial evidence could not be prepared for opportunity %s', deal.pk)
+            evaluation['commercial_evidence'] = {'status': 'unavailable', 'terms': [], 'counts': {}}
         projected_result = {**projected_result, 'manager_review': {
             **(projected_result.get('manager_review') or {}),
             'recommendation': evaluation['decision']['recommendation'].lower(),
