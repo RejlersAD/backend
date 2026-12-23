@@ -337,6 +337,20 @@ def _request_reclassification(segment):
     return None
 
 
+def _source_excerpt(segments, source_id, value, limit=300):
+    """The sentence of the source message that holds the value, or '' when the message does not hold it."""
+    value = ' '.join(str(value or '').split())
+    segment = next((item for item in segments if item.get('id') == source_id), None)
+    body = ' '.join(str((segment or {}).get('body') or '').split())
+    at = body.casefold().find(value.casefold()) if value else -1
+    if at < 0:
+        return ''
+    start = max(body.rfind('.', 0, at) + 1, at - limit // 2)
+    end = body.find('.', at + len(value))
+    end = len(body) if end < 0 else end + 1
+    return body[start:min(end, max(at + len(value), start + limit))].strip()
+
+
 def analyze_email_conversation(messages, *, selected_message_id=None, coverage=None, mailbox_address=''):
     """Analyze provided messages in oldest-to-newest order; never fetch sources."""
     messages = [message for message in messages if isinstance(message, dict)] if isinstance(messages, (list, tuple)) else []
@@ -633,7 +647,12 @@ def analyze_email_conversation(messages, *, selected_message_id=None, coverage=N
             result['warnings'].append(f"Conflicting {evidence_field.replace('_', ' ')} evidence requires review.")
         if selected and selected.get('selected_source_id'):
             result['field_sources'][result_field] = [selected['selected_source_id']]
-            result['evidence'][result_field] = selected['reason']
+            # Keep the source text the value was read from (checks such as the new-client name rule
+            # look for the value in it); the resolver's reason only stands in when there is none.
+            if not str(result['evidence'].get(result_field) or '').strip():
+                result['evidence'][result_field] = (
+                    _source_excerpt(factual_segments, selected['selected_source_id'], selected.get('value'))
+                    or selected['reason'])
     organization = unified_evidence['selected'].get('organization_name')
     if organization and organization['status'] == 'manual_review_required':
         result['organization_name'] = ''
