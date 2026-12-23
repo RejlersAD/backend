@@ -96,6 +96,41 @@ class DirectPreOnboardingTests(TestCase):
         invitation.refresh_from_db()
         self.assertEqual(invitation.state, 'correction_requested')
 
+    def test_submitted_form_reaches_onboarding_and_can_be_verified_there(self):
+        from apps.notifications.models import Notification
+        queue = '/api/v1/hr/recruitment-forms/pre-onboarding/'
+        self.candidate.email = 'NEW@example.test'; self.candidate.save()
+        self.start()
+        self.assertEqual(self.hr_client.get(queue).data, {'forms': [], 'started': 0})
+        self.public.post(self.session_url, {'action': 'save', 'revision': 0, 'data': self.data()}, format='json')
+        self.assertEqual(self.hr_client.get(queue).data, {'forms': [], 'started': 1})
+        with self.captureOnCommitCallbacks(execute=True):
+            self.public.post(self.session_url, {'action': 'submit', 'revision': 1, 'data': self.data()}, format='json')
+        response = self.hr_client.get(queue)
+        self.assertEqual((response.status_code, response.data['started']), (200, 0))
+        row, = response.data['forms']
+        self.assertEqual((row['name'], row['state'], row['can_convert']), ('New Applicant', 'submitted', False))
+        self.assertEqual(row['also_registered'], [f'CAN-{self.candidate.pk:04d}'])
+        person = RecruitmentCandidate.objects.get(pk=row['candidate'])
+        self.assertEqual(person.status, 'Pending docs')
+        self.assertTrue(Notification.objects.filter(action_url=f'/hr/onboarding?form={person.pk}').exists())
+        # The interview rule still applies; once HR records it the form verifies and the person can be hired.
+        review = f"/api/v1/hr/recruitment-forms/{row['invitation']}/review/"
+        self.assertEqual(self.hr_client.get(review).data['interview_outcome'], '')
+        self.assertEqual(self.hr_client.post(review, {'action': 'verify', 'version': 1}, format='json').status_code, 400)
+        self.assertEqual(self.hr_client.patch(f'/api/v1/hr/recruitment-candidates/{person.pk}/', {'interview_outcome': 'suitable'}, format='json').status_code, 200)
+        self.assertEqual(self.hr_client.post(review, {'action': 'verify', 'version': 1}, format='json').status_code, 200)
+        row, = self.hr_client.get(queue).data['forms']
+        self.assertEqual((row['state'], row['can_convert']), ('verified', True))
+        person.refresh_from_db(); person.status = 'Rejected'; person.save()
+        self.assertEqual(self.hr_client.get(queue).data['forms'], [])
+
+    def test_pre_onboarding_list_is_for_hr_only(self):
+        from rest_framework.test import APIClient
+        other = APIClient(); other.force_authenticate(self.other)
+        for client in (other, APIClient()):
+            self.assertIn(client.get('/api/v1/hr/recruitment-forms/pre-onboarding/').status_code, (401, 403))
+
     def test_expired_form_refuses_every_action_and_sends_no_mail(self):
         self.start()
         RecruitmentFormInvitation.objects.update(expires_at=timezone.now() - timedelta(seconds=1))

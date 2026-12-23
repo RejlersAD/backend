@@ -26,6 +26,7 @@ class OnboardingRecordUserFilterTests(SimpleTestCase):
         queryset.all.return_value = queryset
         queryset.filter.return_value = scoped_queryset
         scoped_queryset.annotate.return_value = scoped_queryset
+        scoped_queryset.order_by.return_value = scoped_queryset
         scoped_queryset.select_related.return_value = scoped_queryset
 
         view = OnboardingRecordViewSet()

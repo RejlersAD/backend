@@ -142,6 +142,65 @@ def assign_unassigned_requisition_stage(enquiry, *, actor=None):
     return approver
 
 
+def requisition_stage_is_stuck(enquiry):
+    """The current step waits for one named person whose account is no longer active.
+
+    Any HR team member can decide the HR step, so that step never gets stuck this way.
+    """
+    from django.contrib.auth import get_user_model
+    stages, index = requisition_stage_state(enquiry)
+    if (enquiry.inquiry_type != 'talent_requisition' or enquiry.approval_status != 'pending'
+            or enquiry.status in ('resolved', 'closed', 'spam') or not 0 <= index < len(stages)
+            or stages[index].get('key') == 'hr' or not stages[index].get('approver_id')):
+        return False
+    return not get_user_model().objects.filter(pk=stages[index]['approver_id'], is_active=True).exists()
+
+
+def requisition_approver_choices(enquiry, *, actor):
+    """Active employees who may take over a stuck step: never the requester or the person choosing."""
+    from django.contrib.auth import get_user_model
+    return get_user_model().objects.filter(
+        is_active=True, rbac_profile__is_deleted=False, rbac_profile__status='active',
+    ).exclude(pk__in=[pk for pk in (enquiry.requester_id, actor.pk) if pk]).select_related('rbac_profile')
+
+
+@transaction.atomic
+def replace_requisition_approver(enquiry, *, actor, approver_id, reason):
+    """Give a stuck step to another person. The approval itself is still that person's decision."""
+    enquiry = Enquiry.objects.select_for_update().get(pk=enquiry.pk)
+    if not requisition_stage_is_stuck(enquiry):
+        raise ValueError('This step can no longer be given to someone else. Refresh to see where the request is now.')
+    reason = str(reason or '').strip()[:500]
+    if not reason:
+        raise ValueError('Write a short reason for the change.')
+    approver = (requisition_approver_choices(enquiry, actor=actor).filter(pk=approver_id).first()
+                if str(approver_id or '').isdigit() else None)
+    if approver is None:
+        raise ValueError('Choose an active employee other than yourself or the person who made the request.')
+    details = dict(enquiry.requisition_details or {})
+    stages, index = requisition_stage_state(enquiry)
+    stages = [dict(stage) for stage in stages]
+    now, stage = timezone.now(), stages[index]
+    change = {'from_id': stage['approver_id'], 'from_name': stage.get('approver_name') or '',
+              'to_id': approver.pk, 'to_name': _user_label(approver),
+              'by_name': _user_label(actor), 'at': now.isoformat(), 'reason': reason}
+    stage.update(approver_id=approver.pk, approver_name=change['to_name'],
+                 changes=[*(stage.get('changes') or []), change])
+    details['approval_stages'] = stages
+    enquiry.requisition_details = details
+    enquiry.assigned_to, enquiry.assigned_by, enquiry.assigned_at = approver, actor, now
+    enquiry.save(update_fields=['requisition_details', 'assigned_to', 'assigned_by', 'assigned_at', 'updated_at'])
+    EnquiryActivity.objects.create(enquiry=enquiry, actor=actor, action='requisition_approver_changed',
+                                   details={'stage': stage.get('key'), **change})
+    _notify_requisition_stage_assignment(enquiry, sender=actor)
+    if enquiry.requester:
+        _notify(enquiry.requester, sender=actor, title=f'New approver: {enquiry.reference}',
+                message=f'Your man power request "{enquiry.subject}" is now with {change["to_name"]} for approval.',
+                action_url=f'/my-enquiries/{enquiry.pk}',
+                metadata={'enquiry_id': enquiry.pk, 'event_type': 'requisition_approver_changed'})
+    return enquiry
+
+
 def _setup_requisition_stages(enquiry, hr_representative):
     """Initialise the approval stage chain; returns the first-stage assignee."""
     manager = _requester_manager(enquiry)

@@ -5,7 +5,7 @@ from .help_desk import (
     HelpDeskReplyView, HelpDeskReportFileView, HelpDeskReportView, HelpDeskResolveView, HelpDeskSummaryView,
 )
 from .recruitment import RecruitmentCandidateViewSet, RecruitmentOpeningViewSet
-from .recruitment_forms import RecruitmentInvitationsView, RecruitmentInvitationCommandView, RecruitmentFormReviewView, RecruitmentFormExportView, RecruitmentFormSchemaView
+from .recruitment_forms import PreOnboardingQueueView, RecruitmentInvitationsView, RecruitmentInvitationCommandView, RecruitmentFormReviewView, RecruitmentFormExportView, RecruitmentFormSchemaView
 from .recruitment_sync import RecruitmentPositionSyncView
 from .recruitment_public_links import RecruitmentApplicationLinksView, RecruitmentApplicationLinkRevokeView
 from .recruitment_cv import RecruitmentAttachmentView, RecruitmentCandidatePhotoView
@@ -95,6 +95,7 @@ urlpatterns = [
     path('recruitment-application-links/', RecruitmentApplicationLinksView.as_view()),
     path('recruitment-application-links/<int:pk>/revoke/', RecruitmentApplicationLinkRevokeView.as_view()),
     path('recruitment-forms/', RecruitmentInvitationsView.as_view()),
+    path('recruitment-forms/pre-onboarding/', PreOnboardingQueueView.as_view()),
     path('recruitment-forms/schema/<str:kind>/', RecruitmentFormSchemaView.as_view()),
     path('recruitment-forms/<int:pk>/attachments/<int:attachment>/', RecruitmentAttachmentView.as_view()),
     path('recruitment-candidates/<int:pk>/photo/', RecruitmentCandidatePhotoView.as_view()),

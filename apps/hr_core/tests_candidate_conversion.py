@@ -34,7 +34,7 @@ class CandidateConversionTests(TestCase):
             module, _ = Module.objects.get_or_create(code=code, defaults={'name': code})
             ensure_module_actions(Module, Permission, module_ids=[module.pk])
             RoleModule.objects.get_or_create(role=role, module=module)
-            for permission in module.permissions.filter(action__in=('read', 'create', 'update')):
+            for permission in module.permissions.filter(action__in=('read', 'create', 'update', 'delete')):
                 RolePermission.objects.get_or_create(role=role, permission=permission)
         self.client = APIClient()
         self.client.force_authenticate(self.hr)
@@ -48,7 +48,7 @@ class CandidateConversionTests(TestCase):
             token_hash=f'conversion-{self.candidate.pk}', expires_at=timezone.now() + timedelta(days=5),
             state='verified')
         RecruitmentFormSubmission.objects.create(invitation=invitation, version=1, data=data or {
-            'identity': {'first_name': 'Amira', 'family_name': 'Haddad', 'nationality': 'Jordanian'},
+            'identity': {'first_name': 'Amira', 'family_name': 'Haddad', 'nationality': 'Jordanian', 'birth_date': '1991-04-02'},
             'contact': {'phone': '+971 55 765 4321'}})
 
     def payload(self, **extra):
@@ -105,6 +105,8 @@ class CandidateConversionTests(TestCase):
         self.candidate.refresh_from_db()
         employee = EmployeeMaster.objects.get(pk=response.data['employee_master_id'])
         self.assertEqual((self.candidate.status, self.candidate.employee), ('Hired', employee))
+        self.assertEqual(str(employee.date_of_birth), '1991-04-02')
+        self.assertEqual(self.client.get('/api/v1/hr/recruitment-forms/pre-onboarding/').data['forms'], [])
         conversion = self.conversion()
         self.assertFalse(conversion['allowed'])
         self.assertEqual(conversion['employee']['employee_number'], employee.employee_number)
@@ -145,3 +147,38 @@ class CandidateConversionTests(TestCase):
         self.assertIsNone(response.data['candidate_id'])
         self.candidate.refresh_from_db()
         self.assertEqual(self.candidate.status, 'Interview')
+
+    # --- After hiring: the status follows the onboarding case ---
+    def hire(self, joining):
+        self.candidate.status = 'Offer Accepted'
+        self.candidate.save()
+        response = self.client.post(CREATE, self.payload(joining_date=str(joining)), format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.candidate.refresh_from_db()
+        self.assertEqual(self.candidate.status, 'Hired')
+        return OnboardingRecord.objects.get(canonical_employee=self.candidate.employee)
+
+    def progress(self, record, status):
+        record.status = status
+        record.save()
+        self.candidate.refresh_from_db()
+        return self.candidate.status
+
+    def move(self, status):
+        return self.client.post(f'{CANDIDATES}{self.candidate.pk}/status/', {'status': status}, format='json')
+
+    def test_status_follows_the_onboarding_case(self):
+        record = self.hire(timezone.localdate() - timedelta(days=1))
+        self.assertEqual(self.progress(record, 'initiated'), 'Hired')
+        self.assertEqual(self.progress(record, 'documentation'), 'Onboarding')
+        self.assertEqual(self.progress(record, 'completed'), 'Joined')
+        self.assertEqual(self.progress(record, 'training'), 'Joined')
+
+    def test_joined_waits_for_the_joining_date(self):
+        record = self.hire(timezone.localdate() + timedelta(days=20))
+        self.assertEqual(self.progress(record, 'completed'), 'Onboarding')
+        self.assertIn('joining date', str(self.move('Joined').data))
+        self.assertEqual(self.move('Selected').status_code, 400)
+        EmployeeMaster.objects.filter(pk=self.candidate.employee_id).update(join_date=timezone.localdate())
+        self.assertEqual(self.move('Joined').status_code, 200)
+        self.assertEqual(self.client.delete(f'{CANDIDATES}{self.candidate.pk}/').status_code in (400, 403), True)
