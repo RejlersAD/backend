@@ -249,6 +249,20 @@ class EmailConversationAnalysisTests(SimpleTestCase):
         self.assertTrue(any('confirm your intention' in item['text'] for item in data['analysis']['requested_actions']))
         self.assertTrue(any(source['origin'] == 'quoted' for source in data['analysis']['sources']))
 
+    def test_submission_is_due_phrasing_sets_due_date(self):
+        for phrase, expected in (
+            ('Submission is due by 8 September 2026 at 1:15 PM.', '2026-09-08'),
+            ('Offers are due on 2 November 2026.', '2026-11-02'),
+            ('Submissions close on Friday, 23 October 2026.', '2026-10-23'),
+        ):
+            with self.subTest(phrase=phrase):
+                data = extract_email_information(
+                    subject='EOI 77 | Pipeline survey', body_text=f'Synthetic Utility invites you to participate.\n{phrase}',
+                    sender_email='buyer@utility.test', mailbox_address='sales@consultant.test',
+                    coverage={'status': 'saved_content'},
+                )
+                self.assertEqual(data['due_date'], expected)
+
     def test_gmail_quoted_reply_uses_original_body_without_fabricated_dates(self):
         data = extract_email_information(
             subject='Re: EOI | Network services', sender_email='sales@consultant.test',

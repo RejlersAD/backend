@@ -53,6 +53,12 @@ FIELD_ALIASES = {
 }
 
 
+# A contract's defined term ("the GROUP COMPANY", "the CONTRACTOR") names a party role, not a company: it is
+# never a client name. A name in capitals without "the" ("ADNOC") is kept.
+DEFINED_TERM = re.compile(r'^\s*(?i:the)\s+[A-Z][A-Z&\s-]*$')
+PARTY_FIELDS = frozenset({'organization_name', 'customer_name'})
+
+
 def source_records(fields, *, source_type, source_name, source_id, source_location='', source_text=''):
     """Adapt a specialist reader's field proposals into common source records."""
     if not isinstance(fields, dict):
@@ -61,6 +67,8 @@ def source_records(fields, *, source_type, source_name, source_id, source_locati
     records = []
     for target, aliases in FIELD_ALIASES.items():
         value = next((fields.get(key) for key in aliases if fields.get(key)), '')
+        if target in PARTY_FIELDS and DEFINED_TERM.match(str(value).strip()):
+            continue
         if value:
             records.append({
                 'field': target, 'value': str(value), 'confidence': 0,
@@ -78,9 +86,13 @@ def source_records(fields, *, source_type, source_name, source_id, source_locati
             'reason': 'The source identifies this as an RFQ reference.', 'source_id': source_id,
             'revision': revision['revision'], 'revision_date': revision.get('revision_date', ''),
         })
+    # The label is a whole word ("PR" in capitals: never the start of "protection" or "proposal") and the
+    # reference holds a digit, so ordinary words ("Opportunity for …") are never read as references.
+    reference = r'\s*[:#=\-]?\s*((?=[A-Z0-9_./-]*\d)[A-Z0-9][A-Z0-9_./-]{2,})'
+    label = r'(?:\s+(?:Reference|Ref(?:erence)?|No\.?|Number))?'
     for field, pattern in (
-        ('pr_reference', r'\b(?:PR|Purchase\s+Requisition)(?:\s+(?:Reference|Ref(?:erence)?|No\.?|Number))?\s*[:#=\-]?\s*([A-Z0-9][A-Z0-9_./-]{2,})'),
-        ('opportunity_reference', r'\bOpportunity(?:\s+(?:Reference|Ref(?:erence)?|No\.?|Number))?\s*[:#=\-]?\s*([A-Z0-9][A-Z0-9_./-]{2,})'),
+        ('pr_reference', r'\b(?:(?-i:PR)|Purchase\s+Requisition)\b' + label + reference),
+        ('opportunity_reference', r'\bOpportunity\b' + label + reference),
     ):
         matches = list(re.finditer(pattern, source_text or '', re.I))
         values = {match.group(1).strip('.,;') for match in matches}

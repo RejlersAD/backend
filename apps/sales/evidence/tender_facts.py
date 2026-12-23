@@ -22,23 +22,53 @@ LABELS = {
     'payment_terms': r'payment\s+terms',
     'clarification_deadline': r'clarification\s+(?:deadline|closing\s+date)',
 }
+# Unlabelled facts are recognised from requirement language common to tenders
+# of every client and work type, never from one tender's product or place names.
+OBLIGATION = (r'\b(?:contractor|consultant|bidder|tenderer|supplier|vendor|service\s+provider)'
+              r'\s+(?:shall|must|will|is\s+required\s+to)\b')
+DOCUMENT_TYPES = (r'\b(?:drawings?|reports?|calculations?|data\s*sheets?|specifications?|stud(?:y|ies)|'
+                  r'registers?|lists?|plans?|models?|manuals?|procedures?|dossiers?)\b')
+DUTY_VERBS = r'\b(?:submit(?:ted)?|provide[ds]?|prepare[ds]?|issue[ds]?|deliver(?:ed)?|produce[ds]?)\b'
 CONTENT = {
-    'scope': r'\b(?:design|implement(?:ation)?|rollout|scope|workstream|services|read.only)\b',
-    'disciplines': r'\b(?:discipline|SAP\s+(?:functional|technical|basis)|engineer(?:ing)?|'
-                   r'architect|specialist|data\s+migration|cybersecurity|change\s+management)\b',
-    'technologies': r'\b(?:SAP(?:\s+S/?4HANA)?|S/?4H(?:ANA)?|OneERP|Oracle|Microsoft|Azure|AWS|IMOS|AMOS|'
-                    r'EyeShare|BOS|DigitALL\s+Ocean|HiBob|SmartPorts|ILMS|SAC|SuccessFactors|Ariba|FieldGlass|'
-                    r'Tricentis|Tosca|satellite|'
-                    r'integration\s+middleware)\b',
-    'deliverables': r'\b(?:deliverables?|migration\s+plan|cutover\s+plan|test\s+scripts?|'
-                    r'training\s+materials?|architecture\s+design)\b',
+    'scope': r'\b(?:design|implement(?:ation)?|rollout|scope|workstream|services)\b|' + OBLIGATION,
+    'disciplines': r'\b(?:disciplines?|engineer(?:ing)?|architect|specialist|data\s+migration|'
+                   r'cybersecurity|change\s+management)\b',
+    # "shall use Product Name": the product must start with a capital letter.
+    'technologies': r'\b(?:software|licen[cs]es?|tool(?:s|ing)?|platform|database)\b|'
+                    r'\b(?:shall|must|will)\s+(?:use|utili[sz]e)\s+(?-i:[A-Z])',
+    'deliverables': r'\bdeliverables?\b|(?=.*' + DOCUMENT_TYPES + r')(?=.*' + DUTY_VERBS + r')',
     'timeline': r'\b(?:Q[1-4]\s+20\d{2}|[1-4](?:st|nd|rd|th)\s+quarter\s+of\s+20\d{2}|'
-                r'end\s+of\s+20\d{2}|go[ -]?live|milestones?|hypercare|'
+                r'end\s+of\s+20\d{2}|go[ -]?live|milestones?|'
                 r'within\s+\d+\s+(?:days|weeks|months)|\d+\s+(?:days|weeks|months))\b',
-    'locations': r'\b(?:Abu\s+Dhabi|Dubai|United\s+Arab\s+Emirates|UAE|Saudi\s+Arabia|'
-                 r'KSA|Qatar|Kuwait|Bahrain|Oman|Singapore|London|on[ -]?site)\b',
+    # Only explicit location wording. "on site" describes how work is done, and
+    # "onshore"/"offshore" mostly name documents or studies, not where work is.
+    'locations': r'\b(?:located\s+(?:in|at)|location\s+of|site\s+(?:at|in|is|located))\b',
     'key_risks': r'\b(?:risks?|mitigation|dependency|dependencies|constraints?|freeze|downtime)\b',
 }
+CONTENT_PATTERNS = [(key, re.compile(pattern, re.I)) for key, pattern in CONTENT.items()]
+WEB_LINK = re.compile(r'^\W*(?:https?://|www\.)\S*', re.I)
+# Security labels printed in page headers ("<Owner> Classification: Internal").
+CLASSIFICATION_HEADER = re.compile(
+    r'^[\w&.-]+(?:\s+[\w&.-]+)?\s+Classification\s*:?\s*(?:Public|Internal|Restricted|Confidential|Secret)\b', re.I)
+# A table label cell followed by its quantity cell, e.g. "Number of Drawings" / "120".
+TABLE_LABEL = re.compile(r"[A-Za-z][A-Za-z&/'() -]{2,40}")
+TABLE_QUANTITY = re.compile(r'\d{1,3}(?:,\d{3})+|\d{3,}')
+YEAR = re.compile(r'(?:19|20)\d{2}')
+# Fallback only: a Title Case line naming the project, used when no label states
+# it. Words carry no digits (document codes) and the word before the ending is
+# capitalised, so "Scope of the Project" or "AGAI-GDL-0029 ... in Project" never qualify.
+TITLE_WORD = r"[A-Z][A-Za-z&/()+'-]*"
+SHORT_LOCATION = 60
+
+
+def summary_locations(rows):
+    """Location lines fit for a summary: labelled values, or short stated lines."""
+    return [row['value'] for row in rows
+            if row.get('matched_rule') == 'section_or_label' or len(row['value']) <= SHORT_LOCATION]
+
+
+PROJECT_TITLE = re.compile(TITLE_WORD + r'(?:\s+(?:' + TITLE_WORD + r'|of|and|for|the|&))*\s+'
+                           + TITLE_WORD + r'\s+(?:Project|Programme|Program|Transformation)')
 HEADINGS = [(key, re.compile(r'^(?:\d+(?:\.\d+)*[.)]?\s+)?(?:'
                             + (r'project\s+(?:name|title)|name\s+of\s+(?:the\s+)?project'
                                if key == 'project_name' else label) + r')\s*[:=-]?\s*$', re.I))
@@ -77,6 +107,7 @@ def decision_sources(diagnostics):
 def source_facts(diagnostics):
     facts = {key: [] for key in LABELS}
     seen = set()
+    title_candidate = None
 
     def add(key, value, quote, source, location, *, direct=True, relative_date=''):
         value = value.strip()
@@ -132,12 +163,15 @@ def source_facts(diagnostics):
                     continue
                 # PDF table cells are separate lines. Retain adjacent cells so
                 # a quantity remains tied to its object in the cited excerpt.
-                if re.fullmatch(r'Materials? Master', line, re.I):
+                if len(line.split()) >= 2 and TABLE_LABEL.fullmatch(line):
                     following = [part.strip() for part in lines[line_index + 1:line_index + 3]]
-                    if following and re.fullmatch(r'\d[\d,]*', following[0]):
-                        quote = '\n'.join(lines[line_index:line_index + 3]).strip()
+                    if (following and TABLE_QUANTITY.fullmatch(following[0])
+                            and not YEAR.fullmatch(following[0])):
+                        width = 3 if len(following) > 1 and re.fullmatch(r'\(.{1,40}\)', following[1]) else 2
+                        quote = '\n'.join(lines[line_index:line_index + width]).strip()
                         add('scope', quote, quote, source, location, direct=False)
-                if re.search(r'\.{3,}\s*\d+\s*$|^ADNOC Classification|^Page\s+\d+', line, re.I):
+                if (re.search(r'\.{3,}\s*\d+\s*$|^Page\s+\d+', line, re.I)
+                        or CLASSIFICATION_HEADER.match(line) or WEB_LINK.fullmatch(line)):
                     continue
                 heading = next((key for key, pattern in HEADINGS if pattern.fullmatch(line)), None)
                 inline = next(((key, pattern.match(line)) for key, pattern in INLINE if pattern.match(line)), None)
@@ -166,8 +200,11 @@ def source_facts(diagnostics):
                     else:
                         pending.append(raw.strip())
                         continue
-                for key, pattern in CONTENT.items():
-                    if re.search(pattern, line, re.I) and len(line) >= 12:
+                # A line that is mostly a web link states no tender fact.
+                if 'http' in line.casefold() and len(re.sub(r'<?https?://\S+>?', '', line).strip()) < 12:
+                    continue
+                for key, pattern in CONTENT_PATTERNS:
+                    if pattern.search(line) and len(line) >= 12:
                         add(key, line, raw.strip(), source, location, direct=False)
                 client = re.match(
                     r"^([A-Z][A-Za-z0-9 &'’.-]{2,150}(?:Services|Company|Corporation|Group|LLC|Ltd))"
@@ -175,11 +212,13 @@ def source_facts(diagnostics):
                     r".{0,220}\b(?:company|corporation|organization|organisation|client)\b", line, re.I)
                 if client:
                     add('client', client[1], raw.strip(), source, location)
-                if (len(line) <= 160 and not re.search(r'[.!?;:]', line)
-                        and re.fullmatch(r'[A-Z][A-Za-z0-9 &/()+-]+(?:ERP|Digital|System|Platform)'
-                                         r'[A-Za-z0-9 &/()+-]*(?:Transformation|Program|Project)', line)):
-                    add('project_name', line, raw.strip(), source, location)
+                if (not title_candidate and len(line) <= 160 and not re.search(r'[.!?;:]', line)
+                        and PROJECT_TITLE.fullmatch(line)):
+                    title_candidate = (line, raw.strip(), source, location)
             flush()
+    # One fallback title at most, so a guess never conflicts with a labelled name.
+    if title_candidate and not facts['project_name']:
+        add('project_name', *title_candidate, direct=False)
     # Labelled values first; form placeholders ("[To be Advised in ARIBA]") and
     # bare cross-references ("As specified in Appendix-4") last, so the leading
     # fact states the requirement itself. Nothing is discarded.
@@ -278,59 +317,38 @@ def fact_diagnostics(facts, diagnostics):
     return rows
 
 
-# Source-text coverage is a review aid. A keyword hit establishes a location to
-# inspect, not that the surrounding statement proves a requirement or a risk.
-ERP_COVERAGE_TOPICS = (
-    ('IMOS voyage accounting', r'\bIMOS\b'),
-    ('EyeShare invoice flow', r'\bEyeShare\b'),
-    ('AMOS vessel management', r'\bAMOS\b'),
-    ('DigitALL Ocean commercial flow', r'\bDigitALL\s+Ocean\b'),
-    ('BOS bunker trading', r'\bBOS\b'),
-    ('Ariba and procurement governance', r'\b(?:Ariba|TBMS)\b'),
-    ('ILMS and SmartPorts', r'\b(?:ILMS|SmartPorts)\b'),
-    ('SAC and SuccessFactors', r'\b(?:SAC|SuccessFactors|FieldGlass|HiBob)\b'),
-    ('External payroll journals', r'\bpayroll\b'),
-    ('Material master volume', r'\b(?:500,000|60,000\s+active)\b'),
-    ('Vendor and customer volumes', r'\b(?:Vendors?\s+Master|Customers?\s+Master|2,875|1,600)\b'),
-    ('Legal entities and company codes', r'\b(?:legal entities|company codes?)\b'),
-    ('Finance transaction volumes', r'\b(?:purchase orders|AP entries|AR entries|journal entries|jornal entries)\b'),
-    ('Cleansing cycles and ownership', r'\b(?:two\s*\(2\)\s+iterative cleansing|cleansing|data ownership|data steward)\b'),
-    ('Nonproduction data masking', r'\b(?:data masking|data scrambling|scrambl|masking)\b'),
-    ('S/4HANA 2509 upgrade', r'\b2509\b'),
-    ('Release approval and regression', r'\b(?:CAB|Tosca|regression test|release management)\b'),
-    ('Cybersecurity go-live gate', r'\bgo.live shall be dependent\b'),
-    ('Identity and privileged access', r'\b(?:Entra|MFA|PAM|identity|privileged access)\b'),
-    ('Remote access', r'\b(?:VDI|VPN|IPSec|remote access|virtual desktop)\b'),
-    ('Cloud and data residency', r'\b(?:data residency|UAE.based|cloud subscription|tenant)\b'),
-    ('Security logs and monitoring', r'\b(?:SIEM|SOC|logging|monitoring)\b'),
-    ('Vessel connectivity', r'\b(?:vessel connectivity|satellite|ship.to.shore)\b'),
-    ('Navig8 finance model', r'\bMumbai\b'),
-    ('ZMI vessel teams', r'\b(?:integrated operating team|IOT)\b'),
-    ('L&S shared services transition', r'\bshared services\b'),
-    ('Finance and VAT redesign', r'\b(?:VAT|finance process|tax|vendor master)\b'),
-    ('Procurement and HCM redesign', r'\b(?:procurement|HCM|payroll management|supplier management)\b'),
-    ('Legacy ERP read-only cutover', r'\b(?:read.only|legacy ERP|Dynamics)\b'),
-    ('Training and hypercare', r'\b(?:training|hypercare)\b'),
-    ('Phased entity rollout', r'\b(?:phased|rollout|phase.1|phase.2)\b'),
-)
+# Source-text coverage is a review aid: the scope document's own numbered
+# sections, each with the page where it starts. A heading locates text to
+# inspect; it does not prove that a requirement is met.
+SECTION_NUMBER = re.compile(r'\d{1,2}(?:\.\d{1,2}){0,2}[.)]?')
+# No sentence or list punctuation; the first word is not a document code.
+SECTION_TITLE = re.compile(r'(?![^\s]*\d)[A-Z][^\n.!?;:]{2,90}')
+COVERAGE_LIMIT = 60
 
-PREFERRED_COVERAGE_TEXT = {
-    'EyeShare invoice flow': r'EyeShare\s*->\s*SAP|AP invoices',
-    'AMOS vessel management': r'AMOS\s*->\s*SAP|SAP\s*->\s*AMOS',
-    'BOS bunker trading': r'BOS\s*->\s*SAP|BOS is the front office',
-    'Cleansing cycles and ownership': r'two\s*\(2\)\s+iterative cleansing|data ownership',
-    'Navig8 finance model': r'centralized Finance organization based in Mumbai',
-}
+
+def _section_heading(lines, index):
+    """Return "6.1 Title" for a numbered heading, on one line or split over two."""
+    line = lines[index].strip()
+    if re.search(r'\.{3,}\s*\d+\s*$', line):
+        return ''
+    match = re.fullmatch(r'(' + SECTION_NUMBER.pattern + r')\s+(.+)', line)
+    if match:
+        number, title = match[1], match[2].strip()
+    elif SECTION_NUMBER.fullmatch(line) and index + 1 < len(lines):
+        number, title = line, lines[index + 1].strip()
+    else:
+        return ''
+    if not SECTION_TITLE.fullmatch(title) or len(title.split()) > 12 or re.search(r'\.{3,}', title):
+        return ''
+    return f"{number.rstrip('.)')} {title}"
 
 
 def source_coverage(diagnostics):
-    """Locate ERP review topics in retained source text with exact page excerpts."""
+    """List the scope document's numbered sections with exact page excerpts."""
     sow_sources = [source for source in diagnostics if re.search(
         r'\bSOW\b|statement of work|scope of work', source.get('source_name', ''), re.I)]
-    if sow_sources:
-        diagnostics = sow_sources
-    chunks = []
-    for source in diagnostics:
+    result, positions = [], {}
+    for source in sow_sources:
         for chunk in source.get('chunks', []):
             if isinstance(chunk, dict):
                 location, body = chunk.get('location', ''), chunk.get('text', '')
@@ -338,39 +356,26 @@ def source_coverage(diagnostics):
                 location, body = chunk
             else:
                 continue
-            if body:
-                chunks.append((source, location, body))
-    if not any(re.search(r'\b(?:ERP|SAP|OneERP)\b', body, re.I) for _, _, body in chunks):
-        return []
-    result = []
-    for title, expression in ERP_COVERAGE_TOPICS:
-        pattern = re.compile(expression, re.I)
-        preferred = re.compile(PREFERRED_COVERAGE_TEXT.get(title, r'(?!)'), re.I)
-        count, candidates, seen = 0, [], set()
-        for source, location, body in chunks:
-            lines = body.splitlines()
-            for index, line in enumerate(lines):
-                if not pattern.search(line):
+            lines = str(body or '').splitlines()
+            for index in range(len(lines)):
+                title = _section_heading(lines, index)
+                if not title:
                     continue
-                quote = '\n'.join(lines[max(0, index - 1):min(len(lines), index + 2)]).strip()
-                key = (source.get('source_id'), location, quote.casefold())
-                if key in seen:
+                key = title.casefold()
+                if key in positions:
+                    result[positions[key]]['mentions'] += 1
                     continue
-                seen.add(key)
-                count += 1
-                score = int(bool(preferred.search(quote))) - int('....' in quote)
-                if title == 'Cleansing cycles and ownership' and re.search(r'two\s*\(2\)\s+iterative', quote, re.I):
-                    score += 2
-                if title == 'BOS bunker trading' and re.search(r'BOS\s*->\s*SAP', quote, re.I):
-                    score += 2
-                candidates.append((score, count, {'text': quote, 'source_file': source.get('source_name', ''),
-                                                   'source_page': location, 'source_id': source.get('source_id')}))
-        examples = [item for _, _, item in sorted(candidates, key=lambda row: (-row[0], row[1]))[:5]]
-        result.append({'title': title, 'mentions': count, 'evidence': examples,
-                       'status': 'source_mention' if count else 'not_found_in_extracted_text'})
+                if len(result) >= COVERAGE_LIMIT:
+                    continue
+                quote = '\n'.join(lines[index:min(len(lines), index + 4)]).strip()
+                positions[key] = len(result)
+                result.append({'title': title, 'mentions': 1, 'status': 'source_mention', 'evidence': [{
+                    'text': quote, 'source_file': source.get('source_name', ''),
+                    'source_page': location, 'source_id': source.get('source_id')}]})
     return result
 
 
+COMPOUND_TENS = re.compile(r'\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+$', re.I)
 WRITTEN_NUMBERS = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
                    'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10, 'eleven': 11, 'twelve': 12}
 
@@ -391,6 +396,9 @@ def written_number_conflicts(diagnostics):
             for index, line in enumerate(lines):
                 for match in pattern.finditer(line):
                     if WRITTEN_NUMBERS[match[1].casefold()] == int(match[2]):
+                        continue
+                    # "twenty-one (21)" or "forty five (45)" is one number, not "one (21)".
+                    if COMPOUND_TENS.search(line[:match.start()]):
                         continue
                     key = (source.get('source_id'), location, match[0].casefold())
                     if key in seen:

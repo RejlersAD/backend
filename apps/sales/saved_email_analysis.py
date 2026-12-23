@@ -16,12 +16,17 @@ SOURCE_FIELDS = (
 )
 
 
-def _message(source, *, selected=False, mailbox_address=''):
+def _message(source, *, selected=False, mailbox_address='', webhook_received=False):
     value = source if isinstance(source, dict) else {
         field: getattr(source, field) for field in SOURCE_FIELDS
     }
     sender = (value['sender_email'] or '').strip().casefold()
     own = mailbox_address.strip().casefold()
+    if webhook_received and not own:
+        # The key-authenticated intake webhook delivers only received mail and
+        # does not store the receiving mailbox. Thread role and request
+        # evidence still decide whether it is an original request.
+        return {**_message(source, selected=selected), 'direction': 'incoming' if sender else 'unknown'}
     return {
         'id': 'selected-message' if selected else f"saved-{value['id']}",
         'internet_message_id': value['internet_message_id'],
@@ -41,7 +46,7 @@ def analyze_saved_email(obj, *, request=None, context=None):
     context = context if context is not None else {}
     user = getattr(request, 'user', None)
     own = obj.source_mailbox_address or ''
-    selected = _message(obj, selected=True, mailbox_address=own)
+    selected = _message(obj, selected=True, mailbox_address=own, webhook_received=not obj.mailbox_connection_id)
     messages = [selected]
     coverage = {
         'status': 'saved_content',
@@ -128,6 +133,21 @@ def analyze_saved_email(obj, *, request=None, context=None):
     result['extracted_information']['deadline_date'] = result['extracted_information'].get('due_date', '')
     result['extracted_information']['unified_evidence'] = unified_evidence
     result['analysis']['unified_evidence'] = unified_evidence
+    # Attachment evidence can clear an email value. Keep the review status in
+    # step so a cleared value is never presented as detected.
+    intelligence = result['extracted_information'].get('intelligence')
+    for field, review_key, conflicting, missing in (
+        ('customer_name', 'customer_name', 'conflicting', 'requires_verification'),
+        ('due_date', 'deadline_review', 'ambiguous', 'not_detected'),
+    ):
+        review = intelligence.get(review_key) if isinstance(intelligence, dict) else None
+        if isinstance(review, dict) and review.get('status') == 'detected' and not result['extracted_information'].get(field):
+            conflict = (unified_evidence['selected'].get(field) or {}).get('status') == 'manual_review_required'
+            review.update(
+                status=conflicting if conflict else missing,
+                reason=('The email and attached documents give different values; review before use.' if conflict
+                        else 'The combined email and attachment evidence does not establish this value.'),
+            )
     if attachments:
         read_count = sum(bool(row.text_chunks) for row in attachments)
         result['analysis']['summary'] = (result['analysis'].get('summary', '') +

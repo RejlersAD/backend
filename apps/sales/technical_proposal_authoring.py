@@ -166,12 +166,41 @@ def gather_tender(quote, actor, source_keys):
         })
     from proposal_engine.precedence import apply_precedence
 
+    sources, duplicates = unique_sources(sources)
     _read_clarifications(quote, actor, sources)
     requirements, amendments, coverage = extract_tender_requirements(sources, intelligence=True)
     # The latest Tender Bulletin prevails: replaced requirements leave the active set (kept for audit).
     precedence = apply_precedence(requirements, amendments, sources)
     precedence['extraction'] = coverage
+    precedence['duplicate_sources'] = duplicates
     return precedence['active'], sources, precedence
+
+
+def unique_sources(sources):
+    """(sources, duplicates): each tender file read once. The same file selected twice (uploaded to
+    the tender folder and also attached to the tender email) has the same content hash, or failing
+    that the same text; the tender-folder copy is kept. Duplicates are listed for the review screen."""
+    import hashlib
+
+    def key(source):
+        if source.get('sha256'):
+            return 'sha256:' + str(source['sha256']).lower()
+        text = ' '.join(' '.join(str(chunk.get('text') or '') for chunk in source.get('chunks') or []).split())
+        return 'text:' + hashlib.sha256(text.encode('utf-8')).hexdigest() if len(text) >= 200 else None
+
+    ordered = sorted(enumerate(sources), key=lambda pair: (str(pair[1].get('folder') or '').casefold() == 'correspondence',
+                                                           pair[0]))
+    kept, duplicates, seen = set(), [], {}
+    for index, source in ordered:
+        found = key(source)
+        if found and found in seen:
+            duplicates.append({'source_key': source.get('source_key'), 'source': source.get('source_path') or '',
+                               'folder': source.get('folder') or '', 'same_as': seen[found]})
+            continue
+        if found:
+            seen[found] = source.get('source_path') or source.get('source_key')
+        kept.add(index)
+    return [source for index, source in enumerate(sources) if index in kept], duplicates
 
 
 def _location(requirement):
