@@ -841,6 +841,34 @@ def enquiry_stats(request):
         'deadlines': [_serialize_enquiry(enquiry) for enquiry in deadlines],
     })
 
+def _delete_enquiry(enquiry, *, actor):
+    """Permanently remove an unwanted enquiry with its conversation and files, leaving an audit entry."""
+    from apps.rbac.utils import create_audit_log
+    files = [attachment.file for attachment in enquiry.attachments.all() if attachment.file]
+    # No personal details in the audit trail: reference, classification and counts only.
+    create_audit_log(
+        actor, 'delete', 'Enquiry', resource_repr=enquiry.reference,
+        metadata={
+            'action_label': 'Delete enquiry', 'target_id': str(enquiry.pk),
+            'inquiry_type': enquiry.inquiry_type, 'department': enquiry.department, 'status': enquiry.status,
+            'received_at': enquiry.created_at.isoformat(),
+            'messages': enquiry.messages.count(), 'attachments': len(files),
+        },
+    )
+    reference = enquiry.reference
+    enquiry.delete()
+
+    def remove_files():
+        for file in files:
+            try:
+                file.storage.delete(file.name)
+            except Exception:
+                logger.exception('An attachment file of deleted enquiry %s could not be removed', reference)
+
+    # Files cannot be rolled back, so they go only once the deletion is saved.
+    transaction.on_commit(remove_files)
+
+
 @api_view(['GET', 'PATCH', 'DELETE'])
 @permission_classes([IsAuthenticated, CanManageEnquiries])
 @transaction.atomic
@@ -857,9 +885,10 @@ def enquiry_detail(request, pk: int):
         return Response({'success': True, 'enquiry': data})
 
     if request.method == 'DELETE':
-        if not _can_manage_enquiries(request.user):
-            return Response({'detail': 'Only enquiry administrators can delete requests.'}, status=status.HTTP_403_FORBIDDEN)
-        enquiry.delete()
+        from apps.rbac.action_policy import module_action_allowed
+        if not module_action_allowed(request.user, ENQUIRY_MODULE_CODE, 'delete'):
+            return Response({'detail': 'You do not have permission to delete enquiries.'}, status=status.HTTP_403_FORBIDDEN)
+        _delete_enquiry(enquiry, actor=request.user)
         return Response({'success': True, 'message': 'Enquiry deleted'})
 
     # PATCH — only allow safe admin-controlled fields
