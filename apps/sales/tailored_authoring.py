@@ -11,9 +11,12 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+from proposal_engine.method_match import STAGES as STAGE_PATTERNS   # stages of technical work
+from proposal_engine.scope_reader import NUMBER_WORDS
+
 from .technical_proposal_authoring import finding
 
-METHODS = Path(__file__).resolve().parents[2] / 'proposal_engine' / 'methods'
+METHODS =Path(__file__).resolve().parents[2] / 'proposal_engine' / 'methods'
 # Work type (tender analysis classification) -> method library entry. Every method starts from the
 # general engineering method; a mixed scope combines the methods of each of its work types.
 GENERAL_METHOD = 'general_engineering.json'
@@ -317,11 +320,10 @@ def tender_values(analysis, facts):
     duration = (governing.get('duration') or {}).get('value')
     if not duration and 'duration' not in (analysis.get('needs_confirmation') or []):
         duration = completion
-    duties = _scope_responses(facts.get('_requirements') or [], facts.get('client'))
     return {
         'client': client,
-        'scope_responses': duties,
-        'drawing_approver': 'senior discipline engineer' if 'approval' in duties else 'lead engineer',
+        'drawing_approver': approver_role(facts.get('_requirements') or []),
+        'requirements': facts.get('_requirements') or [],
         'packages': packages,
         'software': ', '.join(software) or '[Insert the software the tender requires]',
         'review_period': (governing.get('review_cycle') or {}).get('value') or '[Insert the client review period]',
@@ -332,6 +334,20 @@ def tender_values(analysis, facts):
         'acronyms': analysis.get('acronyms') or [],
         **quantity_values(analysis),
     }
+
+
+_ROLE = r'((?:(?:qualified|senior|lead|principal|chief)\s+)?(?:discipline\s+)?(?:engineer|designer|manager))s?'
+APPROVER = re.compile(rf'\bapproved?\s+by\s+(?:the\s+|a\s+|an\s+)?{_ROLE}\b|\b{_ROLE}\s+(?:shall|must|will)\s+approve\b',
+                      re.I)
+
+
+def approver_role(requirements):
+    """The role the tender's scope names as approver of deliverables ("approved by the senior discipline
+    engineer"); the lead engineer when the scope names none."""
+    for row in requirements:
+        if row.get('source_role') == 'scope' and (match := APPROVER.search(str(row.get('requirement_text') or ''))):
+            return ' '.join((match[1] or match[2]).lower().split())
+    return 'lead engineer'
 
 
 RELEASE_TERM = re.compile(r'\b((?:contract\s+release|call[- ]off|work|task|service|purchase|release)\s+orders?)'
@@ -498,30 +514,10 @@ def annual_staff_statement(text):
             and not re.search(r'\b(?:up to|at most|maximum|on request|if requested)\b', text, re.I))
 
 
-def _drawing_allocations(answer):
-    """Read explicit category counts, preserving their grouping within each client reply."""
-    headings = list(re.finditer(r'(?P<category>[\w/ -]{2,40}?)\s*\((?P<count>\d+)\s*(?:nos?\.?|items?)?\)\s*:',
-                                answer, re.I))
-    for i, heading in enumerate(headings):
-        subject = heading['category'].strip()
-        body = answer[heading.end():headings[i + 1].start() if i + 1 < len(headings) else None].lower()
-        if re.search(r'\bno\b[^.;]*\b3d model', body):
-            if 'update' in body and 'existing cad' in body:
-                action = 'Revise the native CAD drawings only.'
-            elif 'conver' in body and 'cad' in body:
-                action = 'Convert to CAD without 3D work.'
-            else:
-                continue
-        elif ('3d model' in body and 'develop' in body and 'extract' in body
-              and 'isometric' in body and re.search(r'\b(?:ga|general arrangement)\b', body)):
-            action = 'Develop the model and extract isometrics and general arrangement drawings.'
-        else:
-            continue
-        yield f"{subject} ({heading['count']}): {action}"
-
-
 def clarification_controls(requirements):
-    """Only interpret explicit client decisions. Other replies remain in the review matrix."""
+    """Only interpret explicit client decisions about contract conditions that apply to any tender (a
+    request-based staffing limit, no guaranteed minimum volume). Every other client reply stays in
+    the review matrix for a person; technical replies reach the text through the tender basis."""
     from proposal_engine.precedence import sort_key
     from proposal_engine.scope_reader import PERIOD
 
@@ -537,33 +533,16 @@ def clarification_controls(requirements):
         def record(topic, response):
             candidates.setdefault(topic, []).append((rank, response, row['id']))
 
-        allocations = list(_drawing_allocations(row['requirement_text']))
-        if allocations:
-            record('allocation:' + row['id'], ' '.join(allocations))
         if re.search(r'\b(?:personnel|staff|specialists|engineers)\b', text) and re.search(
                 r'\b(?:may request|on request|upon request|if requested|when requested)\b', text):
             limit = re.search(r'\b(?:up to|at most|a maximum of)\s+', text)
             period = PERIOD.match(text, limit.end()) if limit else None
             if period and re.match(r'\s+(?:per|each)\s+year\b', text[period.end():]):
                 trigger = 'an official request' if 'official request' in text else 'request'
-                activities = (' Assign site visits, 2D drafting and 3D modelling as requested.'
-                              if all(t in text for t in ('site visit', '2d drawings', '3d models')) else '')
                 record('annual_staff', f'Additional personnel are deployed only on {trigger}, '
-                                       f'for up to {period[0]} per year.{activities}')
+                                       f'for up to {period[0]} per year.')
         if re.search(r'\b(?:no|without (?:any )?)\s*(?:commitment|guarantee)\b.{0,45}\bminimum (?:quantit|demand)', text):
             record('minimum', 'There is no guaranteed minimum volume of work.')
-        if re.search(r'\b(?:does not involve|shall not|must not|excludes?)\s+updat(?:e|ing) '
-                     r'(?:an? |the )?existing 3d models?\b', text) and re.search(
-                         r'\b(?:develop|build|create)\s+(?:a )?new 3d models?\b', text):
-            basis = (' from field mark-ups and sketches' if 'sketch' in text and re.search(r'mark[ -]?up', text)
-                     else '')
-            record('new_models', f'Build new 3D models{basis}. Existing models remain unchanged.')
-        if re.search(r'\b(?:provide|supply)\b.{0,24}red[ -]?line', text) and 'update the existing cad' in text:
-            record('cad_changes', 'Apply client redlines to the corresponding existing CAD drawings.')
-        if re.search(r'convert pdf[/ ]image drawings into cad', text) and 'new cad' in text and (
-                'site visit' in text and 'hand markup' in text):
-            record('cad_conversion', 'Convert image and PDF originals to CAD. For new CAD drawings, '
-                                     'visit the site and translate the supplied hand mark-ups into CAD.')
     controls = {}
     for topic, choices in candidates.items():
         best = min(choice[0] for choice in choices)
@@ -591,16 +570,8 @@ def technical_output_issues(requirements, outputs):
                 limit = control['text'].split('up to ')[1].split(' per year')[0] + ' per year'
                 if not any('request' in s and 'up to ' + limit in s for s in sentences):
                     issues.append(f'{label}: missing deployment condition or upper limit ({ref}).')
-            if topic == 'new_models':
-                if re.search(r'\b(?:updat(?:e|ing|ed)|modif(?:y|ying)) (?:the |an? )?(?:existing )?3d models?\b'
-                             r'|\bexisting 3d models?,? where available\b', body):
-                    issues.append(f'{label}: model update conflicts with new model development ({ref}).')
-                if not re.search(r'\b(?:develop|build|create)\s+(?:a )?new 3d models?\b', body):
-                    issues.append(f'{label}: new model development not found ({ref}).')
             if topic == 'minimum' and not re.search(r'\bno guaranteed minimum\b', body):
                 issues.append(f'{label}: missing non-guaranteed demand basis ({ref}).')
-            if topic.startswith('allocation:') and control['text'].casefold() not in body:
-                issues.append(f'{label}: check drawing quantities and work categories against {ref}.')
     return issues
 
 
@@ -729,6 +700,7 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
     """What this package's own scope document asks for, as Rejlers' understanding and commitments:
     background, objectives, the work Rejlers will carry out, the client's inputs and interfaces, and
     the duration. Each block records the tender requirements it restates (`answers`)."""
+    from proposal_engine.method_match import tidy_wording
     from proposal_engine.scope_reader import as_commitment, as_statement
 
     client = v['client']
@@ -766,7 +738,7 @@ def package_scope_blocks(package, v, subjects=('background', 'objectives', 'work
             if re.search(r'\b(?:medical|interviews?|candidates?|shortlist|attrition|personnel|'
                          r'optional|may request|as requested|if requested)\b', text, re.I):
                 return ''
-            return as_commitment(text, client)
+            return tidy_wording(as_commitment(text, client), client)
 
         texts, answers = _scope_items(package, 'work', work_action)
         texts = without_repeats(texts)
@@ -861,9 +833,7 @@ def understanding_blocks(method, v):
                                    _list(method, 'objectives', v)))
     if v.get('sites') and not v['sites'].startswith('['):
         blocks.append(_p(f"Work locations named in the tender: {v['sites']}."))
-    if method.get('scope_of_services'):
-        blocks += [_h('How Rejlers delivers the services'),
-                   _table(['Service', 'What Rejlers does'], _rows(method['scope_of_services'], v))]
+    blocks += _services_table(method, v)
     if packages and not scoped:
         blocks.append(_h('Scope of services'))
         blocks += _packages_scope(v)
@@ -878,9 +848,18 @@ def definitions_blocks(method, v):
     return [_table(['Term', 'Meaning in this proposal'], rows)]
 
 
+def _purpose(method, v):
+    """The method's purpose paragraph, once per section (several parts of one item open with it)."""
+    said = v.setdefault('_said', set())
+    if 'purpose' in said:
+        return []
+    said.add('purpose')
+    return [_p(_fill(method['purpose'], v))]
+
+
 def intro_blocks(method, v):
     packages = v.get('packages') or []
-    blocks = [_p(_fill(method['purpose'], v))]
+    blocks = _purpose(method, v)
     if len(packages) > 1:
         blocks += [_p(f"{v['client']} has invited Rejlers to tender for {len(packages)} packages:"),
                    *[_p(_package_name(p)) for p in packages]]
@@ -901,11 +880,18 @@ def objective_blocks(method, v):
 
 
 def services_blocks(method, v):
-    blocks = _packages_scope(v, ('work', 'interfaces', 'duration'))
-    if method.get('scope_of_services'):
-        blocks += [_h('How Rejlers delivers the services'),
-                   _table(['Service', 'What Rejlers does'], _rows(method['scope_of_services'], v))]
-    return blocks
+    return _packages_scope(v, ('work', 'interfaces', 'duration')) + _services_table(method, v)
+
+
+def _services_table(method, v):
+    """The method's services; a service the work breakdown of this section already sets out next to
+    the tender activity it answers is not repeated (each element once, v['_said'])."""
+    said = v.get('_said') or set()
+    services = [row for index, row in enumerate(method.get('scope_of_services') or [])
+                if f'service:{index}' not in said]
+    if not services:
+        return []
+    return [_h('How Rejlers delivers the services'), _table(['Service', 'What Rejlers does'], _rows(services, v))]
 
 
 def _terms_of_reference(package):
@@ -916,7 +902,7 @@ def _terms_of_reference(package):
 
 def overview_blocks(method, v):
     steps = [[step, _fill(activity, v), _fill(output, v)] for step, activity, output in method['steps']]
-    return [_p(_fill(method['purpose'], v)),
+    return [*_purpose(method, v),
             _p(f"The work is carried out at {v['sites']} and in the Rejlers office, and is released through {v['work_order']}."),
             _table(['Step', 'Activity', 'Output'], steps)]
 
@@ -932,20 +918,6 @@ SUBJECT_GROUPS = (
     ('Project management and reporting', re.compile(r'\b(?:progress|monthly|weekly|each month|project management|'
                                                     r'execution plan|programmer?|kick[- ]?off|close[- ]*out|meetings?)\b', re.I)),
 )
-STAGE_PATTERNS = (
-    ('Inputs and planning', re.compile(r'\b(?:surveys?|collect|gather|review.*(?:data|information)|inspect|verify|'
-                                       r'site verification|identify|register of|input|basis)\b', re.I)),
-    ('Engineering and preparation', re.compile(r'\b(?:design|develop|prepare|draft|model|calculate|analyse|analyze|'
-                                                r'update|convert|draw|study|assess|perform|repeat)\b', re.I)),
-    ('Checks and assurance', re.compile(r'\b(?:check|review(?:ed)?|approve|validate|audits?|quality|test)\b', re.I)),
-    ('Issue and close-out', re.compile(r'\b(?:submit|issue|deliver|transfer|hand ?over|upload)\b', re.I)),
-)
-STAGE_CONTROLS = {
-    'Inputs and planning': 'Confirm the available inputs, information gaps, interfaces and acceptance basis before work starts.',
-    'Engineering and preparation': 'Develop the listed activities from the agreed inputs and maintain the current work record.',
-    'Checks and assurance': 'Record the applicable checks, resolve comments and retain the review evidence for each issue.',
-    'Issue and close-out': 'Issue the required outputs in the stated format and close the associated comments and registers.',
-}
 
 
 def _work_wording(text):
@@ -965,6 +937,7 @@ def _activity_group(text):
 
 
 def _source_actions(v):
+    from proposal_engine.method_match import tidy_wording
     from proposal_engine.scope_reader import as_commitment
 
     actions = []
@@ -976,75 +949,143 @@ def _source_actions(v):
                                 r'^(?:the )?(?:contractor|consultant|supplier|vendor|bidder)\s+(?:should|may)\b',
                                 item['text'], re.I):
                 continue
-            text = as_commitment(_work_wording(item['text']), v['client'])
+            text = tidy_wording(as_commitment(_work_wording(item['text']), v['client']), v['client'])
             if text:
                 actions.append((text, item.get('answers') or [], package))
     return actions
 
 
-def tender_method_rows(v):
-    """([stage or subject, [(activity, [scope], answers)], control, scopes], answers): every activity
-    read from the tender, once, under the stage or subject it belongs to."""
-    grouped = {name: {} for name, _ in (*STAGE_PATTERNS, *SUBJECT_GROUPS)}
-    answers = []
+def method_elements(method, v):
+    """The method's elements (steps, roles, checks, ...) filled with this tender's values, once per section."""
+    from proposal_engine.method_match import elements
+
+    key = id(method)
+    cached = v.get('_elements')
+    if not cached or cached[0] != key:
+        v['_elements'] = cached = (key, elements(method or {}, lambda text: _fill(text, v)))
+    return cached[1]
+
+
+def _party_words(v):
+    return re.findall(r'[A-Za-z]+', str(v.get('client') or ''))
+
+
+# Requirement types that a subject section answers (quality, document control, communication, HSE,
+# organisation, schedule): a package work item of one of these types is answered there, once.
+TOPIC_TYPES = ('quality', 'document_control', 'reporting', 'hse', 'personnel', 'schedule')
+
+
+def _work_type(text):
+    from proposal_engine.method_match import requirement_type
+
+    return requirement_type(text)
+
+
+def tender_activities(method, v):
+    """[(activity, [scope], answers)]: every work activity the tender asks of Rejlers, once: the
+    packages' work items (those of a subject section's type are answered in that section), then the
+    scope duties whose type is a work activity."""
+    found = {}
     for text, refs, package in _source_actions(v):
         text = text.rstrip(' .;')
-        entry = grouped[_activity_group(text)].setdefault(' '.join(text.split()).casefold(), (text, [], []))
+        if _work_type(text) in TOPIC_TYPES:
+            continue
+        entry = found.setdefault(' '.join(text.split()).casefold(), (text, [], []))
         scope = package.get('title') or f"Scope {package['number']}"
         if scope not in entry[1]:
             entry[1].append(scope)
         entry[2].extend(ref for ref in refs if ref not in entry[2])
-        answers.extend(refs)
-    rows = []
-    for name, found in grouped.items():
-        if found:
-            activities = list(found.values())
-            scopes = list(dict.fromkeys(scope for _, listed, _ in activities for scope in listed))
-            rows.append([name, activities, STAGE_CONTROLS.get(name, ''), ', '.join(scopes)])
-    return rows, list(dict.fromkeys(answers))
+    for text, refs, _ in (scope_duties(method, v).get('activity') or {}).get('items', []):
+        entry = found.setdefault(' '.join(text.rstrip(' .;').split()).casefold(), (text.rstrip(' .;'), [], []))
+        entry[2].extend(ref for ref in refs if ref not in entry[2])
+    return list(found.values())
 
 
-def work_breakdown_blocks(v):
-    """The tender's own activities: a short table of the stages with their controls, then each stage
-    (and each other subject) as a sub-heading with its activities as bullets."""
-    rows, _ = tender_method_rows(v)
+def tender_method_rows(method, v):
+    """([heading, [(element, check, [(activity, scopes, answers)])], [(activity, scopes, answers)]], used
+    step ids): every tender activity once, under its stage or subject, with the method element that
+    applies to it (method_match); an activity no element applies to is listed on its own."""
+    from proposal_engine.method_match import match
+
+    elements = method_elements(method, v)
+    party = _party_words(v)
+    grouped = {name: ({}, []) for name, _ in (*STAGE_PATTERNS, *SUBJECT_GROUPS)}
+    used, placed = set(), {}
+    for activity in tender_activities(method, v):
+        found = match(activity[0], elements, party)['elements']
+        # Only a work element says how an activity is performed; checks, quality, document and HSE
+        # rules are written once, in their own sections.
+        primary = next((found[kind] for kind in ('step', 'service', 'discipline') if kind in found), None)
+        if primary is None:
+            grouped[_activity_group(activity[0])][1].append(activity)
+            continue
+        # One row per work element, under the heading of the first activity it answers.
+        groups = grouped[placed.setdefault(primary['id'], _activity_group(activity[0]))][0]
+        groups.setdefault(primary['id'], (primary, None, []))[2].append(activity)
+        if primary['kind'] == 'step':
+            used.add(primary['id'])
+    rows = [[name, list(groups.values()), alone] for name, (groups, alone) in grouped.items() if groups or alone]
+    return rows, used
+
+
+def _activity_cell(activities, several):
+    texts = [f"{text} ({', '.join(scopes)})" if several and scopes else text for text, scopes, _ in activities]
+    return '; '.join(texts)
+
+
+def work_breakdown_blocks(method, v):
+    """The tender's own activities by stage: each with how Rejlers performs it, its output and check
+    where the method has an element that applies; the rest listed as Rejlers' commitments."""
+    from proposal_engine.method_match import substance
+
+    rows, used = tender_method_rows(method, v)
     if not rows:
-        return []
+        return [], used
     several = len(v.get('packages') or []) > 1
-    stages = [[name, control, *([scopes] if several else [])] for name, _, control, scopes in rows if control]
     blocks = [_h('Tender-specific work breakdown')]
-    if stages:
-        blocks.append(_table(['Stage', 'Control and review point', *(['Applicable scope'] if several else [])], stages))
-    for name, activities, _, _ in rows:
+    for name, groups, alone in rows:
         blocks.append({'type': 'heading', 'level': 3, 'text': name})
-        by_scope = {}
-        for text, scopes, refs in activities:
-            by_scope.setdefault(', '.join(scopes) if several else '', []).append((text, refs))
-        for scope, listed in by_scope.items():
-            blocks.append(_answering(_bullets(f'{scope}:' if scope else '', [text for text, _ in listed]),
-                                     list(dict.fromkeys(ref for _, refs in listed for ref in refs))))
-    return blocks
+        if groups:
+            table_rows, answers, listed = [], [], []
+            for primary, _, activities in groups:
+                table_rows.append([_activity_cell(activities, several), substance(primary)])
+                v.setdefault('_said', set()).add(primary['id'])   # written here once (topic_duty_blocks)
+                answers += [ref for _, _, refs in activities for ref in refs]
+                listed += [text for text, _, _ in activities]
+            blocks.append({**_answering(_table(['Activity required by the tender', 'How Rejlers performs it'],
+                                               table_rows), list(dict.fromkeys(answers))), 'activities': listed})
+        if alone:
+            lead = 'Rejlers will also:' if groups else 'Rejlers will:'
+            blocks.append({**_answering(_bullets(lead, [_activity_cell([a], several) for a in alone]),
+                                        list(dict.fromkeys(ref for _, _, refs in alone for ref in refs))),
+                           'activities': [text for text, _, _ in alone]})
+    return blocks, used
 
 
-def activities_once(understanding, execution):
-    """The understanding of the scope without the activity list the execution methodology sets out by
-    stage right after it: each activity is written once, and the list's place points to it."""
+def activities_once(understanding, execution, subjects=()):
+    """The understanding of the scope without the activities the execution methodology sets out by
+    stage right after it, or a subject section of the same item answers (quality, reporting, ...):
+    each activity is written once, and the list's place points to the work breakdown."""
     def key(text):
         return ' '.join(str(text).rstrip(' .;').split()).casefold()
 
     listed = {key(item) for block in execution if block.get('type') == 'bullets' for item in block.get('items') or []}
+    listed |= {key(item) for block in execution for item in block.get('activities') or []}
+    elsewhere = {key(item) for block in subjects for item in block.get('activities') or []}
     out, scope = [], ''
     for block in understanding:
         if block.get('type') == 'heading':
             match = re.match(r'(Scope [^:]+):', str(block.get('text') or ''))
             scope = match[1] if match else scope
         if block.get('type') == 'bullets' and block.get('text') == 'Rejlers will:':
-            rest = [item for item in block['items'] if key(item) not in listed]
+            rest = [item for item in block['items'] if key(item) not in listed | elsewhere]
             if len(rest) < len(block['items']):
-                out.append(_p(f"The activities{f' of {scope}' if scope else ''} are listed by stage under "
-                              f"“Tender-specific work breakdown”."))
+                pointed = any(key(item) in listed for item in block['items'])
+                if pointed:
+                    out.append(_p(f"The activities{f' of {scope}' if scope else ''} are listed by stage under "
+                                  f"“Tender-specific work breakdown”."))
                 if rest:
-                    out.append({**block, 'text': 'Rejlers will also:', 'items': rest})
+                    out.append({**block, 'text': 'Rejlers will also:' if pointed else 'Rejlers will:', 'items': rest})
                 continue
         out.append(block)
     return out
@@ -1083,11 +1124,17 @@ def _package_name(package, numbered=True):
 
 
 def execution_blocks(method, v):
-    steps = [[step, _fill(activity, v), _fill(output, v)] for step, activity, output in method['steps']]
-    blocks = [_h('Execution methodology'), _p(_fill(method['purpose'], v)),
+    blocks = [_h('Execution methodology'), *_purpose(method, v),
               _p(f"The work is carried out at {v['sites']} and in the Rejlers office, and is released through {v['work_order']}.")]
-    blocks += work_breakdown_blocks(v)
-    blocks += [_h('Work breakdown and workflow'), _table(['Step', 'Activity', 'Output'], steps)]
+    breakdown, used = work_breakdown_blocks(method, v)
+    blocks += breakdown
+    # Each workflow step is written once: the steps already given beside the tender's activities are
+    # not repeated in the workflow table.
+    steps = [[step, _fill(activity, v), _fill(output, v)] for index, (step, activity, output) in enumerate(method['steps'])
+             if f'step:{index}' not in used]
+    if steps:
+        blocks += [_h('Further workflow steps' if used else 'Work breakdown and workflow'),
+                   _table(['Step', 'Activity', 'Output'], steps)]
     if method.get('disciplines'):
         blocks += [_h('Discipline activities'), _table(['Discipline', 'Activities'], _rows(method['disciplines'], v))]
     for control in v.get('clarifications', {}).values():
@@ -1097,295 +1144,213 @@ def execution_blocks(method, v):
                _h('Inputs from ' + v['client']),
                _bullets('For each work order, Rejlers will check which inputs are available:', _list(method, 'inputs', v)),
                *review_blocks(method, v)]
+    return blocks + topic_duty_blocks(method, v, 'admin', heading='Other scope requirements')
+
+
+DUTY_SKIP = ('client_responsibility', 'amended_by_authority', 'clarification_review', 'conditional_context',
+             'superseded_by', 'amended_by')
+
+
+def scope_duties(method, v):
+    """{requirement type: {'items': [(action, [ids])], 'groups': ...}}: the tender's mandatory scope duties
+    that the packages' work lists do not already state, each as the action Rejlers takes, grouped by
+    requirement type (method_match). Client duties, conditions, options and amended or superseded
+    duties stay with a person (review screen). Cached per section on `v`."""
+    from proposal_engine.method_match import duty_action, requirement_type
+
+    cached = v.get('_duties')
+    if cached is not None and cached[0] == id(method):
+        return cached[1]
+    stated = {ref for package in v.get('packages') or [] for subject in SCOPE_SUBJECTS
+              for item in (package.get('scope') or {}).get(subject) or [] for ref in item.get('answers') or []}
+    out, seen = {}, {}
+    for row in v.get('requirements') or []:
+        if (row.get('source_role') != 'scope' or row.get('candidate_outcome') != 'validated'
+                or row.get('applicability') != 'mandatory' or any(row.get(key) for key in DUTY_SKIP)
+                or row['id'] in stated):
+            continue
+        source = ' '.join(str(row.get('requirement_text') or '').split())
+        action = '' if _numbers_disagree(source) else duty_action(source, v['client'])
+        if not action:
+            continue
+        key = ' '.join(action.rstrip(' .;').split()).casefold()
+        if key in seen:                       # the same duty stated twice: one action, both ids
+            seen[key][1].append(row['id'])
+            continue
+        entry = (action.rstrip(' .;'), [row['id']], source)
+        seen[key] = entry
+        out.setdefault(requirement_type(source), {'items': []})['items'].append(entry)
+    # The packages' work items of a subject type (tender_activities leaves them out) join that subject.
+    for text, refs, _ in _source_actions(v):
+        text = text.rstrip(' .;')
+        kind = requirement_type(text)
+        key = ' '.join(text.split()).casefold()
+        if kind not in TOPIC_TYPES:
+            continue
+        if key in seen:
+            seen[key][1].extend(ref for ref in refs if ref not in seen[key][1])
+            continue
+        seen[key] = entry = (text, list(refs), text)
+        out.setdefault(kind, {'items': []})['items'].append(entry)
+    # The same duty catalogued twice, once cut short ("... etc." / "... etc. performed under the
+    # contract"): one entry, the fuller wording, with both requirements' ids.
+    entries = [entry for group in out.values() for entry in group['items']]
+    words = {id(entry): ' '.join(re.findall(r'[a-z0-9]+', entry[0].casefold())) for entry in entries}
+    merged = set()
+    for short in entries:
+        if len(words[id(short)].split()) < 8:
+            continue
+        full = next((entry for entry in entries if entry is not short and id(entry) not in merged
+                     and len(words[id(entry)]) > len(words[id(short)]) and words[id(short)] in words[id(entry)]), None)
+        if full is not None:
+            full[1].extend(ref for ref in short[1] if ref not in full[1])
+            merged.add(id(short))
+    for group in out.values():
+        group['items'] = [entry for entry in group['items'] if id(entry) not in merged]
+    # Two duties that differ only in a number or a frequency ("DesignCAD 2022" / "2024", weekly /
+    # quarterly) contradict each other: neither is promised; both stay with a person (§3, §7).
+    variants = {}
+    for group in out.values():
+        for entry in group['items']:
+            variants.setdefault(_variant_key(entry[0]), set()).add(' '.join(entry[0].split()).casefold())
+    for group in out.values():
+        group['items'] = [entry for entry in group['items'] if len(variants[_variant_key(entry[0])]) == 1]
+    out = {kind: group for kind, group in out.items() if group['items']}
+    v['_duties'] = (id(method), out)
+    return out
+
+
+_NUMBER_PAIR = re.compile(r'\b(' + '|'.join(NUMBER_WORDS) + r')\s*\(\s*(\d+)\s*\)', re.I)
+_VARIANT = re.compile(r'\d+(?:[.,]\d+)?|\b(?:daily|weekly|fortnightly|bi-?weekly|monthly|quarterly|annual(?:ly)?|'
+                      r'yearly)\b', re.I)
+
+
+def _numbers_disagree(text):
+    """True when a number written in words and figures disagrees ("five (7) days"): never guessed."""
+    return any(NUMBER_WORDS[word.casefold()] != int(figure) for word, figure in _NUMBER_PAIR.findall(text))
+
+
+def _variant_key(text):
+    return _VARIANT.sub('#', ' '.join(str(text).split()).casefold())
+
+
+# Elements a section prints as a table row: a duty group names the row instead of repeating it.
+TABLE_KINDS = ('communication', 'hse', 'role')
+
+
+def topic_duty_blocks(method, v, *types, heading=None):
+    """The scope duties of these requirement types as Rejlers' commitments. Where a method element
+    applies to a duty (method_match: right kind, agreeing action, shared subject, a clear best), the
+    duties it answers follow the element's how, who, output or arrangement; a duty no element applies
+    to is stated on its own, as a short commitment (never a forced explanation). Each element is
+    written once: its id is recorded in v['_said'] and the section's own lists leave it out (_unsaid)."""
+    from proposal_engine.method_match import substance
+
+    groups, alone = duty_groups(method, v, *types)
+    if not groups and not alone:
+        return []
+    blocks = [_h(heading)] if heading else []
+    said = v.setdefault('_said', set())
+    in_table = v.get('_in_table') or set()
+    led = 0
+    for element, listed in groups.values():
+        if element['id'] in in_table:
+            continue   # written in its own table row (_table_with_duties)
+        if element['kind'] not in TABLE_KINDS and element['id'] in said:
+            alone += listed   # its how is already written above: the duties join the plain commitments
+            continue
+        if element['kind'] in TABLE_KINDS:
+            lead = f"{element['fields'].get('name') or substance(element)}: Rejlers will:"
+        else:
+            lead = f"{substance(element)} Rejlers will:"
+            said.add(element['id'])
+        led += 1
+        blocks.append({**_answering(_bullets(lead, [text for text, _ in listed]), [ref for _, ids in listed for ref in ids]),
+                       'activities': [text for text, _ in listed]})
+    if alone:
+        blocks.append({**_answering(_bullets('Rejlers will also:' if led else 'Rejlers will:', [text for text, _ in alone]),
+                                    [ref for _, ids in alone for ref in ids]),
+                       'activities': [text for text, _ in alone]})
     return blocks
 
 
-def _technical_duty(source, client):
-    """Recognize complete duties, not isolated keywords in a longer obligation."""
-    from proposal_engine.scope_reader import NUMBER_WORDS
+def duty_groups(method, v, *types):
+    """({element id: (element, [(action, ids)])}, [(action, ids)]): the scope duties of these
+    requirement types by the method element that applies to each (method_match), and those no
+    element applies to."""
+    from proposal_engine.method_match import match
 
-    text = source.lower()
-    if client:
-        text = re.sub(rf'(?<!\w){re.escape(client.lower())}(?!\w)', 'client', text)
-    text = re.sub(r'^(?:the )?(?:contractor|consultant|supplier|vendor|bidder) ', '', text.rstrip('.'))
-    text = re.sub(r'\bmust\b', 'shall', text)
-    period = r'(\d+|[a-z-]+) ((?:(?:working|calendar|business) )?(?:days?|weeks?|months?|hours?))'
-    notice = re.fullmatch(r'shall notify (?:the )?(?:client|owner|employer) at least ' + period +
-                          r' in advance of (?:any )?(scaffolding|lifting equipment|site access) required for '
-                          r'(site measurements|site surveys|inspections|verification visits)'
-                          r'(?:, allowing (?:the )?(?:client|owner|employer) to make the necessary arrangements)?', text)
-    if notice and (notice[1] in NUMBER_WORDS or notice[1].isdigit()):
-        return 'advance_access', (f'When {notice[3]} is needed for {notice[4]}, Rejlers will notify the client '
-                                  f'at least {notice[1]} {notice[2]} in advance.')
-    replacement = re.fullmatch(r'(?:the )?notice period shall be at least ' + period +
-                               r',? and (?:the )?replacement shall not disrupt service continuity', text)
-    if replacement and (replacement[1] in NUMBER_WORDS or replacement[1].isdigit()):
-        return 'continuity', (f'Personnel replacement requires at least {replacement[1]} {replacement[2]} of notice. '
-                              'Rejlers will plan the handover so that the change does not interrupt service.')
-    if re.fullmatch(r'shall provide qualified candidates who meet (?:the )?(?:attached |specified )?'
-                    r'job descriptions(?: for designers)?', text):
-        return 'eligibility', 'Rejlers will check each proposed candidate against the qualifications in the relevant job description.'
-    if re.fullmatch(r'shall shortlist and process only (?:those )?candidates who successfully complete '
-                    r'(?:the )?required assessments', text):
-        return 'shortlist', 'Only candidates who pass the required assessments will advance to the shortlist.'
-    if re.fullmatch(r'shall ensure that all personnel meet the initial skill requirements specified in '
-                    r'the job descriptions under the contract and shall provide the training necessary '
-                    r'for them to perform their roles effectively', text):
-        return 'training', ('Rejlers will check starting skills against each job description and provide '
-                            'the training needed for the assigned duties.')
-    if re.fullmatch(r'each candidate shall undergo a written test, an interview,? and,? if required,? '
-                    r'a practical test conducted by (?:the )?client representatives', text):
-        return 'assessment', ('Each candidate will attend a written test and an interview. If required, the client’s '
-                              'representatives will also conduct a practical test.')
-    if re.fullmatch(r'(?:all )?(?:contractor )?personnel shall be proficient in spoken and written english'
-                    r'(?: to ensure effective communication with (?:the )?client staff)?', text):
-        return 'staff_language', 'Personnel selection will include checks of spoken and written English proficiency.'
-    if re.fullmatch(r'shall make formal requests from (?:the )?client engineering offices for issuance of '
-                    r'(?:the )?files identified', text):
-        return 'file_request', ('Rejlers will identify the source files needed and formally request their release '
-                                'from the client’s engineering office.')
-    if match := re.fullmatch(r'once (?:the )?(?:contractor|consultant|supplier) considers the work specified in '
-                             r'the (cro|work order|release order) complete and compliant with the contract,? '
-                             r'it shall promptly notify (?:the )?client and deliver the completed work', text):
-        order = 'CRO' if match[1] == 'cro' else match[1]
-        return 'order_delivery', (f'Once Rejlers has checked the work against the {order} and contract, '
-                                  'Rejlers will promptly notify the client and deliver the completed work.')
-    if match := re.fullmatch(r'(?:all )?site red[- ]line mark[- ]?ups shall be prepared before (?:the )?'
-                             r'drawings are issued at rev(?:ision)? ([a-z]|\d+)', text):
-        return 'markup_issue', f'Rejlers will complete the site red-line markups before issuing revision {match[1].upper()}.'
-    if re.fullmatch(r'drawings submitted for (?:the )?client review and comments shall be issued in logical '
-                    r'batches with all applicable cross-referenced and continuation drawings, relevant project '
-                    r'drawings, verified site red[- ]line markups,? and consolidated supporting data', text):
-        return 'review_batch', ('Rejlers will group related drawings for client review. Each batch will include applicable '
-                                'cross-references and continuation sheets, related project drawings, verified site '
-                                'red-line markups and the consolidated supporting data.')
-    if re.fullmatch(r'shall complete (?:the )?services on or before (?:the )?scheduled completion date '
-                    r'approved by (?:the )?client', text):
-        return 'completion', 'Rejlers will finish the services no later than the completion date approved by the client.'
-    if re.fullmatch(r'(?:the )?services shall be considered complete upon successful completion and handover '
-                    r'of all final deliverables incorporating all (?:the )?client comments in accordance with '
-                    r'(?:the )?contract', text):
-        return 'handover', ('Rejlers will close the services only after incorporating all client comments and '
-                            'handing over the complete set of final deliverables under the contract.')
-    if match := re.fullmatch(r'if schedule (?:slippage|delay) occurs,? (weekly|daily|monthly) reports shall '
-                             r'(?:also )?be submitted until the project returns to schedule or a revised '
-                             r'schedule is agreed', text):
-        return 'recovery', (f'If the programme slips, Rejlers will submit {match[1]} recovery reports until work '
-                            'is back on schedule or a revised programme is agreed.')
-    if re.fullmatch(r'records of (?:the )?discussions shall be (?:maintained|kept)', text):
-        return 'minutes', 'Rejlers will keep a written record of the discussions.'
-    if match := re.fullmatch(r'documents and drawings issued at rev(?:ision)? ([a-z]|\d+) for final '
-                             r'(?:the )?client approval shall be submitted to (?:the )?client for review and approval', text):
-        return 'issue_review', (f'Rejlers will submit revision {match[1].upper()} documents and drawings '
-                                'to the client for review and final approval.')
-    if re.fullmatch(r'complete quality records, review checklists, revision history,? and verification reports '
-                    r'shall be maintained and made available for (?:the )?client review (?:upon|on) request', text):
-        return 'qa_access', ('Rejlers will retain the complete quality records, review checklists, revision history '
-                             'and verification reports and make them available to the client on request.')
-    if match := re.fullmatch(r'selected (?:personnel|staff|candidates) shall report for duty within '
-                             r'([\w-]+)(?: \((\d+)\))? ((?:(?:working|calendar) )?(?:days?|weeks?|months?)) '
-                             r'after (?:their )?interview results are confirmed', text):
-        value = match[1] if match[1].isdigit() else NUMBER_WORDS.get(match[1])
-        if value and (not match[2] or str(value) == match[2]):
-            return 'start', (f'Selected personnel will report for duty within {value} {match[3]} '
-                             'of confirmation of their interview results.')
-    if re.fullmatch(r'shall fill (?:any|each) personnel vacancy arising from failure to meet (?:the )?required '
-                    r'standards or from a personnel departure with prior notice', text):
-        return 'replacement', ('Rejlers will replace personnel who fail to meet the required standards and fill '
-                               'vacancies when personnel give notice of departure.')
-    if re.fullmatch(r'shall (?:arrange|provide) transport(?:ation)? for (?:the )?'
-                    r'mobili[sz]ation and demobili[sz]ation of (?:its )?personnel', text):
-        return 'transport', 'Rejlers will arrange transport for personnel both on mobilisation and on demobilisation.'
-    if re.fullmatch(r'personnel shall be available for shift work during (?:any )?shutdowns? or '
-                    r'unplanned activit(?:y|ies)(?: arising within the contract period)?', text):
-        return 'shifts', 'Rejlers will provide shift coverage for shutdowns and unplanned work within the contract period.'
-    if re.fullmatch(r'during updates,? the revision indicator in the existing (?:client )?as[- ]built '
-                    r'title block shall remain unchanged', text):
-        return 'title_block', 'Rejlers will preserve the existing as-built title block revision indicator during updates.'
-    if re.fullmatch(r'upon (?:client )?approval,? the (?:client )?title block shall be updated to the next revision', text):
-        return 'title_issue', 'Rejlers will advance the title block to the next revision only after approval.'
-    if re.fullmatch(r'upon approval,? (?:the )?electronic approvers[’\']? initials shall be entered in '
-                    r'(?:the )?revision box', text):
-        return 'initials', 'After approval, Rejlers will enter the electronic approvers’ initials in the revision box.'
-    if re.fullmatch(r'shall (?:add|use) a separate revision block (?:to|on) (?:the )?drawing '
-                    r'(?:for use )?through (?:the )?approval stage', text):
-        return 'revision_block', 'During review and through approval, Rejlers will track drawing changes in a separate revision block.'
-    if re.fullmatch(r'(?:a )?separate transmittal shall be prepared for each discipline,? listing '
-                    r'(?:every|each) (?:submitted )?document and drawing number and title', text):
-        return 'transmittal', ('Rejlers will issue a separate transmittal for each discipline and list the number '
-                               'and title of every drawing and document in that issue.')
-    if re.fullmatch(r'changes (?:made )?to drawings (?:under this contract )?shall be identified with '
-                    r'revision clouds against the previous revision', text):
-        return 'clouds', 'Rejlers will compare each drawing with its previous revision and mark changes with revision clouds.'
-    if re.fullmatch(r'shall be responsible for (?:the )?accuracy of all as[- ]built deliverables', text):
-        return 'accuracy', 'Rejlers takes responsibility for the accuracy of each as-built deliverable.'
-    if re.fullmatch(r'drawing scales and sizes shall (?:comply with|follow|meet) (?:the )?client standards', text):
-        return 'scales', 'Rejlers will verify drawing scale and sheet size against the client standards before issue.'
-    if re.fullmatch(r'shall be responsible for quality, completeness,? and timely completion of all tasks'
-                    r'(?: to be performed)?', text):
-        return 'task_quality', 'Rejlers will check the quality, completeness and on-time delivery of every task.'
-    if re.fullmatch(r'as[- ]built documentation shall be verified against approved red[- ]line markups, '
-                    r'site conditions,? and modification records', text):
-        return 'verification', ('Before issue, Rejlers will check the as-built documents against site conditions, '
-                                'approved red-line markups and modification records.')
-    if re.fullmatch(r'shall (?:fully )?support (?:such |quality |qa/qc )?audits and promptly address any '
-                    r'findings or corrective actions(?: identified by (?:the )?client)?', text):
-        return 'audit', 'Rejlers will support audits and promptly address findings and corrective actions.'
-    if re.fullmatch(r'shall (?:establish and )?implement (?:a )?(?:quality assurance and quality control|qa/qc) '
-                    r'system covering all design, drafting,? and as[- ]built documentation activities', text):
-        return 'qa_system', ('Rejlers will apply a QA/QC system from design through drafting and preparation '
-                             'of the as-built documents.')
-    if re.fullmatch(r'qualified senior discipline designers or engineers shall check each deliverable,? and '
-                    r'senior discipline engineers shall approve it before submission to (?:the )?client', text):
-        return 'approval', ('A qualified senior discipline designer or engineer will check each deliverable. '
-                            'A senior discipline engineer will approve it before submission to the client.')
-    if match := re.fullmatch(r'shall (?:provide|submit|deliver): (.+)', text):
-        items = match[1].split('; ')
-        if all(re.fullmatch(r'(?:project )?(?:quality plan(?: / qa[-/]qc procedure)?|qa[-/]qc procedure|'
-                            r'document review checklists?|document register|inspection and test plan)', item)
-               for item in items):
-            return 'quality_records', 'Rejlers will submit the following quality records: ' + '; '.join(
-                re.sub('qa[-/]qc', 'QA/QC', item) for item in items) + '.'
-    if re.fullmatch(r'(?:all )?documentation shall be (?:prepared|written) in english', text):
-        return 'language', 'Rejlers will prepare all project documentation in English.'
-    if match := re.fullmatch(r'drawings issued to (?:the )?client at rev(?:ision)? ([a-z]|\d+) shall include '
-                             r'hard[- ]copy prints, native files,? and (?:corresponding )?pdf files', text):
-        return 'issue_formats', (f'For revision {match[1].upper()}, Rejlers will submit a hard-copy print, '
-                                 'the native file and a matching PDF for each drawing.')
-    if re.fullmatch(r'shall submit all as[- ]built deliverables by wbs and plant', text):
-        return 'grouping', 'Rejlers will group as-built deliverables by work breakdown structure (WBS) and plant.'
-    if re.fullmatch(r'shall submit all final as[- ]built drawings to (?:the )?client,? organi[sz]ed by wbs '
-                    r'and discipline,? for final approval', text):
-        return 'final_grouping', ('For final approval, Rejlers will submit the as-built drawings to the client '
-                                  'by WBS and discipline.')
-    if re.fullmatch(r'(?:all )?final as[- ]built drawings shall be (?:provided|submitted) as native '
-                    r'(?:soft )?copies in cad and pdf formats', text):
-        return 'native', 'Rejlers will hand over each final as-built drawing in native CAD format with its corresponding PDF.'
-    if re.fullmatch(r'folder name of submitted documents shall be as per transmittal number (?:&|and) '
-                    r'file name of documents shall be as per document number revision number', text):
-        return 'naming', ('Rejlers will name each submission folder with its transmittal number and each file '
-                          'with its document number followed by its revision number.')
-    if re.fullmatch(r'after final drawing approval,? (?:the )?document and drawing files shall be transferred '
-                    r'to (?:the )?client using (?:the )?approved media specified by (?:the )?client', text):
-        return 'transfer', ('After final drawing approval, Rejlers will transfer the drawings and document files '
-                            'to the client on the approved media specified by the client.')
-    if match := re.fullmatch(r'(?:the )?final documentation package shall (?:also )?include (?:the )?'
-                             r'(?:corresponding )?editable native files in the following preferred formats: (.+)', text):
-        items = source.rstrip('.').split(': ', 1)[1].split('; ')
-        if all(re.fullmatch(r'[\w+-]+(?: (?:[\w+-]+|or)){0,4} formats? for (?:general documentation|'
-                            r'drawings|lists and databases|reports|schedules)', item, re.I) for item in items):
-            return 'formats', ('Rejlers will include editable native files in the final package. '
-                               'The preferred formats are ' + '; '.join(items) + '.')
-    if re.fullmatch(r'all reports shall cover activities completed during the current period, activities '
-                    r'planned for the next period,? and any areas of concern', text):
-        return 'report_content', ('Each report will identify work completed in the reporting period, work planned '
-                                  'for the next period and any concerns requiring attention.')
-    if match := re.fullmatch(r'cad files (?:shall|must) be saved in a licensed version of ([a-z][\w-]* \d{4}) or later\.?',
-                             source, re.I):
-        return 'cad_version', f'Rejlers will save CAD files using a licensed version of {match[1]} or later.'
-    return None
-
-
-def _scope_responses(requirements, client=''):
-    """Draft only explicit scope duties; a related amendment requires a separate review."""
-    responses = {}
-    previous = None
-    for row in requirements:
-        prior, previous = previous, None
-        if (row.get('source_role') != 'scope' or row.get('candidate_outcome') != 'validated'
-                or row.get('applicability') not in ('mandatory', 'conditional', 'advisory') or row.get('client_responsibility')
-                or row.get('amended_by_authority') or row.get('clarification_review') or row.get('conditional_context')
-                or row.get('superseded_by') or row.get('amended_by')):
-            continue
-        source = ' '.join(row['requirement_text'].split())
-        text = source.lower()
-        duty = _technical_duty(source, client)
-        presentation = re.fullmatch(r'in this meeting,? (?:the )?(?:contractor|consultant|supplier) (?:shall|will) conduct '
-                                    r'a brief presentation to introduce (?:their|its) team and project plan\.?', text)
-        if row['applicability'] == 'advisory' and not presentation:
-            continue
-        if row['applicability'] == 'conditional' and (not duty or duty[0] not in ('assessment', 'recovery', 'qa_access')):
-            continue
-        previous = row
-        if presentation or re.fullmatch(
-                r'all schedules and indexes shall then be updated to record completion of this milestone\.?', text):
-            if not prior or not all(row.get(k) and row[k] == prior.get(k)
-                                    for k in ('source_id', 'page', 'clause_location')):
-                continue
-            context = ' '.join(prior['requirement_text'].split())
-            if presentation:
-                if not re.search(r'\bmeeting\b.*\bofficially start\b', context, re.I):
-                    continue
-                verb = 'proposes to' if row['applicability'] == 'advisory' else 'will'
-                duty = 'presentation', f'Rejlers {verb} present the team and project plan briefly at kick-off.'
-            elif (prior_duty := _technical_duty(context, client)) and prior_duty[0] == 'transfer':
-                duty = 'transfer_record', 'After file transfer, Rejlers will update all schedules and indexes to record the handover.'
+    duties = scope_duties(method, v)
+    elements = method_elements(method, v)
+    party = _party_words(v)
+    groups, alone = {}, []
+    for kind in types:
+        for action, ids, source in (duties.get(kind) or {}).get('items', []):
+            element = next(iter(match(source, elements, party)['elements'].values()), None)
+            if element is None:
+                alone.append((action, ids))
             else:
-                continue
-        if not duty and re.search(r'\b(?:not|never|unless|optional|except|excluded|if|may instead|only when|on request)\b', text):
-            continue
-        reporting = re.match(r'(daily|weekly|monthly|quarterly) (?:progress )?reports (?:shall|must)\b', text)
-        if duty:
-            topic, response = duty
-        elif (re.match(r'(?:the )?(?:contractor|bidder|consultant|supplier) (?:shall|must) confirm\b', text)
-                and 'availability' in text and re.search(r'\bshortlisted (?:candidates|personnel|staff)\b', text)
-                and re.search(r'(?:submit|provide) (?:a |the )?(?:schedule|timetable)\b', text)
-                and 'written tests' in text and 'interviews' in text):
-            topic = 'personnel'
-            response = ('Rejlers will confirm the availability of shortlisted candidates and submit the written '
-                        'test and interview schedule for the selection process.')
-        elif (re.match(r'revision clouds (?:shall|must) (?:remain|be retained)\b', text)
-              and 'review' in text and re.search(r'removed (?:from|before|at) (?:the )?final issue', text)):
-            topic = 'revision'
-            response = ('Revision clouds will remain visible through drawing updates and review. '
-                        'The final issue check will verify that all revision clouds have been removed.')
-        elif reporting and 'progress' in text and 'performance' in text and 'monitoring' in text:
-            topic = 'reporting'
-            response = f'{reporting[1].capitalize()} reports will document progress and performance monitoring.'
-            if option := re.search(r'(daily|weekly|monthly|quarterly) reports may use a simplified format', text):
-                response += f' Where {option[1]} reports are required, a simplified format may be used.'
-        else:
-            continue
-        responses.setdefault(topic, {}).setdefault(response, []).append(row['id'])
-    return {topic: _answering(_p(text), ids) for topic, variants in responses.items()
-            if len(variants) == 1 for text, ids in variants.items()}
+                groups.setdefault(element['id'], (element, []))[1].append((action, ids))
+    return groups, alone
 
 
-def _duties(v, *topics):
-    responses = v.get('scope_responses', {})
-    return [responses[topic] for topic in topics if topic in responses]
+CELL_LIMIT = 400   # a table cell longer than this reads badly: further duties go in the list below
+
+
+def _table_with_duties(columns, rows, kind, cell, method, v, *types):
+    """A method table (HSE arrangements, meetings, roles) with the scope duties each row answers added
+    to the row's own cell ("... Rejlers will also: ..."): the arrangement and the duty are written
+    together, once. The rows' requirement ids go on the table; v['_in_table'] keeps the rows used."""
+    groups, _ = duty_groups(method, v, *types)
+    out, answers, listed = [], [], []
+    in_table = v.setdefault('_in_table', set())
+    for index, row in enumerate(rows):
+        row = list(row)
+        entry = groups.get(f'{kind}:{index}')
+        if entry:
+            added = f"{str(row[cell]).rstrip(' .')}. Rejlers will also: " + '; '.join(text for text, _ in entry[1]) + '.'
+            if len(added) <= CELL_LIMIT:
+                row[cell] = added
+                answers += [ref for _, ids in entry[1] for ref in ids]
+                listed += [text for text, _ in entry[1]]
+                in_table.add(entry[0]['id'])
+        out.append(row)
+    table = _answering(_table(columns, out), list(dict.fromkeys(answers)))
+    return {**table, 'activities': listed} if listed else table
+
+
+def _unsaid(method, key, kind, v):
+    """The section's list of one method key, without the elements a duty group already wrote."""
+    said = v.get('_said') or set()
+    return [_fill(item, v) for index, item in enumerate(method.get(key) or []) if f'{kind}:{index}' not in said]
 
 
 def review_blocks(method, v):
-    if not method.get('review_process'):
+    """The review process, once per section (several subjects of one section call it)."""
+    said = v.setdefault('_said', set())
+    items = _unsaid(method, 'review_process', 'review', v)
+    if not items or 'review_blocks' in said:
         return []
-    blocks = [_h('Engineering review and approval'), _bullets('', _list(method, 'review_process', v))]
-    return blocks + _duties(v, 'markup_issue', 'review_batch', 'issue_review', 'title_block', 'revision_block', 'clouds',
-                            'revision', 'initials', 'title_issue', 'qa_access')
+    said.add('review_blocks')
+    said.update(f'review:{index}' for index in range(len(method['review_process'])))
+    return [_h('Engineering review and approval'), _bullets('', items)]
 
 
 def document_control_blocks(method, v):
-    if not method.get('document_control'):
+    duties = topic_duty_blocks(method, v, 'document_control', 'deliverable')
+    rules = _unsaid(method, 'document_control', 'document_control', v)
+    if not rules and not duties:
         return []
-    return [_h('Document control'), _bullets('', _list(method, 'document_control', v)),
-            *_duties(v, 'file_request', 'grouping', 'transmittal', 'issue_formats', 'language', 'naming', 'final_grouping',
-                     'native', 'cad_version', 'formats', 'transfer', 'transfer_record', 'order_delivery', 'handover')]
+    return [_h('Document control'), *([_bullets('', rules)] if rules else []), *duties]
 
 
 def communication_blocks(method, v):
-    if not method.get('communication'):
+    table = _table_with_duties(['Meeting or report', 'Frequency', 'Purpose'], _rows(method['communication'], v),
+                               'communication', 2, method, v, 'reporting') if method.get('communication') else None
+    duties = topic_duty_blocks(method, v, 'reporting')
+    if table is None and not duties:
         return []
-    rows = _rows(method['communication'], v)
-    reporting = v.get('scope_responses', {}).get('reporting')
-    if reporting:
-        for row in rows:
-            if row[0].casefold() == 'progress report':
-                row[1] = reporting['text'].split()[0]
-    blocks = [_h(f"Communication and coordination with {v['client']}"),
-              _table(['Meeting or report', 'Frequency', 'Purpose'], rows)]
-    if reporting:
-        blocks.append(reporting)
-    return blocks + _duties(v, 'presentation', 'minutes', 'report_content', 'recovery')
+    return [_h(f"Communication and coordination with {v['client']}"), *([table] if table else []), *duties]
 
 
 def risk_blocks(method, v):
@@ -1427,7 +1392,7 @@ def schedule_blocks(method, v):
     # The step durations are proposed durations: the review screen marks them for approval (§14);
     # the client reads them as the proposed plan, without internal labels (§8).
     return blocks + [
-        *_duties(v, 'completion'),
+        *topic_duty_blocks(method, v, 'schedule'),
         _p(f"Each issue for review allows {v['review_period']} for {v['client']} review; this review time is not "
            f"included in the durations below."),
         _p('The durations below are for one work order of average size and complexity. They are confirmed for each '
@@ -1438,21 +1403,20 @@ def schedule_blocks(method, v):
 
 
 def quality_blocks(method, v):
+    duties = topic_duty_blocks(method, v, 'quality')
     blocks = [_h('Quality assurance and quality control')]
-    if method.get('qa'):
-        blocks.append(_bullets('Quality assurance for the contract:', _list(method, 'qa', v)))
-    blocks.append(_bullets(f"Quality control: every deliverable passes the following checks before it is issued to {v['client']}:",
-                           _list(method, 'checks', v)))
+    if _unsaid(method, 'qa', 'qa', v):
+        blocks.append(_bullets('Quality assurance for the contract:', _unsaid(method, 'qa', 'qa', v)))
+    if _unsaid(method, 'checks', 'check', v):
+        blocks.append(_bullets(f"Quality control: every deliverable passes the following checks before it is issued to "
+                               f"{v['client']}:", _unsaid(method, 'checks', 'check', v)))
     drafting = [name for name in v['client_standards'] if not re.search(r'safety|hse', name, re.I)]
     if drafting:
         blocks.append(_bullets(f"The checks apply the {v['client']} documents enclosed in the tender:", drafting))
     rows, answers = deliverable_check_rows(v)
     if rows:
-        blocks.append(_answering(_table(['Tender deliverable', 'Project-specific check', 'Review evidence'], rows),
-                                 answers))
-    blocks += _duties(v, 'qa_system', 'task_quality', 'accuracy', 'scales', 'verification', 'approval',
-                      'quality_records', 'audit')
-    return blocks + review_blocks(method, v)
+        blocks.append(_table(['Kind of deliverable', 'Check before issue', 'Review evidence'], rows))
+    return blocks + duties + review_blocks(method, v)
 
 
 def hse_blocks(method, v):
@@ -1463,8 +1427,8 @@ def hse_blocks(method, v):
     if hse:
         blocks.append(_bullets('', hse))
     rows = method.get('hse') or []
-    blocks.append(_table(['HSE element', 'Rejlers arrangement'], _rows(rows, v)))
-    return blocks + _duties(v, 'advance_access')
+    blocks.append(_table_with_duties(['HSE element', 'Rejlers arrangement'], _rows(rows, v), 'hse', 1, method, v, 'hse'))
+    return blocks + topic_duty_blocks(method, v, 'hse')
 
 
 DELIVERABLE_FORMAT = re.compile(
@@ -1512,26 +1476,37 @@ def deliverable_rows(v):
 
 
 def _deliverable_check(name):
+    """(category, check, review evidence) of a deliverable, by what kind of document it is."""
     text = name.casefold()
     if re.search(r'\b(?:drawings?|models?|isometrics?|p&id|layouts?|diagrams?)\b', text):
-        return ('Check the tender basis, current mark-up, cross-references, revision and applicable client standard; '
-                'compare native and issued formats.'), 'Check print, source/mark-up reference and issue record'
+        return ('Drawings and models', 'Check the tender basis, current mark-up, cross-references, revision and '
+                'applicable client standard; compare native and issued formats.',
+                'Check print, source/mark-up reference and issue record')
     if re.search(r'\b(?:calculations?|simulations?|analys[ei]s|stud(?:y|ies)|assessments?)\b', text):
-        return ('Verify inputs, units, assumptions and results; record an independent technical check against the '
-                'acceptance basis.'), 'Calculation/study check sheet and independent review'
+        return ('Studies, assessments and calculations', 'Verify inputs, units, assumptions and results; record an '
+                'independent technical check against the acceptance basis.',
+                'Calculation/study check sheet and independent review')
     if re.search(r'\b(?:schedules?|registers?|index(?:es)?|lists?|logs?)\b', text):
-        return ('Reconcile identifiers, status, dates, dependencies, revisions and outstanding actions with the source '
-                'records.'), 'Controlled register and reconciliation review'
+        return ('Schedules, registers and lists', 'Reconcile identifiers, status, dates, dependencies, revisions and '
+                'outstanding actions with the source records.', 'Controlled register and reconciliation review')
     if re.search(r'\b(?:reports?|plans?|procedures?|specifications?|data\s*sheets?)\b', text):
-        return ('Trace every applicable requirement, stated source, conclusion and action into the final document; '
-                'complete editorial and technical review.'), 'Requirement trace, document review and approved issue'
-    return ('Check completeness, format, source basis and current revision against the tender requirement.',
-            'Controlled checklist and issue record')
+        return ('Reports, plans and specifications', 'Trace every applicable requirement, stated source, conclusion '
+                'and action into the final document; complete editorial and technical review.',
+                'Requirement trace, document review and approved issue')
+    return ('Other deliverables', 'Check completeness, format, source basis and current revision against the tender '
+            'requirement.', 'Controlled checklist and issue record')
 
 
 def deliverable_check_rows(v):
+    """One row per kind of deliverable the tender lists (with how many there are), not per deliverable:
+    the deliverables themselves are listed once, in the deliverables list (§5 "say each thing once")."""
     rows, answers = deliverable_rows(v)
-    return [[name, *_deliverable_check(name)] for _, name, _ in rows], answers
+    kinds = {}
+    for _, name, _ in rows:
+        category, check, evidence = _deliverable_check(name)
+        kinds.setdefault(category, [category, 0, check, evidence])[1] += 1
+    return [[f"{category} ({count} tender deliverable{'s' if count > 1 else ''})", check, evidence]
+            for category, count, check, evidence in kinds.values()], answers
 
 
 def package_deliverables(package, method, v):
@@ -1568,16 +1543,17 @@ def deliverables_blocks(method, v):
         return blocks
     # A package heading and a table: the shape the Appendix II deliverables register reads.
     return [{'type': 'heading', 'level': 2, 'text': 'Package 1 – Deliverables for each work order'},
-            _table(['Sr. No', 'Deliverable', 'Remarks'],
-                   [[f'{n}.', _fill(item, v), ''] for n, item in enumerate(method['deliverables'], 1)]),
+            {**_table(['Sr. No', 'Deliverable', 'Remarks'],
+                      [[f'{n}.', _fill(item, v), ''] for n, item in enumerate(method['deliverables'], 1)]),
+             'method_deliverables': True},
             _p(f"Software: {v['software']}."), *review_blocks(method, v)]
 
 
 def resources_blocks(method, v):
-    blocks = [_h('Project organisation and responsibilities'),
-              _table(['Role', 'Responsibility', 'Name'], [[role, _fill(duty, v), '[Insert name]'] for role, duty in method['roles']])]
-    return blocks + _duties(v, 'eligibility', 'staff_language', 'personnel', 'assessment', 'shortlist', 'training',
-                            'start', 'transport', 'shifts', 'replacement', 'continuity')
+    table = _table_with_duties(['Role', 'Responsibility', 'Name'],
+                               [[role, _fill(duty, v), '[Insert name]'] for role, duty in method['roles']],
+                               'role', 1, method, v, 'personnel')
+    return [_h('Project organisation and responsibilities'), table, *topic_duty_blocks(method, v, 'personnel')]
 
 
 def mobilization_blocks(method, v):
@@ -1586,7 +1562,7 @@ def mobilization_blocks(method, v):
         step, activity = row[0], _fill(row[1], v)
         rows.append([step, activity, f'{row[2]} days' if len(row) > 2 else '[Insert days]'])
     return [_h('Mobilisation plan'),
-            _p("Proposed planning estimates, subject to agreement. Days are counted from the letter of award."),
+            _p("Days are counted from the letter of award."),
             {**_table(['Step', 'Activity', 'Days after award'], rows), 'proposed_durations': True}]
 
 
@@ -2065,8 +2041,34 @@ def _point_to_earlier(blocks, state, number):
     if state is None:
         return blocks
     printed = state.setdefault('printed', {})
+    items_printed = state.setdefault('printed_items', {})
     out = []
     for block in blocks:
+        if block.get('type') == 'bullets' and block.get('items'):
+            # A bullet already printed under another item is not printed again (§5); the rest stays.
+            # A method sentence leading a list of duties counts as printed text too.
+            lead = re.sub(r'\s*Rejlers will(?: also)?:\s*$', '', str(block.get('text') or ''))
+            lead_words = re.findall(r'[a-z0-9]+', lead.casefold())
+            lead_key = ' '.join(lead_words) if len(lead_words) >= 8 else ''
+            own_lead = not lead_key or items_printed.setdefault(lead_key, number) == number
+            kept = []
+            for item in block['items']:
+                words = re.findall(r'[a-z0-9]+', str(item).casefold())
+                key = ' '.join(words) if len(words) >= 8 else ''
+                if key and items_printed.setdefault(key, number) != number:
+                    continue
+                kept.append(item)
+            if not own_lead and kept:
+                block = {**block, 'text': 'Rejlers will:'}   # its method sentence is printed earlier
+            if kept and len(kept) < len(block['items']):
+                block = {**block, 'items': kept}
+            elif not kept:
+                owner = next(items_printed[' '.join(re.findall(r'[a-z0-9]+', str(item).casefold()))]
+                             for item in block['items'])
+                if lead_key and own_lead:
+                    out.append(_p(lead))   # the method sentence stays; the duties are answered earlier
+                _add_pointer(out, owner, state)
+                continue
         words = re.findall(r'[a-z0-9]+', ' '.join(_block_strings([block])).casefold())
         key = ' '.join(words) if block.get('type') in ('paragraph', 'bullets', 'table') and len(words) >= 12 else ''
         owner = printed.get(key) if key else None
@@ -2075,21 +2077,30 @@ def _point_to_earlier(blocks, state, number):
                 printed.setdefault(key, number)
             out.append(block)
             continue
-        if out and out[-1].get('pointer') == owner:
-            continue
-        heading = out.pop() if out and out[-1].get('type') == 'heading' else None
-        if out and out[-1].get('pointer') == owner:
-            # several repeated packages in a row: one pointer to the item that holds them all
-            out[-1] = {**_p(f"See {_item_ref(owner, state.get('titles'))}."), 'pointer': owner}
-            continue
-        subject = (heading or {}).get('text') or ''
-        if subject[1:2].islower():
-            subject = subject[:1].lower() + subject[1:]
-        where = _item_ref(owner, state.get('titles'))
-        lead = 'For' if re.match(r'(?:how|what|why|who|when|where)\b', subject) else 'For the'
-        out.append({**_p(f"{lead} {subject}, see {where}." if subject else f"See {where}."),
-                    'pointer': owner})
+        _add_pointer(out, owner, state)
     return out
+
+
+def _add_pointer(out, owner, state):
+    """A pointer to the item that already holds a block, taking the place of the block and its heading.
+    A pointer without a subject is given once per part: a second one to the same item says nothing new."""
+    if out and out[-1].get('pointer') == owner:
+        return
+    heading = out.pop() if out and out[-1].get('type') == 'heading' else None
+    if heading is None:
+        part = next((i for i in range(len(out) - 1, -1, -1) if out[i].get('type') == 'part'), -1)
+        if any(block.get('pointer') == owner for block in out[part + 1:]):
+            return
+    if out and out[-1].get('pointer') == owner:
+        # several repeated packages in a row: one pointer to the item that holds them all
+        out[-1] = {**_p(f"See {_item_ref(owner, state.get('titles'))}."), 'pointer': owner}
+        return
+    subject = (heading or {}).get('text') or ''
+    if subject[1:2].islower():
+        subject = subject[:1].lower() + subject[1:]
+    where = _item_ref(owner, state.get('titles'))
+    lead = 'For' if re.match(r'(?:how|what|why|who|when|where)\b', subject) else 'For the'
+    out.append({**_p(f"{lead} {subject}, see {where}." if subject else f"See {where}."), 'pointer': owner})
 
 
 # Writers that answer the part once per package of the tender ("Scope 1: …", "Scope 2: …").
@@ -2171,11 +2182,9 @@ def covered_subjects(cfg, section):
 def plan_blocks(method, v, covered):
     """Understanding, execution and every subject the tender does not ask for elsewhere."""
     execution = execution_blocks(method, v)
-    blocks = [*activities_once(understanding_blocks(method, v), execution), *execution]
-    for key, _, writer in SUBJECTS:
-        if key not in covered:
-            blocks += globals()[writer](method, v)
-    return blocks
+    subjects = [block for key, _, writer in SUBJECTS if key not in covered for block in globals()[writer](method, v)]
+    # Each activity once: the understanding does not list what the execution or a subject below answers.
+    return [*activities_once(understanding_blocks(method, v), execution, subjects), *execution, *subjects]
 
 
 def _has_field(blocks):
@@ -2339,6 +2348,11 @@ def tailored_section(section, analysis, facts, cfg, state=None):
         blocks[0] = {**blocks[0], 'draft_mark': True}
     if _has_field(blocks):
         findings.append(finding('WARN', 'BID_INPUT_REQUIRED', f'{label}: complete the [Insert ...] fields.'))
+    unsourced = sum(len(block.get('rows') or []) for block in blocks if block.get('method_deliverables'))
+    if unsourced:
+        findings.append(finding('WARN', 'DELIVERABLE_NO_SOURCE',
+                                f"{label}: {unsourced} deliverable(s) come from the company method, not from the "
+                                f"tender (its scope lists none here); confirm each against the tender or remove it."))
     if values.get('quantity_unverified'):
         findings.append(finding('WARN', 'QUANTITY_ROWS_UNVERIFIED',
                                 f"{label}: {values['quantity_unverified']} row(s) of the tender's quantity table did not "
@@ -2435,14 +2449,18 @@ def response_units(drafted, evidence_manifest=None, kinds=None):
 
 
 def check_responses(requirements, drafted, cfg, evidence_manifest=None, client=''):
-    """{requirement id: {'status': 'answered'|'needs_checking', 'sections', 'response', 'terms'}}.
-    Answered only where a section's text takes up the requirement's own subject (§14)."""
+    """{requirement id: {'status': 'answered'|'partial'|'needs_checking', 'sections', 'response', 'terms'}}.
+    Answered only where a section's text takes up the requirement's own subject, every duty of it,
+    and says how it is met (§14; proposal_engine.response_check). Stored answer IDs are not evidence."""
     from proposal_engine.response_check import check_responses as check, compatible_constraints
+
+    from proposal_engine.method_match import requirement_type
 
     kinds = {section['key']: section['kind'] for section in cfg.get('sections') or []}
     party = re.findall(r'[A-Za-z]+', str(client or ''))
     units = response_units(drafted, evidence_manifest, kinds)
-    responses = check(requirements, units, extra_stop=party)
+    typed = [{**row, 'response_type': requirement_type(row.get('requirement_text'))} for row in requirements]
+    responses = check(typed, units, extra_stop=party)
     for row in requirements:
         if row.get('candidate_outcome') == 'incomplete_fragment':
             responses[row['id']].update(status='needs_checking', sections=[], response='')
@@ -2452,10 +2470,6 @@ def check_responses(requirements, drafted, cfg, evidence_manifest=None, client='
     for control in clarification_controls(requirements).values():
         for rid in control['answers']:
             decisions.setdefault(rid, []).append(control['text'])
-    sources = {row['id']: row['requirement_text'] for row in requirements}
-    for block in _scope_responses(requirements, client).values():
-        for rid in block['answers']:
-            decisions[rid] = [block['text']] if compatible_constraints(sources[rid], block['text']) else []
     paragraphs = {key: {b.get('text') for b in drafted[key].get('blocks') or []
                         if b.get('type') == 'paragraph' and b.get('source') != 'client_form' and not b.get('internal_only')}
                   for key in units}
@@ -2479,7 +2493,7 @@ def check_responses(requirements, drafted, cfg, evidence_manifest=None, client='
                 passages.append((key, text, unit_stems(text)))
     for row in requirements:
         match = responses[row['id']]
-        if (match['sections'] or match['constraint_review'] or row.get('source_role') != 'scope'
+        if (match['status'] == 'answered' or match['constraint_review'] or row.get('source_role') != 'scope'
                 or row.get('candidate_outcome') != 'validated' or len(match['terms']) < 3):
             continue
         wanted = set(match['terms'])
