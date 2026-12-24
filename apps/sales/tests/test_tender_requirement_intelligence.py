@@ -94,7 +94,7 @@ class TenderIntelligenceTests(SimpleTestCase):
         self.assertFalse(content['compliance_matrix'][0]['can_confirm_gap'])
 
     def test_output_list_keeps_instruction_source_and_stops_before_next_duty(self):
-        from apps.sales.tailored_authoring import _scope_responses
+        from apps.sales.tailored_authoring import scope_duties
 
         rows, _ = self.catalogue([document(1, 'Scope.pdf', [
             '2.3 Quality records\nThe supplier must submit:\n• Inspection and test plan.\n'
@@ -103,11 +103,16 @@ class TenderIntelligenceTests(SimpleTestCase):
             'following preferred formats:\n▪ Writer format for reports.\n▪ Calc format for schedules.',
         ])])
         self.assertEqual([(r['page'], r['clause_location']) for r in rows], [(1, '2.3'), (1, '2.3'), (2, '2.4')])
-        duties = _scope_responses([dict(r, source_role='scope') for r in rows])
-        self.assertEqual(duties['quality_records']['answers'], [rows[0]['id']])
-        self.assertIn('inspection and test plan; document register', duties['quality_records']['text'])
-        self.assertIn('preferred formats', duties['formats']['text'])
-        self.assertIn('Calc format for schedules', duties['formats']['text'])
+        values = {'client': 'Northwind', 'packages': [],
+                  'requirements': [dict(r, source_role='scope', candidate_outcome='validated', applicability='mandatory')
+                                   for r in rows]}
+        duties = [entry for group in scope_duties({}, values).values() for entry in group['items']]
+        records = next(entry for entry in duties if 'Inspection and test plan' in entry[0])
+        self.assertEqual(records[1], [rows[0]['id']])
+        self.assertIn('Document register', records[0])
+        self.assertNotIn('inspection equipment', records[0])   # the next duty is its own
+        formats = next(entry for entry in duties if 'preferred formats' in entry[0])
+        self.assertIn('Calc format for schedules', formats[0])
 
     def test_mandatory_fragment_in_mixed_document_needs_source_review(self):
         from apps.sales.tailored_authoring import check_responses
@@ -183,10 +188,19 @@ class TenderIntelligenceTests(SimpleTestCase):
         update_matrix(content, {rows[0]['id']: {'method'}}, responses=responses)
         update_matrix(content, {rows[0]['id']: {'method'}}, content['compliance_matrix'])
         matrix = content['compliance_matrix']
+        # A restatement of the requirement takes up its subject but says nothing of how: partly addressed.
         self.assertEqual([row['review_group'] for row in matrix], [
-            'Draft responses awaiting verification', 'Post-award obligations', 'Company evidence review'])
+            'Partly addressed: approach incomplete', 'Post-award obligations', 'Company evidence review'])
         self.assertEqual(matrix[0]['response_excerpt'], text)
         self.assertFalse(any(row['release_resolved'] for row in matrix))
+        with_approach = ('We will deliver the electrical survey report in PDF within 5 working days, after the lead '
+                         'engineer checks each measurement against the site records.')
+        update_matrix(content, {}, matrix, responses=check_responses(rows, {'method': [with_approach]}))
+        self.assertEqual(content['compliance_matrix'][0]['review_group'], 'Draft responses awaiting verification')
+        self.assertFalse(content['compliance_matrix'][0]['release_resolved'])
+        update_matrix(content, {rows[0]['id']: {'method'}}, responses=responses)
+        update_matrix(content, {rows[0]['id']: {'method'}}, content['compliance_matrix'])
+        matrix = content['compliance_matrix']
         for replacement in ('7 working days', '5 calendar days'):
             responses = check_responses(rows, {'method': [text.replace('5 working days', replacement)]})
             update_matrix(content, {}, matrix, responses=responses)

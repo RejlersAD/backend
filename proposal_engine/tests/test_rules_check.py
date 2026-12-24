@@ -65,6 +65,47 @@ class RulesCheckTests(unittest.TestCase):
         clean = rules_check.language_check([('2 Scope', 'We will update the drawings.')], 'drawing tender', None)
         self.assertTrue(clean['pass'])
 
+    def test_sentences_that_fit_any_tender_are_listed_but_do_not_fail(self):
+        method = 'Rejlers plans the work, checks every deliverable and reports progress to the client each month.'
+        tender = 'Update the cable schedules of the substation and survey the switchgear rooms.'
+        generic = 'Rejlers plans the work carefully and checks every deliverable before it reports progress.'
+        specific = 'Rejlers surveys the switchgear rooms and updates the cable schedules of the substation.'
+        named = 'Rejlers plans the work carefully and checks every deliverable before it reports to Acme.'
+        found = rules_check.generic_sentences([('4 Method', f'{generic} {specific} {named}')], tender, method, 'Acme')
+        self.assertEqual(found, [('4 Method', generic)])
+        result = rules_check.language_check([('4 Method', generic)], tender, None, method_text=method, client='Acme')
+        self.assertTrue(result['pass'])
+        self.assertEqual(result['generic_sentences'], 1)
+
+    def test_text_left_out_on_purpose_is_not_reported_as_missing_from_the_pdf(self):
+        from proposal_engine.render_check import _wanted
+
+        wanted = _wanted([
+            {'type': 'paragraph', 'text': 'Rejlers surveys the switchgear rooms. This draft method needs checking.'},
+            {'type': 'paragraph', 'text': 'Reviewer note kept off the page.', 'internal_only': True},
+            {'type': 'bullets', 'text': 'Deliverables:', 'items': ['Survey report (scope.pdf)']}])
+        self.assertIn('switchgear', wanted)
+        for word in ('reviewer', 'checking', 'pdf'):   # internal block, drafting note, file name
+            self.assertNotIn(word, wanted)
+        # A merged template cell read back into the next row prints once.
+        merged = _wanted([{'type': 'table', 'header': False, 'columns': ['', '', ''], 'rows': [
+            ['', 'Subject:', 'PIPELINE SURVEY SERVICES'], ['PIPELINE SURVEY SERVICES', '', 'TECHNICAL PROPOSAL']]}])
+        self.assertEqual(merged['pipeline'], 1)
+
+    def test_scope_coverage_counts_the_contractor_duties_by_substance(self):
+        def requirement(rid, **extra):
+            return {'id': rid, 'source_role': 'scope', 'applicability': 'mandatory', **extra}
+
+        content = {'requirement_matrix': [requirement('a'), requirement('b'), requirement('c'),
+                                          requirement('d', client_responsibility=True),
+                                          requirement('e', applicability='optional')],
+                   'compliance_matrix': [{'requirement_id': 'a', 'response_status': 'answered'},
+                                         {'requirement_id': 'b', 'response_status': 'partial'},
+                                         {'requirement_id': 'c', 'response_status': 'needs_checking'},
+                                         {'requirement_id': 'd', 'response_status': 'answered'}]}
+        self.assertEqual(rules_check.scope_coverage(content),
+                         {'total': 3, 'answered': 1, 'partial': 1, 'needs_checking': 1})
+
     def test_text_matching_a_reference_is_listed_for_rewriting(self):
         reference = ('the engineering team carries out a structured review of every deliverable with the lead '
                      'engineer before it is issued to the company for comment and approval')
