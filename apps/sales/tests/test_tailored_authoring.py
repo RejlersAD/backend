@@ -299,6 +299,52 @@ class SectionWritingTests(SimpleTestCase):
         self.assertIn('Check print', str(checks['rows']))
         self.assertNotIn('answers', checks)
 
+    def test_planning_draft_follows_the_proposal_schedule(self):
+        from apps.sales.tailored_authoring import planning_activities, planning_draft
+
+        method = method_for(ANALYSIS)
+        values = tender_values(ANALYSIS, FACTS)
+        values['packages'] = [{'number': 1, 'title': 'Drawings', 'duration': '6 months'}]
+        draft = planning_draft(method, values, ANALYSIS)
+        activities, missing = planning_activities(draft, 5)
+        steps = [row for row in activities if row['id'].startswith('PROP-S') and row['id'][6:].isdigit()]
+        # The same steps, proposed durations and start triggers as the printed Schedule table.
+        self.assertEqual([row['name'] for row in steps], [step[0] for step in method['steps']])
+        self.assertEqual([row['original_duration_days'] for row in steps], method['durations'])
+        self.assertEqual(steps[0]['predecessors'][0]['id'], 'PROP-START')
+        self.assertEqual(steps[1]['predecessors'][0]['id'], steps[0]['id'])
+        self.assertTrue(all(row['duration_source'] == 'proposal (proposed)' for row in steps))
+        self.assertEqual(activities[0]['name'], 'Contract start')
+        # The tender's own package duration, converted on the project calendar and labelled.
+        package = next(row for row in activities if row['id'] == 'PROP-P01')
+        self.assertEqual((package['original_duration_days'], package['duration_source']), (130, 'tender'))
+        self.assertIn('6 months at 5 working days per week', package['duration_basis'])
+        self.assertEqual(missing, [])
+        self.assertEqual([node['code'] for node in draft['wbs']], ['PROP', 'PROP.1', 'PROP.2'])
+
+    def test_planning_draft_never_invents_a_duration(self):
+        from apps.sales.tailored_authoring import planning_activities, planning_draft
+
+        method = {'steps': [['Mobilise', 'how', 'Team on site'], ['Service', 'how', 'Monthly report'],
+                            ['Close-out', 'how', 'Final report']], 'durations': [5, 0]}
+        analysis = {**ANALYSIS, 'needs_confirmation': ['duration']}
+        draft = planning_draft(method, tender_values(analysis, FACTS), analysis)
+        activities, missing = planning_activities(draft, 5)
+        by_name = {row['name']: row for row in activities}
+        # "Throughout the contract" needs a confirmed contract duration; a step without one stays empty.
+        self.assertIsNone(by_name['Service']['original_duration_days'])
+        self.assertIsNone(by_name['Close-out']['original_duration_days'])
+        self.assertEqual(missing, ['Service', 'Close-out'])
+        # A step that runs throughout the contract starts with the contract, beside the others.
+        self.assertEqual(by_name['Service']['predecessors'][0]['id'], 'PROP-START')
+        self.assertEqual(by_name['Close-out']['predecessors'][0]['id'], 'PROP-S01')
+
+        confirmed = planning_draft(method, tender_values(ANALYSIS, FACTS), ANALYSIS)   # 2 years
+        activities, _ = planning_activities(confirmed, 6)
+        service = next(row for row in activities if row['name'] == 'Service')
+        self.assertEqual(service['original_duration_days'], 626)
+        self.assertEqual(service['duration_source'], 'tender contract duration')
+
     def test_repeated_work_preserves_citations_and_distinct_dimensions(self):
         from apps.sales.tailored_authoring import package_scope_blocks
 

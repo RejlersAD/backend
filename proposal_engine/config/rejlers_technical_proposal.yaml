@@ -154,7 +154,7 @@ facts:
   completion_period:
     {
       # e.g. "overall duration for all the projects will be N months" (a bulletin may change it)
-      pattern: '(?:\b(?:completion|contract|projects?|overall|total|execution)\s+(?:projects?\s+)?(?:period|duration|time|schedule)|\bduration\s+of\s+the\s+(?:contract|works?|services|project|assignment)|\bschedule\s+shall\s+not\s+exceed|\bcomplet(?:e|ed|ion)\b[^.]{0,50}?\bwithin)[^.;]{0,100}?\b(\d{1,4}(?:\.\d{1,4})?\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(?:days?|weeks?|months?))\b',
+      pattern: '(?:\b(?:completion|contract|projects?|overall|total|execution)\s+(?:projects?\s+)?(?:period|duration|time|schedule)|\bduration\s+of\s+the\s+(?:contract|works?|services|project|assignment)|\bschedule\s+shall\s+not\s+exceed|\bcomplet(?:e|ed|ion)\b[^.]{0,50}?\bwithin)[^.;]{0,100}?\b(\d{1,4}(?:\.\d{1,4})?\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(?:days?|weeks?|months?|years?))\b',
       label: Completion period,
       bulletin_overrides: true,
       # A package's own TOR/SOW states that package's duration, never the overall one.

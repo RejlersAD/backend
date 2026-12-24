@@ -1444,6 +1444,88 @@ def schedule_blocks(method, v):
         *([_p(f"Quantities: {v['quantities']}.")] if method.get('quantity_unit') else [])]
 
 
+PLANNING_DRAFT_VERSION = 1
+_PERIOD_TEXT = re.compile(r'(\d{1,4}(?:\.\d{1,3})?)\s*(working\s+days?|(?:calendar\s+)?days?|weeks?|months?|years?)\b',
+                          re.I)
+_CALENDAR_DAYS = {'day': 1, 'week': 7, 'month': 30.4375, 'year': 365.25}
+
+
+def working_days(text, days_per_week):
+    """(working days, basis) for a stated period ('6 months', '20 working days'); (None, '') if none.
+    Calendar periods are converted at the project calendar's working days per week."""
+    match = _PERIOD_TEXT.search(str(text or ''))
+    if not match or '[' in str(text):
+        return None, ''
+    value, unit = float(match[1]), match[2].casefold()
+    if unit.startswith('working'):
+        return round(value), 'stated in working days'
+    unit = unit.split()[-1].rstrip('s')
+    days = round(value * _CALENDAR_DAYS[unit] * days_per_week / 7)
+    return (days, f"{match[0]} at {days_per_week} working days per week") if days > 0 else (None, '')
+
+
+def planning_draft(method, v, analysis):
+    """The proposal's work schedule as a Planning draft: the same steps, proposed durations and
+    start triggers as `schedule_blocks`, and the tender's package durations. Periods the tender states
+    in calendar units keep their text; `planning_activities` converts them on the project calendar."""
+    title = ' '.join(str(((analysis.get('governing') or {}).get('title') or {}).get('value') or '').split())
+    contract = ''
+    if 'duration' not in (analysis.get('needs_confirmation') or []) and working_days(v.get('duration'), 5)[0]:
+        contract = v['duration']
+    call_off = v.get('work_order') not in (None, '', 'the work')
+    steps_name = f"Typical work order ({v['work_order'].removeprefix('each ')})" if call_off else 'Execution'
+    wbs = [{'code': 'PROP', 'name': (title or 'Contract')[:255], 'level': 0, 'parent_code': ''},
+           {'code': 'PROP.1', 'name': steps_name, 'level': 1, 'parent_code': 'PROP'}]
+    activities = [{'id': 'PROP-START', 'name': 'Contract start', 'wbs_code': 'PROP', 'is_milestone': True,
+                   'original_duration_days': 0, 'predecessors': [], 'duration_source': 'milestone'}]
+    durations = method.get('durations') or []
+    previous = 'PROP-START'
+    for index, (step, _, output) in enumerate(method.get('steps') or []):
+        days = durations[index] if index < len(durations) else None
+        row = {'original_duration_days': days, 'duration_source': 'proposal (proposed)'}
+        throughout = days == 0   # "Throughout the contract": from contract start, beside the other steps
+        if throughout:
+            row = {'original_duration_days': None, 'duration_text': contract,
+                   'duration_source': 'tender contract duration'}
+        activity_id = f'PROP-S{index + 1:02d}'
+        activities.append({'id': activity_id, 'name': step[:500], 'wbs_code': 'PROP.1', **row,
+                           'duration_unit': 'working days', 'deliverable': _fill(output, v)[:500],
+                           'predecessors': [{'id': 'PROP-START' if throughout else previous, 'type': 'FS',
+                                             'source': 'proposal schedule'}]})
+        if not throughout:
+            previous = activity_id
+    activities.append({'id': 'PROP-WO-END', 'name': f'{steps_name} complete', 'wbs_code': 'PROP.1',
+                       'is_milestone': True, 'original_duration_days': 0, 'duration_source': 'milestone',
+                       'predecessors': [{'id': previous, 'type': 'FS', 'source': 'proposal schedule'}]})
+    packages = [p for p in v.get('packages') or [] if p.get('duration')]
+    if packages:
+        wbs.append({'code': 'PROP.2', 'name': 'Tender scopes', 'level': 1, 'parent_code': 'PROP'})
+    for index, package in enumerate(packages):
+        activities.append({'id': f'PROP-P{index + 1:02d}', 'name': _package_name(package)[:500], 'wbs_code': 'PROP.2',
+                           'original_duration_days': None, 'duration_text': package['duration'],
+                           'duration_unit': 'working days', 'duration_source': 'tender',
+                           'source_references': [package['tor']] if package.get('tor') else [],
+                           'predecessors': [{'id': 'PROP-START', 'type': 'FS', 'source': 'tender'}]})
+    return {'version': PLANNING_DRAFT_VERSION, 'wbs': wbs, 'activities': activities, 'contract_duration': contract}
+
+
+def planning_activities(draft, days_per_week):
+    """(activities, missing names): the draft's activities with each stated period converted on the
+    project calendar. An activity without a known duration keeps none and is listed as missing."""
+    activities, missing = [], []
+    for item in draft.get('activities') or []:
+        item = dict(item)
+        if item.get('original_duration_days') is None:
+            days, basis = working_days(item.pop('duration_text', ''), days_per_week)
+            item['original_duration_days'], item['duration_basis'] = days, basis
+        else:
+            item.pop('duration_text', None)
+        if item['original_duration_days'] is None:
+            missing.append(item['name'])
+        activities.append(item)
+    return activities, missing
+
+
 def quality_blocks(method, v):
     duties = topic_duty_blocks(method, v, 'quality')
     blocks = [_h('Quality assurance and quality control')]

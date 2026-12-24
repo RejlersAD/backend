@@ -72,6 +72,8 @@ def _end(start, duration):
     value = float(match[1])
     if unit == 'month':
         return start + relativedelta(months=int(value)) if value.is_integer() else None
+    if unit == 'year':
+        return start + relativedelta(years=int(value)) if value.is_integer() else None
     return start + timedelta(days=value * (7 if unit == 'week' else 1))
 
 
