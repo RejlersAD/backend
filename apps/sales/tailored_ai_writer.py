@@ -339,6 +339,42 @@ def context_for(requirements, pool, facts, cfg, analysis, stop):
             'tender_shingles': shingles(tender_text)}
 
 
+LETTER_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['text'], 'properties': {'text': _TEXT}}
+LETTER_INSTRUCTIONS = """You write one paragraph of the covering letter of {company}'s technical proposal for a
+tender. The letter's other paragraphs (thanks, company profile, offer validity) are written already.
+Rules:
+1. Say what this proposal sets out for this tender and how it meets the client's need, in two or three
+   sentences and at most {words} words, first person plural ("we", "our").
+2. Use only the facts in "tender", "proposal_items", "scope" and "draft". Never invent names, numbers, dates,
+   durations, standards, projects, staff or claims about {company}; no praise.
+3. Never copy tender sentences. Write only text the client reads: no notes, references or remarks."""
+LETTER_WORDS = 70
+
+
+def ai_letter_paragraph(context, draft, title, sections):
+    """(text, status) for the covering letter's paragraph on this tender: the AI writer's, checked like
+    every AI sentence (no invented fact, no copied tender text, within the length); otherwise the
+    no-AI `draft` with status 'fallback' or 'provider_failed' (RADAI_PROPOSAL_RULES §11)."""
+    company = context['company_name']
+    scope = [str(row.get('requirement_text') or '')[:300] for row in context['requirements']
+             if row.get('source_role') == 'scope' and row.get('candidate_outcome') == 'validated'][:8]
+    items = [' '.join(str(s.get('title') or '').split()) for s in sections or []
+             if not s.get('parent') and s.get('kind') not in ('cover', 'letter', 'toc', 'divider')][:40]
+    payload = {'tender_title': title, 'tender': context['tender'], 'proposal_items': items, 'scope': scope,
+               'draft': draft}
+    result = _call(payload, LETTER_SCHEMA, LETTER_INSTRUCTIONS.format(company=company, words=LETTER_WORDS),
+                   context['stop'])
+    if result.get('status') != 'completed' or not isinstance(result.get('proposal'), dict):
+        return draft, 'provider_failed'
+    text = ' '.join(str(result['proposal'].get('text') or '').split())
+    corpus = (json.dumps(payload, ensure_ascii=False) + ' ' + company).casefold()
+    parts = sentences(text)
+    if (not parts or len(_words(text)) > LETTER_WORDS * 1.3 or '[' in text
+            or any(invented(s, corpus) or shingles(s) & context['tender_shingles'] for s in parts)):
+        return draft, 'fallback'
+    return text, 'ai'
+
+
 def ai_section(section, outcome, context):
     """The section's no-AI outcome rewritten part by part by the AI writer. Adds 'ai_parts',
     'ai_failed' and 'ai_fallback' (True when any part kept its no-AI draft)."""

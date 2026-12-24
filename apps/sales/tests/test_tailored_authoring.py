@@ -132,16 +132,68 @@ class LetterTests(SimpleTestCase):
         self.assertNotIn('01 234 5678', body)
         self.assertEqual(tailored_letter(ANALYSIS)[-1], 'Yours sincerely,')
 
-    def test_letter_names_this_tenders_own_items(self):
-        sections = [section('SITE SURVEY METHOD', '1'), section('Drawing checks', '2'),
-                    section('Forms', '3', handler='tender_forms', kind='form'), section('Licence', '4', kind='evidence')]
-        body = ' '.join(tailored_letter(ANALYSIS, {'name': 'Rejlers'}, sections))
-        self.assertIn("Site survey method, Drawing checks, Forms and Licence", body)
-        self.assertNotIn('completed', body)
-        sections += [section('Other', str(n)) for n in range(5, 9)]
-        sections += [section('Preliminary', 'F1'), section('Child', '3.a')]
-        self.assertIn('8 main technical submission items', ' '.join(tailored_letter(ANALYSIS, {}, sections)))
-        self.assertNotIn('it answers', ' '.join(tailored_letter(ANALYSIS, {'name': 'Rejlers'}, [])))
+    APPROVED = ['Dear Sir,', 'Thank you for the opportunity to submit our Technical Proposal for {tender_title}.',
+                'Example Engineering is a consulting firm.', 'We serve the process industries.',
+                '{validity_sentence} We look forward to your feedback.', 'Yours sincerely,']
+
+    def test_letter_keeps_the_approved_wording_and_adds_one_paragraph_on_this_tender(self):
+        sections = [section('EXECUTION METHODOLOGY', '1'), section('Project organisation chart', '2'),
+                    section('Quality plan', '3'), section('Forms', '4', handler='tender_forms', kind='form')]
+        letter = tailored_letter(ANALYSIS, {'name': 'Example Engineering'}, sections, self.APPROVED, 'NWP')
+        self.assertEqual(letter[0], 'Dear Alex Morgan,')
+        self.assertEqual(letter[1], self.APPROVED[1])
+        self.assertEqual(letter[2], 'Example Engineering is a consulting firm. We serve the process industries.')
+        self.assertEqual(letter[3], 'This proposal sets out our approach and methodology, project organisation and '
+                                    'resources and quality management, showing how we will meet the requirements of '
+                                    'NWP over a contract period of 2 years.')
+        self.assertEqual(letter[4:], self.APPROVED[4:])
+        self.assertLessEqual(len(letter), 6)   # greeting, four body lines of the template, closing
+        self.assertNotIn('submission items', ' '.join(letter))
+
+    def test_compact_form_says_the_same_in_one_line_less_and_only_when_it_fits_two_lines(self):
+        sections = [section('EXECUTION METHODOLOGY', '1'), section('Project organisation chart', '2'),
+                    section('Quality plan', '3')]
+        letter = tailored_letter(ANALYSIS, {}, sections, self.APPROVED, 'NWP', compact=True)
+        self.assertEqual(letter[3], 'This proposal sets out our approach and methodology, project organisation and '
+                                    'resources and quality management for NWP\'s 2-year contract.')
+        self.assertEqual(letter[:3] + letter[4:], tailored_letter(ANALYSIS, {}, sections, self.APPROVED, 'NWP')[:3]
+                         + tailored_letter(ANALYSIS, {}, sections, self.APPROVED, 'NWP')[4:])
+        every = [section(title, str(n)) for n, title in enumerate(
+            ['Understanding of the scope', 'Methodology', 'Organisation', 'Schedule', 'Quality', 'HSE plan',
+             'Experience'], 1)]
+        long = tailored_letter(ANALYSIS, {}, every, self.APPROVED, 'Northwind Petrochemicals Company', compact=True)
+        self.assertIn('showing how we will meet', long[3])   # still three lines: the full form is kept
+
+    def test_a_tall_letter_heading_is_recognised_from_the_addressee_and_subject(self):
+        from proposal_engine.authored import tall_heading
+
+        address = 'A Person, Contracts Lead\nExample Company W.L.L.\n' + 'Building 1, Street 2, Zone 3, ' * 3
+        self.assertTrue(tall_heading({'addressee': address, 'tender_title': 'Three-year call-off contract for '
+                                      'provision of design and drafting of as-built drawings in the complex'}))
+        self.assertFalse(tall_heading({'addressee': 'A Person\nExample Company\nperson@example.com',
+                                       'tender_title': 'Studies consultancy framework agreement'}))
+
+    def test_letter_paragraph_states_no_unconfirmed_period_and_works_without_known_items(self):
+        unsure = {**ANALYSIS, 'governing': {'duration': {'value': '3 months per year'}}}
+        letter = tailored_letter(unsure, {}, [], self.APPROVED, 'NWP')
+        self.assertEqual(letter[3], 'This proposal sets out how we will meet the requirements of NWP.')
+
+    def test_ai_letter_paragraph_is_kept_and_braces_cannot_break_the_template(self):
+        letter = tailored_letter(ANALYSIS, {}, [], self.APPROVED, 'NWP', scope='We set out our {plan} for NWP.')
+        self.assertEqual(letter[3], 'We set out our {{plan}} for NWP.')
+        self.assertEqual(letter[3].format(), 'We set out our {plan} for NWP.')
+
+    def test_without_approved_wording_the_short_letter_is_written(self):
+        letter = tailored_letter(ANALYSIS, {'name': 'Rejlers'})
+        self.assertIn('Rejlers is pleased to submit its Technical Proposal for {tender_title}.', letter)
+        self.assertIn('{validity_sentence}', letter)
+
+    def test_missing_validity_is_an_open_field_in_a_tailored_proposal(self):
+        from proposal_engine.authored import _validity_sentence
+
+        self.assertIn('[Insert offer validity period]', _validity_sentence({'_tailored': True}))
+        self.assertIn('120 days', _validity_sentence({'_tailored': True, 'validity_days': '120'}))
+        self.assertEqual(_validity_sentence({}), 'Our offer is valid for the period required by the tender.')
 
     def test_official_title_is_the_verified_tender_title(self):
         analysis = {'fields': {'title': [{'value': 'Two-year call-off for   drafting services', 'verified': True}]}}
