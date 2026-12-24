@@ -231,6 +231,11 @@ def _build_messages(question: str, context: dict, history: list,
     return user_content, messages
 
 
+def _reported_model(value) -> str:
+    """The provider's own model ID from its response, or '' when it did not send a usable one."""
+    return value.strip()[:160] if isinstance(value, str) else ''
+
+
 def answer_question(
     *,
     question: str,
@@ -284,6 +289,7 @@ def answer_question(
     cached_t = cache_written_t = 0  # CAG: prompt tokens served from the provider's cache
     gemini_cache = None             # explicit Gemini context cache: 'created', 'hit', 'refused' or 'expired'
     web_sources, web_searches = [], 0
+    reported_model = ''
     if web_search and provider != 'claude':
         raise ChatConfigurationError('Web search needs a Claude model.')
 
@@ -324,6 +330,7 @@ def answer_question(
         answer = str((result.get('message') or {}).get('content') or '').strip()
         in_t = int(result.get('prompt_eval_count') or 0)
         out_t = int(result.get('eval_count') or 0)
+        reported_model = _reported_model(result.get('model'))
     elif provider == 'openai':
         import openai
         if byok_key:
@@ -350,11 +357,13 @@ def answer_question(
             answer = ''.join(parts).strip()
             in_t, out_t = read_openai_usage(final)
             cached_t, cache_written_t = read_cache_usage(final)
+            reported_model = _reported_model(getattr(final, 'model', ''))
         else:
             resp = client.chat.completions.create(**request)
             answer = (resp.choices[0].message.content or '').strip()
             in_t, out_t = read_openai_usage(resp)
             cached_t, cache_written_t = read_cache_usage(resp)
+            reported_model = _reported_model(getattr(resp, 'model', ''))
     elif provider == 'gemini':
         from google import genai
         from google.genai import types
@@ -396,6 +405,7 @@ def answer_question(
             answer, final = generate(plain)
         in_t, out_t = read_gemini_usage(final)
         cached_t, cache_written_t = read_cache_usage(final)
+        reported_model = _reported_model(getattr(final, 'model_version', ''))
     else:
         import anthropic
         if byok_key:
@@ -435,6 +445,7 @@ def answer_question(
             resp = create(continuation)
             in_t, out_t = read_claude_usage(resp)
             cached_t, cache_written_t = read_cache_usage(resp)
+        reported_model = _reported_model(getattr(resp, 'model', ''))
         # Anthropic returns a list of content blocks; only text blocks are the answer.
         answer = ''.join(
             getattr(b, 'text', '') for b in getattr(resp, 'content', []) if getattr(b, 'type', 'text') == 'text'
@@ -447,6 +458,8 @@ def answer_question(
     cached, written = earlier_cached + cached_t, earlier_written + cache_written_t
     if cached or written:  # CAG: how much of the prompt the provider served from its cache
         usage_summary = {**usage_summary, 'cached_input_tokens': cached, 'cache_write_tokens': written}
+    if reported_model:  # the model ID the provider itself says answered (the 'model' below is the one requested)
+        usage_summary = {**usage_summary, 'provider_model': reported_model}
     if provider == 'gemini' and gemini_cache:
         usage_summary = {**usage_summary, 'gemini_cache': gemini_cache}
     return {

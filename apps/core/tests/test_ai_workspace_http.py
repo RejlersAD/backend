@@ -1001,6 +1001,82 @@ class ProjectModelsAndUsageTests(TestCase):
         self.assertEqual([(call.kwargs['provider'], call.kwargs['model']) for call in model.call_args_list],
                          [('openai', 'gpt-5'), ('claude', 'claude-opus-4-5')])
 
+    SAVED = [{'provider': 'anthropic', 'model_id': model} for model in
+             ('claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-opus-5-6')]
+
+    def models(self, path=''):
+        return self.client.get(f'/api/v1/ai-workspaces/models/{path}?project={self.project.pk}').data
+
+    def approve(self, *model_ids):
+        policy = patch('apps.enterprise.enforcement.active_policy', return_value={'allowed_chat_models': list(model_ids)})
+        policy.start()
+        self.addCleanup(policy.stop)
+
+    def test_every_saved_model_is_offered_without_an_approved_list(self):
+        self.choose(self.SAVED, default='claude-opus-5-6')
+        listed = self.models()
+        self.assertEqual([row['model_id'] for row in listed['models']],
+                         ['claude-opus-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'auto'])
+        self.assertEqual(listed['blocked_models'], [])
+
+    def test_saved_models_outside_the_approved_list_are_reported_with_the_reason(self):
+        self.choose(self.SAVED, default='claude-opus-5-6')
+        self.approve('claude-sonnet-5-5')
+        listed = self.models()
+        self.assertEqual([row['model_id'] for row in listed['models']], ['claude-sonnet-5-5'])
+        self.assertEqual([(row['model_id'], row['reason'], row['is_default']) for row in listed['blocked_models']],
+                         [('claude-sonnet-5-6', 'policy', False), ('claude-opus-5-6', 'policy', True)])
+        with patch('apps.core.ai_model_catalog.latest_chat_models', return_value=[
+                {**row, 'label': row['model_id'], 'configured': False} for row in self.SAVED]):
+            catalog = self.models('catalog/')
+        self.assertEqual([row['approved'] for row in catalog['models']], [True, False, False])
+        self.assertEqual(len(catalog['blocked_models']), 2)
+        # Choosing a blocked model is refused with the reason, never answered by another model.
+        conversation = self.client.post(f'{self.base}conversations/', {}, format='json').data['id']
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question') as model:
+            refused = self.client.post(f'{self.base}conversations/{conversation}/send/', {
+                'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-opus-5-6'}, format='json')
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn('not approved by your organization', str(refused.data['model']))
+        model.assert_not_called()
+
+    def test_saved_model_of_a_provider_that_is_off_is_reported(self):
+        self.choose([*self.SAVED, {'provider': 'openai', 'model_id': 'gpt-5.5'}])
+        with patch_chat_models([row for row in self.MODELS if row['provider'] == 'anthropic']):
+            blocked = self.models()['blocked_models']
+        self.assertEqual([(row['model_id'], row['reason']) for row in blocked], [('gpt-5.5', 'provider')])
+
+    @override_settings(RADAI_PROVIDER_COOLDOWN=True)
+    def test_busy_model_replaced_by_another_of_the_same_provider_is_reported(self):
+        from django.core.cache import cache
+        from apps.core.ai_workspace_views import _model_cooldown_key
+        self.choose(self.SAVED, default='claude-opus-5-6')
+        key = _model_cooldown_key('anthropic', 'claude-opus-5-6')
+        cache.set(key, {'reason': 'unavailable', 'until': 0}, 60)
+        self.addCleanup(cache.delete, key)
+        conversation = self.client.post(f'{self.base}conversations/', {}, format='json').data['id']
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question', side_effect=lambda **kw: {
+                'answer': 'ok', 'provider': 'claude', 'model': kw['model'], 'token_usage': {}}):
+            sent = self.client.post(f'{self.base}conversations/{conversation}/send/', {
+                'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-opus-5-6'}, format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        saved = sent.data['conversation']['messages'][-1]
+        self.assertEqual(saved['model'], 'claude-sonnet-5-5')
+        self.assertEqual(saved['token_usage']['fallback_from'][0]['model'], 'claude-opus-5-6')
+
+    def test_answer_keeps_the_model_the_provider_reports(self):
+        from types import SimpleNamespace
+        from apps.pid_checker_v2.services.radai_chat import answer_question
+        reply = SimpleNamespace(model='claude-opus-5-6', stop_reason='end_turn',
+                                content=[SimpleNamespace(type='text', text='ok')],
+                                usage=SimpleNamespace(input_tokens=3, output_tokens=1))
+        with patch('anthropic.Anthropic') as client:
+            client.return_value.messages.create.return_value = reply
+            result = answer_question(question='Hi', context={}, provider='claude', api_key='synthetic',
+                                     model='claude-opus-5-6')
+        self.assertEqual(client.return_value.messages.create.call_args.kwargs['model'], 'claude-opus-5-6')
+        self.assertEqual(result['token_usage']['provider_model'], 'claude-opus-5-6')
+
     def test_choice_is_validated_and_can_be_cleared(self):
         self.assertEqual(self.choose([{'provider': 'mistral', 'model_id': 'large'}]).status_code, 400)
         self.assertEqual(self.choose([{'provider': 'openai', 'model_id': 'gpt 5; drop'}]).status_code, 400)

@@ -170,6 +170,34 @@ def conversation_models(user, workspace=None):
                 merge_models(real, spare), restricted or policy)
     chosen.sort(key=lambda row: row['model_id'] != workspace.default_chat_model)
     return chosen + ([dict(AUTO_MODEL)] if len(chosen) > 1 else []), merge_models(chosen, spare), restricted or policy
+
+
+BLOCKED_LABELS = {'policy': 'Not approved by your organization', 'provider': 'Provider not available'}
+
+
+def blocked_project_models(user, workspace):
+    """Models saved for the project that conversation_models() leaves out, and why, so people are told
+    instead of the models just disappearing: policy (approved-model list) or provider (not set up or off)."""
+    from apps.enterprise.enforcement import filter_chat_models
+    from .ai_model_catalog import model_label
+    if workspace is None or not workspace.chat_models:
+        return []
+    ready = {row['provider'] for row in chat_models(user)}
+    blocked = []
+    for row in workspace.chat_models:
+        if not isinstance(row, dict) or not row.get('provider') or not row.get('model_id'):
+            continue
+        entry = {'provider': row['provider'], 'model_id': row['model_id']}
+        reason = '' if filter_chat_models(user, [entry])[0] else 'policy'
+        if not reason and row['provider'] not in ready:
+            reason = 'provider'
+        if reason:
+            blocked.append({**entry, 'label': model_label(row['provider'], row['model_id']),
+                            'reason': reason, 'reason_label': BLOCKED_LABELS[reason],
+                            'is_default': row['model_id'] == workspace.default_chat_model})
+    return blocked
+
+
 # Provider id in the model list -> engine name in radai_chat.answer_question.
 CHAT_ENGINES = {'anthropic': 'claude', 'openai': 'openai', 'gemini': 'gemini', 'ollama': 'ollama'}
 
@@ -331,6 +359,7 @@ class AIWorkspaceModelsView(APIView):
                          'default_model': models[0]['model_id'] if models else None,
                          'scope': 'project' if workspace else 'general',
                          'project_choice': bool(workspace and workspace.chat_models),
+                         'blocked_models': blocked_project_models(request.user, workspace),
                          'web_search': web_search_status(request.user, pool, workspace)})
 
 
@@ -347,17 +376,23 @@ class AIChatModelCatalogView(APIView):
 
     def get(self, request):
         from .ai_model_catalog import latest_chat_models, provider_status
+        from apps.enterprise.enforcement import filter_chat_models
         real = [row for row in chat_models(request.user) if row['provider'] != 'auto']
-        keys = {}
+        keys, workspace = {}, None
         if request.query_params.get('project'):  # a project with its own key lists what that key can use
-            keys = workspace_keys(workspace_for(request.user, whole_number(request.query_params['project'], 'project'))[0])
+            workspace = workspace_for(request.user, whole_number(request.query_params['project'], 'project'))[0]
+            keys = workspace_keys(workspace)
         catalog = latest_chat_models(real, keys)
+        # The organization's approved-model list still decides what chat may use: say so on each row.
+        approved = {(row['provider'], row['model_id']) for row in filter_chat_models(request.user, catalog)[0]}
+        catalog = [{**row, 'approved': (row['provider'], row['model_id']) in approved} for row in catalog]
         try:
             from apps.ai_budget.permissions import is_platform_admin
             can_manage = is_platform_admin(request.user)
         except Exception:  # noqa: BLE001 - optional app
             can_manage = bool(request.user.is_superuser)
-        return Response({'models': catalog, 'providers': provider_status(catalog, keys), 'can_manage_keys': can_manage})
+        return Response({'models': catalog, 'providers': provider_status(catalog, keys), 'can_manage_keys': can_manage,
+                         'blocked_models': blocked_project_models(request.user, workspace)})
 
 
 class AIWorkspaceUsageView(APIView):
@@ -1460,7 +1495,10 @@ def send_conversation(request, row, workspace=None, on_delta=None):
         selected_model = str(request.data.get('model') or (models[0]['model_id'] if models else ''))
         selected_provider = request.data.get('provider') or (models[0]['provider'] if models else '')
         if not any(row['provider'] == selected_provider and row['model_id'] == selected_model for row in models):
-            raise ValidationError({'model': 'Choose an available chat model.'})
+            blocked = next((item for item in blocked_project_models(request.user, workspace)
+                            if (item['provider'], item['model_id']) == (selected_provider, selected_model)), None)
+            raise ValidationError({'model': f"{selected_model} can't be used: {blocked['reason_label'].lower()}. Choose another model."
+                                   if blocked else 'Choose an available chat model.'})
         if selected_provider in ('auto', 'free') and str(request.data.get('web_search', '')).lower() in ('1', 'true', 'yes', 'on'):
             # Web search runs on Claude only: use the first Claude model ("auto"/"free" is not a Claude model name).
             selected_provider = 'anthropic'
@@ -1592,7 +1630,8 @@ def send_conversation(request, row, workspace=None, on_delta=None):
             skipped = []  # providers that could not answer before the one that did
             chosen_state = (provider_cooldown(selected_provider) or model_cooldown(selected_provider, selected_model)
                             if selected_provider not in ('auto', 'free') else None)
-            if chosen_state and candidates and candidates[0].get('provider') != selected_provider:
+            if chosen_state and candidates and (candidates[0].get('provider'), candidates[0].get('model_id')) != (
+                    selected_provider, selected_model):
                 # The chosen model is known to be unavailable: say so on the answer instead of switching silently.
                 skipped.append({'provider': selected_provider, 'model': selected_model, 'reason': chosen_state['reason'],
                                 'skipped': True})
