@@ -1,8 +1,16 @@
 """Does the proposal really respond to a tender requirement? (RADAI_PROPOSAL_RULES §14)
 
-A requirement is answered only by a sentence (a bullet with its lead, a table row, or an enclosed
-document's name) that takes up what the requirement asks for: the terms of its obligation, not a
-few words it shares with a heading. Everything else needs checking by a person.
+Three outcomes, judged on the substance of one response unit (a sentence, a bullet with its lead,
+a table row, or an enclosed document's name):
+
+- answered: the unit takes up what the requirement asks for (the terms of its obligation, every
+  duty of a requirement that states several), its limits are compatible, and it says how the
+  requirement is met: the approach, the responsible role, the output, the timing or the arrangement
+  its type needs. A restatement of the requirement is not an answer.
+- partial: the unit takes up the subject only in part, only restates it, or states other limits.
+- needs_checking: nothing in the proposal takes up the requirement.
+
+Answer IDs stored on blocks and claims made by an AI writer are never evidence on their own.
 
 Framework independent: plain strings in, plain dictionaries out.
 """
@@ -10,7 +18,7 @@ import math
 import re
 from collections import Counter
 
-ANSWERED, NEEDS_CHECKING = 'answered', 'needs_checking'
+ANSWERED, PARTIAL, NEEDS_CHECKING = 'answered', 'partial', 'needs_checking'
 
 # Words that carry no subject: parties, modal and generic verbs, document words, fillers.
 STOP = set('''
@@ -116,6 +124,75 @@ def responds(requirement_text, response_text, extra_stop=()):
             and compatible_constraints(requirement_text, response_text))
 
 
+# What an answer must add beyond the requirement's own words, by requirement type (method_match):
+# how, who, output, when or the arrangement. Generic English, no tender words.
+SUBSTANCE = {
+    'activity': re.compile(r'\b(?:by|using|through|against|based\s+on|agree\w*|record\w*|check\w*|review\w*|verif\w*|'
+                           r'workshops?|method\w*|approach|steps?|outputs?|registers?|inputs?|responsible|lead|'
+                           r'before|after|each|every)\b', re.I),
+    'deliverable': re.compile(r'\b(?:outputs?|check\w*|review\w*|approv\w*|verif\w*|formats?|native|pdf|revision|'
+                              r'transmittals?|registers?|records?|before|after|each|every)\b', re.I),
+    'reporting': re.compile(r'\b(?:daily|weekly|monthly|quarterly|each|every|kick-?off|meetings?|minutes|agenda|'
+                            r'covers?|progress|look-ahead|actions?|start|end|close-?out)\b', re.I),
+    'personnel': re.compile(r'\b(?:manager|lead|leader|engineers?|specialists?|designers?|coordinator|responsible|'
+                            r'qualified|qualifications?|experience|assigned|nominated|cvs?|team)\b', re.I),
+    'hse': re.compile(r'\b(?:permits?|site\s+rules|induction|ppe|escort|risk\s+assessments?|briefings?|toolbox|'
+                      r'plan|procedures?|training|supervis\w*|arrangements?)\b', re.I),
+    'quality': re.compile(r'\b(?:check\w*|review\w*|verif\w*|approv\w*|audit\w*|records?|checklists?|plan|'
+                          r'independent|lead|engineers?|before|signed)\b', re.I),
+    'document_control': re.compile(r'\b(?:numbered|numbering|revision|registers?|transmittals?|edms|procedure|'
+                                   r'controlled|index|formats?|native|pdf|issu\w*|each|every|review\w*)\b', re.I),
+}
+NEW_WORDS = 2   # an answer adds at least this many subject words of its own
+
+
+def has_substance(requirement_text, response_text, kind=None, extra_stop=()):
+    """True when the response says how the requirement is met, not only what it asks for."""
+    text = str(response_text or '')
+    if text.startswith(ENCLOSED):
+        return True   # the enclosed document is the answer to a request for it
+    if kind is None:
+        from .method_match import requirement_type
+        kind = requirement_type(requirement_text)
+    pattern = SUBSTANCE.get(kind)
+    if pattern is None:
+        return True   # a schedule or administrative rule: a clear commitment is the whole answer
+    own = unit_stems(requirement_text)
+    stop = STOP | {w.casefold() for w in extra_stop}
+    added = {stem(w) for w in WORD.findall(text) if w.casefold() not in stop and len(w) > 2} - own
+    if len(added) < NEW_WORDS:
+        return False
+    return any(stem(match.group(0).split()[0]) not in own for match in pattern.finditer(text))
+
+
+_DUTY_SPLIT = re.compile(r';\s+|\.\s+(?=[A-Z])|,?\s+and\s+(?=(?:shall|must|will|to)\b)|:\s+(?=\S)')
+
+
+def duties(requirement_text, extra_stop=()):
+    """[terms] of each duty a requirement states, when it states more than one (each needs an answer)."""
+    parts = [part for part in _DUTY_SPLIT.split(' '.join(str(requirement_text or '').split())) if part.strip()]
+    if len(parts) < 2:
+        return []
+    out = [found for part in parts if len(found := terms(part, extra_stop)) >= MIN_TERMS]
+    return out if len(out) > 1 else []
+
+
+def assess(requirement_text, response_text, extra_stop=(), kind=None):
+    """ANSWERED, PARTIAL or None for one response unit (see the module docstring)."""
+    wanted = terms(requirement_text, extra_stop)
+    if len(wanted) < MIN_TERMS or not is_response(response_text):
+        return None
+    have = unit_stems(response_text)
+    hits = len(set(wanted) & have)
+    if hits < max(2, math.ceil(needed(len(wanted)) / 2)):
+        return None
+    if hits < needed(len(wanted)) or not compatible_constraints(requirement_text, response_text):
+        return PARTIAL
+    if any(len(set(part) & have) < needed(len(part)) for part in duties(requirement_text, extra_stop)):
+        return PARTIAL   # a requirement with several duties: every one must be taken up
+    return ANSWERED if has_substance(requirement_text, response_text, kind, extra_stop) else PARTIAL
+
+
 def sentences(text):
     return [part.strip() for part in re.split(r'(?<=[.;:!?])\s+(?=[A-Z(\[])', str(text or '')) if part.strip()]
 
@@ -166,8 +243,41 @@ def check_responses(requirements, section_units, extra_stop=()):
                             key=lambda n: (-hits[n], n))
         required = _constraints(text)
         found = [n for n in candidates if _compatible(required, units[n][2])]
-        sections = list(dict.fromkeys(units[n][0] for n in found))
-        out[row['id']] = {'status': ANSWERED if sections else NEEDS_CHECKING, 'sections': sections,
-                          'response': units[found[0]][1][:300] if found else '', 'terms': wanted,
-                          'constraint_review': bool(candidates and not found)}
+        kind = row.get('response_type')
+        verdicts = {n: assess(text, units[n][1], extra_stop, kind) for n in found}
+        answered = [n for n in found if verdicts[n] == ANSWERED]
+        nearest = sorted((n for n, count in hits.items() if len(wanted) >= MIN_TERMS
+                          and count >= max(2, math.ceil(need / 2))), key=lambda n: (-hits[n], n))[:20]
+        if not answered and duties(text, extra_stop):
+            # Several duties: each may be answered in its own sentence of the same section.
+            answered = _answered_across(text, list(dict.fromkeys(found + nearest)), units, extra_stop, kind)
+        partial = [n for n in found if n not in answered] if not answered else []
+        if not answered and not partial:
+            # Part of the subject taken up somewhere: worth a person's look, never an answer.
+            # A unit whose limits conflict ("DWG" for "PDF", "will not") is not a partial answer: it
+            # goes to the constraint review.
+            partial = [n for n in nearest if _compatible(required, units[n][2])
+                       and assess(text, units[n][1], extra_stop, kind) == PARTIAL][:3]
+        chosen = answered or partial
+        sections = list(dict.fromkeys(units[n][0] for n in chosen))
+        out[row['id']] = {'status': ANSWERED if answered else PARTIAL if partial else NEEDS_CHECKING,
+                          'sections': sections, 'response': units[chosen[0]][1][:300] if chosen else '',
+                          'terms': wanted, 'constraint_review': bool(candidates and not found)}
     return out
+
+
+def _answered_across(text, found, units, extra_stop, kind):
+    """The units of one section that together answer every duty of a requirement stating several."""
+    parts = duties(text, extra_stop)
+    for section in dict.fromkeys(units[n][0] for n in found):
+        mine = [n for n, unit in enumerate(units) if unit[0] == section and is_response(unit[1])]
+        chosen = []
+        for part in parts:
+            unit = next((n for n in mine if len(set(part) & unit_stems(units[n][1])) >= needed(len(part))
+                         and has_substance(text, units[n][1], kind, extra_stop)), None)
+            if unit is None:
+                break
+            chosen.append(unit)
+        else:
+            return list(dict.fromkeys(chosen))
+    return []

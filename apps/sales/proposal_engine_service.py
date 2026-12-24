@@ -1613,9 +1613,11 @@ REFERENCE_DIR = Path(__file__).resolve().parents[2] / 'private' / 'proposal-refe
 
 
 def _reference_texts(quote):
-    """The originality references (RADAI_PROPOSAL_RULES §12, §14): the approved sample and old
-    proposals kept privately on the server (never committed, never a source), and the latest
-    version of every other proposal in RADAI. Comparison only."""
+    """The originality references (RADAI_PROPOSAL_RULES §12, §14): the approved sample and real old
+    Rejlers proposals kept privately on the server (never committed, never a source). Comparison only.
+    Proposals RADAI generated itself are not references: they share the company's own method wording
+    by design, so comparing with them reports the method, not copied text (generic wording is found by
+    the language check instead)."""
     from proposal_engine.readers import file_text
 
     references = []
@@ -1629,16 +1631,6 @@ def _reference_texts(quote):
             except Exception:   # an unreadable reference is skipped, never fatal to a build
                 continue
         references.append((path.stem, cache.read_text(encoding='utf-8')))
-    latest = {}
-    for row in QuoteTechnicalProposalVersion.objects.exclude(quote=quote).order_by('quote_id', '-version').only(
-            'quote_id', 'version', 'content'):
-        latest.setdefault(row.quote_id, row)
-    from proposal_engine.rules_check import block_texts
-
-    for row in latest.values():
-        text = '\n'.join(t for s in (row.content or {}).get('sections') or [] for b in s.get('blocks') or []
-                         for t in block_texts(b))
-        references.append((f"old proposal {(row.content or {}).get('title') or row.quote_id}", text))
     return references
 
 
@@ -1679,9 +1671,13 @@ def _rules_check(quote, content, pdf_path, docx_path=None):
                           + [str(value or '') for value in facts.values()]
                           + [str(content.get('opportunity_title') or '')]
                           + [f"{p.get('code') or ''} {p.get('title') or ''}" for p in packages if isinstance(p, dict)])
+        from .tailored_authoring import METHODS
+
+        method_text = ' '.join(path.read_text(encoding='utf-8') for path in sorted(METHODS.glob('*.json')))
         result = rules_check.run(content, cfg, pdf_path, docx_path=docx_path, page_map=page_map, template_fonts=fonts, margins_pt=margins,
                                  references=_reference_texts(quote), tender_text=tender,
-                                 other_clients=other_client_names(facts, cfg), findings=content.get('build_findings') or [])
+                                 other_clients=other_client_names(facts, cfg), findings=content.get('build_findings') or [],
+                                 method_text=method_text, client=facts.get('client') or '')
     except Exception as error:   # the check never stops a draft; its failure is shown
         logger.exception('Rules check failed')
         result = {'label': rules_check.LABEL, 'passed': False,

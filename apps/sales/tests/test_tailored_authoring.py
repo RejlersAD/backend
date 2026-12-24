@@ -202,13 +202,14 @@ class SectionWritingTests(SimpleTestCase):
             {'text': 'The CONTRACTOR shall submit the checked drawings for review.', 'answers': ['R3']},
             {'text': 'NWP shall provide access to the operating plant.', 'answers': ['R4']},
         ]}}
-        rows, answers = tender_method_rows({'client': 'NWP', 'packages': [package]})
-        body = ' '.join(str(cell) for row in rows for cell in row)
+        rows, _ = tender_method_rows(method_for(ANALYSIS), {'client': 'NWP', 'packages': [package]})
+        listed = [activity for _, groups, alone in rows for activity in [*[a for g in groups for a in g[2]], *alone]]
+        body = str(listed)
         self.assertIn('Electrical upgrade', body)
         self.assertIn('Survey the existing switchboards', body)
         self.assertIn('Update the single-line diagrams', body)
         self.assertNotIn('provide access', body)
-        self.assertEqual(set(answers), {'R1', 'R2', 'R3'})
+        self.assertEqual({ref for _, _, refs in listed for ref in refs}, {'R1', 'R2', 'R3'})
 
     def test_deliverable_register_preserves_format_timing_and_issue_revision(self):
         from apps.sales.tailored_authoring import package_deliverables
@@ -239,10 +240,12 @@ class SectionWritingTests(SimpleTestCase):
         self.assertIn('Predecessor / start trigger', schedule['columns'])
         self.assertIn('Previous stage output:', str(schedule['rows'][1]))
         quality = quality_blocks(method, values)
-        checks = next(block for block in quality if block.get('columns', [None])[0] == 'Tender deliverable')
-        self.assertIn('As-built drawings', str(checks['rows']))
+        # One row per kind of the tender's deliverables, with the check and its evidence; the
+        # deliverables themselves are answered in the deliverables register, not here.
+        checks = next(block for block in quality if block.get('columns', [None])[0] == 'Kind of deliverable')
+        self.assertIn('(1 tender deliverable)', str(checks['rows']))
         self.assertIn('Check print', str(checks['rows']))
-        self.assertEqual(checks['answers'], ['D1'])
+        self.assertNotIn('answers', checks)
 
     def test_repeated_work_preserves_citations_and_distinct_dimensions(self):
         from apps.sales.tailored_authoring import package_scope_blocks
@@ -253,61 +256,113 @@ class SectionWritingTests(SimpleTestCase):
         self.assertEqual(block['items'], ['Verify 1.5 mm clearances', 'Verify 15 mm clearances'])
         self.assertEqual(block['answers'], ['first', 'second', 'third'])
 
-    def test_transfer_milestone_requires_same_source_and_clause(self):
-        from apps.sales.tailored_authoring import _scope_responses
+    # Scope duties become Rejlers' actions by general rules (proposal_engine.method_match.duty_action):
+    # the tender's own limits stay, and anything conditional, amended, contradictory or unclear stays
+    # with a person on the review screen.
 
-        transfer = dict(id='files', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                        source_id=2, page=4, clause_location='3.1',
-                        requirement_text='After final drawing approval, the document and drawing files shall be '
-                                         'transferred to NWP using the approved media specified by NWP.')
-        record = dict(transfer, id='record', requirement_text='All schedules and indexes shall then be updated '
-                                                             'to record completion of this milestone.')
-        self.assertIn('transfer_record', _scope_responses([transfer, record], 'NWP'))
-        for change in (dict(page=5), dict(source_id=3), dict(clause_location='3.2'), dict(superseded_by=['new'])):
-            self.assertNotIn('transfer_record', _scope_responses([dict(transfer, **change), record], 'NWP'))
+    def duty(self, identifier, text, **extra):
+        return {**dict(id=identifier, candidate_outcome='validated', source_role='scope', applicability='mandatory',
+                       requirement_text=text), **extra}
 
-    def test_review_preserves_revision_recipient_and_conditional_record_access(self):
-        from apps.sales.tailored_authoring import _scope_responses
+    def duties(self, rows, client='NWP'):
+        from apps.sales.tailored_authoring import scope_duties
 
-        issue = dict(id='issue', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                     requirement_text='Documents and drawings issued at Revision C for final NWP approval must '
-                                      'be submitted to NWP for review and approval.')
-        records = dict(issue, id='records', applicability='conditional', requirement_text=(
-            'Complete quality records, review checklists, revision history and verification reports '
-            'must be maintained and made available for NWP review on request.'))
-        responses = _scope_responses([issue, records], 'NWP')
-        self.assertIn('revision C', responses['issue_review']['text'])
-        self.assertIn('on request', responses['qa_access']['text'])
-        self.assertFalse(_scope_responses([issue, records], 'Another'))
+        values = {'client': client, 'packages': [], 'requirements': rows}
+        return [(text, ids) for group in scope_duties({}, values).values() for text, ids, _ in group['items']]
 
-    def test_access_notice_is_bound_to_recipient_duration_and_purpose(self):
-        from apps.sales.tailored_authoring import _scope_responses, check_responses
+    def test_duties_keep_their_trigger_recipient_and_limits(self):
+        transfer = self.duty('files', 'After final drawing approval, the document and drawing files shall be '
+                                      'transferred to NWP using the approved media specified by NWP.')
+        issue = self.duty('issue', 'Documents and drawings issued at Revision C for final NWP approval must be '
+                                   'submitted to NWP for review and approval.')
+        notice = self.duty('access', 'The supplier must notify NWP at least 4 working days in advance of lifting '
+                                     'equipment required for inspections.')
+        found = dict((ids[0], text) for text, ids in self.duties([transfer, issue, notice]))
+        self.assertIn('after final drawing approval', found['files'].lower())
+        self.assertIn('approved media specified by NWP', found['files'])
+        self.assertIn('Revision C', found['issue'])
+        self.assertIn('are submitted to NWP', found['issue'])     # the subject's number is kept
+        self.assertIn('at least 4 working days', found['access'])
+        self.assertIn('lifting equipment', found['access'])
 
-        row = dict(id='access', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                   requirement_text='The supplier must notify NWP at least 4 working days in advance of '
-                                    'lifting equipment required for inspections.')
-        self.assertFalse(_scope_responses([row], 'Other'))
-        self.assertFalse(_scope_responses([dict(row, amended_by_authority=['reply'])], 'NWP'))
-        block = _scope_responses([row], 'NWP')['advance_access']
-        self.assertIn('at least 4 working days', block['text'])
-        self.assertIn('lifting equipment', block['text'])
+    def test_conditional_amended_superseded_and_client_duties_stay_with_a_person(self):
+        row = self.duty('files', 'After final drawing approval, the document and drawing files shall be '
+                                 'transferred to NWP using the approved media specified by NWP.')
+        for change in (dict(applicability='conditional'), dict(applicability='optional'),
+                       dict(amended_by_authority=['reply']), dict(superseded_by=['new']),
+                       dict(client_responsibility=True)):
+            self.assertEqual(self.duties([dict(row, **change)]), [], change)
+        recovery = self.duty('progress', 'If schedule delay occurs, daily reports must be submitted until the '
+                                         'project returns to schedule or a revised schedule is agreed.')
+        self.assertEqual(self.duties([recovery]), [])            # the trigger is never rewritten away
+        mixed = self.duty('p', 'Weekly reports must include progress and performance monitoring. '
+                               'Daily reports may use a simplified format.')
+        (text, ids), = self.duties([mixed])
+        self.assertIn('weekly reports include progress', text)
+        self.assertNotIn('simplified', text)                     # the optional sentence stays with a person
+        self.assertEqual(ids, ['p'])
+
+    def test_contradictory_or_unclear_numbers_are_never_promised(self):
+        versions = [self.duty(str(year), f'CAD files must be saved in a licensed version of DesignCAD {year} '
+                                         f'or later.') for year in (2022, 2024)]
+        self.assertIn('DesignCAD 2022 or later', self.duties(versions[:1])[0][0])
+        self.assertEqual(self.duties(versions), [])
+        reports = [self.duty(key, f'{frequency} reports must cover monitoring of performance and progress.')
+                   for key, frequency in (('a', 'Quarterly'), ('b', 'Weekly'))]
+        self.assertEqual(self.duties(reports[:1]), [('Ensure that quarterly reports cover monitoring of performance '
+                                                     'and progress', ['a'])])
+        self.assertEqual(self.duties(reports), [])
+        start = self.duty('start', 'Selected staff must report for duty within five (5) working days after interview '
+                                   'results are confirmed.')
+        self.assertIn('selected staff report for duty within five (5) working days', self.duties([start])[0][0])
+        self.assertEqual(self.duties([dict(start, requirement_text=start['requirement_text'].replace('(5)', '(7)'))]),
+                         [])
+
+    def test_a_duty_catalogued_twice_is_written_once_with_both_ids(self):
+        full = self.duty('a', 'The supplier shall submit all native files of the reports, calculation files and model '
+                              'files, etc. produced under this contract.')
+        short = self.duty('b', 'The supplier shall submit all native files of the reports, calculation files and model '
+                               'files, etc.')
+        (text, ids), = self.duties([full, short])
+        self.assertIn('produced under this contract', text)
+        self.assertEqual(sorted(ids), ['a', 'b'])
+
+    def test_a_method_sentence_leading_duties_is_printed_once_across_items(self):
+        from apps.sales.tailored_authoring import _point_to_earlier
+
+        state = {'titles': {'1': 'Understanding', '6': 'Methodology'}}
+        rule = 'Native files of the models and calculations are issued with each report for client review.'
+        duty = 'Submit all native files of the reports, calculation files and model files'
+        _point_to_earlier([{'type': 'bullets', 'text': 'Rejlers will:', 'items': [duty]}], state, '1')
+        later = _point_to_earlier([{'type': 'bullets', 'text': f'{rule} Rejlers will:', 'items': [duty]}], state, '6')
+        self.assertEqual(later[0]['text'], rule)                 # the method sentence stays
+        self.assertIn('see item 1', texts(later[1:]).lower())    # the duty points to where it is answered
+        review = _point_to_earlier([{'type': 'bullets', 'text': '', 'items': [rule, 'Comment sheets are logged and '
+                                                                              'tracked until every comment is closed.']}],
+                                   state, '7')
+        self.assertEqual(review[0]['items'], ['Comment sheets are logged and tracked until every comment is closed.'])
+
+    def test_a_duty_response_is_checked_against_the_tender_limits(self):
+        from apps.sales.tailored_authoring import check_responses
+
+        row = self.duty('access', 'The supplier must notify NWP at least 4 working days in advance of lifting '
+                                  'equipment required for inspections.')
+        (text, _), = self.duties([row])
+        block = {'type': 'bullets', 'text': 'Rejlers will:', 'items': [text]}
         draft = {'access': {'blocks': [block]}}
-        self.assertEqual(check_responses([row], draft, {}, client='NWP')['access']['sections'], ['access'])
-        block['text'] = block['text'].replace('4 working days', '2 working days')
-        self.assertTrue(check_responses([row], draft, {}, client='NWP')['access']['constraint_review'])
-
-    def test_recovery_reporting_keeps_trigger_and_stop_conditions(self):
-        from apps.sales.tailored_authoring import _scope_responses
-
-        row = dict(id='progress', candidate_outcome='validated', source_role='scope', applicability='conditional',
-                   requirement_text='If schedule delay occurs, daily reports must be submitted until the '
-                                    'project returns to schedule or a revised schedule is agreed.')
-        response = _scope_responses([row])['recovery']['text']
-        self.assertIn('If the programme slips', response)
-        self.assertIn('daily recovery reports', response)
-        self.assertIn('back on schedule or a revised programme is agreed', response)
-        self.assertFalse(_scope_responses([dict(row, applicability='optional')]))
-        self.assertFalse(_scope_responses([dict(row, requirement_text='If instructed, staff must attend training.')]))
+        found = check_responses([row], draft, {}, client='NWP')['access']
+        self.assertEqual(found['sections'], ['access'])
+        self.assertNotEqual(found['status'], 'answered')          # a restatement: partly addressed, for review
+        block['items'] = [text.replace('4 working days', '2 working days')]
+        found = check_responses([row], draft, {}, client='NWP')['access']
+        self.assertTrue(found['constraint_review'])
+        self.assertEqual(found['sections'], [])
+        clouds = self.duty('r', 'Revision clouds must remain during review and be removed at final issue.')
+        (text, _), = self.duties([clouds])
+        self.assertIn('remain during review and are removed at final issue', text)
+        changed = {'plan': {'blocks': [{'type': 'paragraph',
+                                        'text': 'Revision clouds will remain during review and at final issue.'}]}}
+        self.assertNotEqual(check_responses([clouds], changed, {})['r']['status'], 'answered')
 
     def test_discipline_approval_overrides_method_and_revision_specific_formats_are_retained(self):
         from apps.sales.tailored_authoring import document_control_blocks, quality_blocks, resources_blocks
@@ -325,73 +380,9 @@ class SectionWritingTests(SimpleTestCase):
         self.assertNotIn('lead engineer approval', review)
         self.assertNotIn('{drawing_approver}', review)
         issue = next(b for b in document_control_blocks(method, values) if b.get('answers') == ['1'])
-        self.assertIn('revision C', issue['text'])
-        self.assertIn('PDF', issue['text'])
+        self.assertIn('revision C', str(issue['items']))
+        self.assertIn('PDF', str(issue['items']))
         self.assertEqual(tender_values(ANALYSIS, FACTS)['drawing_approver'], 'lead engineer')
-
-    def test_personnel_timing_is_bound_to_the_trigger_and_consistent_numbers(self):
-        from apps.sales.tailored_authoring import _scope_responses, check_responses
-
-        row = dict(id='start', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                   requirement_text='Selected staff must report for duty within five (5) working days '
-                                    'after interview results are confirmed.')
-        block = _scope_responses([row])['start']
-        self.assertIn('5 working days', block['text'])
-        self.assertIn('interview results', block['text'])
-        draft = {'team': {'blocks': [block]}}
-        self.assertEqual(check_responses([row], draft, {})['start']['sections'], ['team'])
-        block['text'] = block['text'].replace('working', 'calendar')
-        self.assertFalse(check_responses([row], draft, {})['start']['sections'])
-        for change in ({'applicability': 'conditional'}, {'client_responsibility': True},
-                       {'requirement_text': row['requirement_text'].replace('(5)', '(7)')}):
-            self.assertFalse(_scope_responses([{**row, **change}]))
-
-    def test_handover_uses_named_recipient_and_keeps_conflicting_versions_open(self):
-        from apps.sales.tailored_authoring import _scope_responses
-
-        row = dict(id='transfer', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                   requirement_text='After final drawing approval, document and drawing files must be transferred '
-                                    'to Northwind using approved media specified by Northwind.')
-        self.assertFalse(_scope_responses([row], 'Other client'))
-        duties = _scope_responses([row], 'Northwind')
-        self.assertIn('After final drawing approval', duties['transfer']['text'])
-        versions = [dict(row, id=str(year), requirement_text=f'CAD files must be saved in a licensed version of '
-                         f'DesignCAD {year} or later.') for year in (2022, 2024)]
-        self.assertIn('DesignCAD 2022 or later', _scope_responses(versions[:1])['cad_version']['text'])
-        self.assertFalse(_scope_responses(versions))
-
-    def test_scope_matches_require_both_sentences_and_preserve_constraints(self):
-        from apps.sales.tailored_authoring import _scope_responses, check_responses
-
-        row = dict(id='r', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                   requirement_text='Revision clouds must remain during review and be removed at final issue.')
-        report = dict(row, id='p', requirement_text='Weekly reports must include progress and performance '
-                      'monitoring. Daily reports may use a simplified format.')
-        rows = [row, report]
-        blocks = _scope_responses(rows)
-        draft = {'plan': {'blocks': list(blocks.values())}}
-        matches = check_responses(rows, draft, {})
-        self.assertEqual(matches['r']['sections'], ['plan'])
-        self.assertEqual(matches['p']['sections'], ['plan'])
-        blocks['revision']['text'] = 'Revision clouds will remain during review and at final issue.'
-        blocks['reporting']['text'] = blocks['reporting']['text'].replace('Weekly', 'Monthly')
-        self.assertTrue(all(not m['sections'] for m in check_responses(rows, draft, {}).values()))
-        deadline = dict(report, requirement_text=report['requirement_text'] + ' Submit within 2 days.')
-        draft['plan']['blocks'] = list(_scope_responses([deadline]).values())
-        self.assertTrue(check_responses([deadline], draft, {})['p']['constraint_review'])
-
-    def test_reporting_uses_scope_frequency_and_does_not_choose_between_competing_duties(self):
-        from apps.sales.tailored_authoring import _scope_responses
-
-        row = dict(id='a', candidate_outcome='validated', source_role='scope', applicability='mandatory',
-                   requirement_text='Quarterly reports must cover monitoring of performance and progress.')
-        response = _scope_responses([row])['reporting']
-        self.assertIn('Quarterly', response['text'])
-        self.assertEqual(response['answers'], ['a'])
-        self.assertFalse(_scope_responses([dict(row, applicability='optional')]))
-        self.assertFalse(_scope_responses([dict(row, amended_by_authority=['Clarification'])]))
-        other = dict(row, id='b', requirement_text=row['requirement_text'].replace('Quarterly', 'Weekly'))
-        self.assertFalse(_scope_responses([row, other]))
 
     def test_clarification_links_require_all_current_decision_text(self):
         from apps.sales.tailored_authoring import check_responses, clarification_controls
