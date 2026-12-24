@@ -1098,6 +1098,8 @@ def run_build_job(job_id):
         review = _attach_for_review(quote, actor, job, deliverable)
         if review:
             content['build_findings'].append(review)
+        if (job.summary or {}).get('mode') != EDIT_MODE:
+            _push_planning_draft(quote, actor, content)
         scope = content.pop('_tender_scope', None)
         version = _record_version(quote, actor, job, content, scope=scope)
     except AIProviderUnavailable as error:
@@ -1862,6 +1864,7 @@ def _generate(quote, actor, job, report, selection):
             provenance['tender_title'] = {'value': facts['tender_title'],
                                           'source': title.get('source') or 'Tender documents (verified tender analysis title)',
                                           'location': title.get('location') or ''}
+        _governing_duration(tailored_analysis, facts, provenance)
     if (correction or {}).get('display_reference'):
         # The bid team's printed bid number (cover, letters, headers, file names); the RADAI
         # opportunity code stays the internal identifier.
@@ -2414,6 +2417,7 @@ def _generate(quote, actor, job, report, selection):
                        'author_mode': 'ai' if ai_context is not None else cfg['author'].get('mode', 'ai'),
                        'ai_usage': ai_usage,
                        **({'letter_scope': letter_scope_text} if letter_scope_text else {}),
+                       **({'planning_draft': _planning_draft(tailored_analysis, facts)} if tailored else {}),
                        **({'ai_writer': {'parts': ai_parts, 'failed_parts': ai_failed, 'no_ai_sections': ai_fallback,
                                          'stopped': stop.message if stop.tripped else ''}}
                           if ai_context is not None else {}),
@@ -2523,6 +2527,69 @@ def _tailored_render_setup(quote, cfg, facts, content):
     facts.update(tailored_facts(quote, analysis, facts))
     facts['_tailored'] = True
     return cfg
+
+
+def _governing_duration(analysis, facts, provenance):
+    """The contract period the tender analysis confirmed ("3 Years Contract for ..."), with its file and
+    page, when the completion-period wording found none. A recorded conflict is kept for the reviewer."""
+    from proposal_engine.quality import duration_months
+
+    period = provenance.get('completion_period') or {}
+    governing = (analysis.get('governing') or {}).get('duration') or {}
+    if (period.get('value') or period.get('conflict') or 'duration' in (analysis.get('needs_confirmation') or [])
+            or not duration_months(governing.get('value'))):
+        return
+    facts['completion_period'] = governing['value']
+    provenance['completion_period'] = {
+        **period, 'value': governing['value'], 'source': governing.get('source') or 'Tender documents',
+        'location': f"page {governing['page']}" if governing.get('page') else '',
+        'authority': 'Tender analysis (governing duration)', 'excerpt': str(governing.get('excerpt') or '')[:300]}
+
+
+def _planning_draft(analysis, facts):
+    """The work schedule for Planning, from the same method and tender values as the Schedule section."""
+    from .tailored_authoring import method_for, planning_draft, tender_values
+
+    return planning_draft(method_for(analysis), tender_values(analysis, facts), analysis)
+
+
+PLANNING_DRAFT_SKIPPED = {
+    'not_connected': 'no Planning project is connected to this opportunity',
+    'not_permitted': 'your access does not allow changes to the connected Planning project',
+    'connection_conflict': 'the Planning connection needs review (the opportunity client changed)',
+    'planner_schedule': 'a planner has already started the schedule there; it is not changed',
+    'removed_in_planning': 'a planner removed this same draft in Planning',
+    'failed': 'the draft could not be saved; try generating again',
+}
+
+
+def _push_planning_draft(quote, actor, content):
+    """Put the proposal schedule into the connected Planning project; a failure never fails the build."""
+    from .planning_setup import push_proposal_schedule
+    from .technical_proposal_authoring import finding
+
+    meta = content.get('build_meta') or {}
+    if not meta.get('planning_draft'):
+        return
+    try:
+        result = push_proposal_schedule(quote, actor, meta['planning_draft'], proposal_version=content.get('revision'))
+    except Exception:
+        logger.exception('Planning draft for quote %s was not pushed', quote.pk)
+        result = {'status': 'skipped', 'reason': 'failed'}
+    meta['planning_draft_result'] = result
+    status = result['status']
+    if status == 'created':
+        content['build_findings'].append(finding('INFO', 'PLANNING_DRAFT_CREATED', (
+            f"Draft schedule version {result['schedule_version']} created in the connected Planning project from "
+            f"this proposal's work schedule, for the planner to review.")))
+    elif status == 'saved_not_calculated':
+        content['build_findings'].append(finding('WARN', 'PLANNING_DRAFT_NOT_CALCULATED', (
+            f"Draft schedule saved in Planning but not calculated: no duration for "
+            f"{', '.join(result['missing_durations'])}.")))
+    elif status == 'skipped' and result.get('reason') in PLANNING_DRAFT_SKIPPED:
+        if result['reason'] != 'not_connected':   # the build already warns when nothing is connected
+            content['build_findings'].append(finding('WARN', 'PLANNING_DRAFT_SKIPPED', (
+                f"Planning schedule not updated: {PLANNING_DRAFT_SKIPPED[result['reason']]}.")))
 
 
 def _tailored_letter_texts(cfg, analysis, approved, client, scope=None):
