@@ -85,6 +85,39 @@ class BatchingTests(SimpleTestCase):
         self.assertEqual(findings, [])
 
 
+class LetterParagraphTests(SimpleTestCase):
+    DRAFT = 'This proposal sets out how we will meet the requirements of Acme.'
+    ITEMS = [{'key': 'a', 'title': 'Execution methodology', 'kind': 'authored'},
+             {'key': 'letter', 'title': 'Covering Letter', 'kind': 'letter'}]
+
+    def write(self, answer):
+        calls = []
+
+        def fake(payload, schema, instructions, stop):
+            calls.append(payload)
+            return answer
+
+        rows = [{**requirement(1, 'The Contractor shall survey the cable routes on site.'),
+                 'source_role': 'scope', 'candidate_outcome': 'validated'}]
+        with mock.patch.object(writer, '_call', side_effect=fake):
+            result = writer.ai_letter_paragraph(context(rows), self.DRAFT, 'Cable route survey', self.ITEMS)
+        return result, calls
+
+    def test_the_ai_paragraph_is_used_when_it_passes_the_checks(self):
+        text = 'Our proposal explains how we will survey the cable routes for Acme and record every difference.'
+        (written, status), calls = self.write({'status': 'completed', 'proposal': {'text': text}})
+        self.assertEqual((written, status), (text, 'ai'))
+        self.assertEqual(calls[0]['proposal_items'], ['Execution methodology'])   # the letter itself is not an item
+        self.assertEqual(calls[0]['draft'], self.DRAFT)
+
+    def test_an_invented_fact_or_a_failed_call_keeps_the_no_ai_paragraph(self):
+        invented = {'status': 'completed', 'proposal': {'text': 'We have completed 250 similar surveys for Acme.'}}
+        self.assertEqual(self.write(invented)[0], (self.DRAFT, 'fallback'))
+        self.assertEqual(self.write({'status': 'failed'})[0], (self.DRAFT, 'provider_failed'))
+        long = {'status': 'completed', 'proposal': {'text': 'We will survey the routes for Acme. ' * 20}}
+        self.assertEqual(self.write(long)[0], (self.DRAFT, 'fallback'))
+
+
 class AnswerEvidenceTests(SimpleTestCase):
     def test_a_claim_counts_only_when_the_sentence_answers_with_substance(self):
         survey = requirement(1, 'The Contractor shall survey the cable routes on site.')

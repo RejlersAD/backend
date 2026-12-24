@@ -42,33 +42,75 @@ def _contact(analysis):
     return contact if value and '[' not in value and PERSON_NAME.match(value) else {}
 
 
-def _contents_sentence(sections):
-    """What the proposal answers, named from this tender's own items (RADAI_PROPOSAL_RULES §1)."""
-    main = {str(s['number']): ' '.join(s['title'].split()) for s in sections or []
-            if not s.get('parent') and s.get('title') and str(s.get('number') or '').isdigit()}
-    items = [title.capitalize() if title.isupper() else title for title in main.values()]
-    if not items:
-        return ''
-    # Items with long titles (whole requirement sentences) are counted, not quoted, so that the
-    # letter stays one readable page.
-    if len(items) > 6 or any(len(title.split()) > 6 for title in items):
-        return f"It follows the tender's order for the {len(items)} main technical submission items."
-    listed = items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
-    return f"The technical submission is organised under {listed}."
+# What a proposal sets out, named in the covering letter when the proposal's own main items take it
+# up (any tender: the item titles decide, in this order).
+LETTER_TOPICS = (
+    ('understanding of the scope', re.compile(r'\bunderstanding\b|\bscope\s+of\s+(?:work|services)\b', re.I)),
+    ('approach and methodology', re.compile(r'method|approach|\bexecution\b|\bwork\s*plan\b|technical\s+(?:offer|solution)', re.I)),
+    ('project organisation and resources', re.compile(r'organi[sz]ation|personnel|manpower|resources?\b|\bstaff|\bteam\b|\bCVs?\b|resumes?', re.I)),
+    ('schedule', re.compile(r'schedule|programme|\btime\s*plan|\bplan\s+of\s+work', re.I)),
+    ('quality management', re.compile(r'\bquality\b|\bQA/?QC\b', re.I)),
+    ('HSE arrangements', re.compile(r'\bHSS?E\b|\bhealth\b|\bsafety\b', re.I)),
+    ('relevant experience', re.compile(r'experience|\breferences?\b|track\s+record|similar\s+(?:projects|works?)', re.I)),
+)
+_PERIOD = re.compile(r'\d+\s+(?:years?|months?|weeks?)', re.I)
 
 
-def tailored_letter(analysis=None, company=None, sections=None):
-    """The covering letter: no praise paragraphs (decision 3), no unsupported company claims and
-    nothing the Rejlers letter heading already gives (the bid focal contact, telephone and email sit
-    under "From"). The greeting names the tender's contact; none named: a neutral greeting. The
-    contents sentence names this tender's own items."""
+def letter_topics(sections):
+    """The topics the proposal's main items take up, in LETTER_TOPICS order."""
+    titles = ' | '.join(' '.join(str(s.get('title') or '').split()) for s in sections or []
+                        if not s.get('parent') and s.get('kind') not in ('cover', 'letter', 'toc', 'divider'))
+    return [topic for topic, pattern in LETTER_TOPICS if pattern.search(titles)]
+
+
+LETTER_LINE_CHARS = 95   # characters of one body line of the letter template (Arial 11, full width)
+
+
+def letter_scope(analysis=None, sections=None, client='', compact=False):
+    """The covering letter's paragraph on this tender: what the proposal sets out (read from its own
+    main items) for which client, over the contract period the tender states. Facts only, no praise.
+    `compact`: the same facts in a form that takes one line less, for a letter whose tall heading
+    leaves less room; used only when it then fits in two lines."""
+    analysis = analysis or {}
+    client = client or ((analysis.get('fields') or {}).get('client') or [{}])[0].get('value') or ''
+    duration = str(((analysis.get('governing') or {}).get('duration') or {}).get('value') or '').strip()
+    known = _PERIOD.fullmatch(duration) and 'duration' not in (analysis.get('needs_confirmation') or [])
+    period = f' over a contract period of {duration}' if known else ''
+    whom = f'the requirements of {client}' if client else 'the requirements of the tender'
+    topics = letter_topics(sections)
+    if not topics:
+        return f'This proposal sets out how we will meet {whom}{period}.'
+    listed = topics[0] if len(topics) == 1 else f"{', '.join(topics[:-1])} and {topics[-1]}"
+    full = f'This proposal sets out our {listed}, showing how we will meet {whom}{period}.'
+    if not compact:
+        return full
+    # "3 years" → "3-year contract"
+    term = (re.sub(r'^(\d+)\s+(year|month|week)s?$', lambda m: f'{m[1]}-{m[2].lower()}', duration, flags=re.I)
+            + ' contract') if known else 'contract'
+    owner = (f"{client}'" if client.endswith('s') else f"{client}'s") if client else 'this'
+    short = f'This proposal sets out our {listed} for {owner} {term}.'
+    return short if len(short) <= 2 * LETTER_LINE_CHARS else full
+
+
+def tailored_letter(analysis=None, company=None, sections=None, approved=None, client='', scope=None,
+                    compact=False):
+    """The covering letter on the approved Rejlers wording (`approved`: the company configuration's
+    letter paragraphs, greeting first and closing last): its thank-you opening and company paragraph
+    word for word, one paragraph on what this proposal sets out for this tender (`scope`: the AI
+    writer's, else letter_scope), then its validity and closing line. Nothing the Rejlers letter
+    heading already gives (bid focal contact, telephone, email). The greeting names the tender's
+    contact; none named: a neutral greeting. The template has four body lines."""
     name = _contact(analysis or {}).get('value')
     company = company or {}
-    contents = _contents_sentence(sections)
-    return [f'Dear {name},' if name else 'Dear Sir or Madam,',
-            f"{company.get('name') or 'Rejlers'} is pleased to submit its Technical Proposal for {{tender_title}}.",
-            *([contents] if contents else []),
-            '{validity_sentence}',
+    body = [' '.join(str(text).split()) for text in (approved or [])[1:-1] if str(text).strip()]
+    if not body:   # no approved wording configured
+        body = [f"{company.get('name') or 'Rejlers'} is pleased to submit its Technical Proposal for {{tender_title}}.",
+                '{validity_sentence}']
+    opening, closing, profile = body[0], body[-1] if len(body) > 1 else '{validity_sentence}', body[1:-1]
+    paragraph = scope if scope is not None else letter_scope(analysis, sections, client, compact)
+    paragraph = ' '.join(str(paragraph or '').split()).replace('{', '{{').replace('}', '}}')
+    return [f'Dear {name},' if name else 'Dear Sir or Madam,', opening,
+            *([' '.join(profile)] if profile else []), *([paragraph] if paragraph else []), closing,
             'Yours sincerely,']
 
 

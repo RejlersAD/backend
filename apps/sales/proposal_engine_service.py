@@ -1827,10 +1827,13 @@ def _generate(quote, actor, job, report, selection):
         import copy
         cfg = copy.deepcopy(cfg)
         cfg['author']['mode'] = 'deterministic'   # no AI for this build
+    letter_scope_text = None   # tailored AI mode: the AI writer's letter paragraph (below), kept for re-renders
     if tailored:
-        from .tailored_authoring import new_state, tailored_letter
+        from .tailored_authoring import new_state
         tailored_analysis = analysis_job.summary['analysis']
-        cfg['letter']['paragraphs'] = tailored_letter(tailored_analysis, cfg.get('company'), cfg.get('sections'))
+        # The approved Rejlers letter wording (company configuration) with this tender's paragraph.
+        approved_letter = list(cfg['letter']['paragraphs'])
+        _tailored_letter_texts(cfg, tailored_analysis, approved_letter, quote.client.company_name)
         tailored_state = new_state()   # one upload request per document; library placements
     requirements, audit = catalogue(requirements, precedence['superseded'], cfg, package_register(pool),
                                     is_primary_requirement)
@@ -2025,6 +2028,19 @@ def _generate(quote, actor, job, report, selection):
         from .tailored_ai_writer import context_for
 
         ai_context = context_for(requirements, pool, facts, cfg, tailored_analysis, facts['_provider_stop'])
+        if 'letter' not in edited_pages:   # a reviewer's own letter text is kept as it is
+            from .tailored_ai_writer import ai_letter_paragraph
+            from .tailored_authoring import letter_scope
+
+            draft = letter_scope(tailored_analysis, cfg.get('sections'), quote.client.company_name)
+            letter_scope_text, letter_status = ai_letter_paragraph(ai_context, draft, facts['tender_title'],
+                                                                   cfg.get('sections'))
+            ai_parts += 1
+            ai_failed += letter_status == 'provider_failed'
+            if letter_status != 'ai':
+                ai_fallback.append('Covering letter')
+            _tailored_letter_texts(cfg, tailored_analysis, approved_letter, quote.client.company_name,
+                                   letter_scope_text)
     planning, planning_issue = planning_excerpt(quote, actor)
     if planning:
         from proposal_engine.quality import duration_months
@@ -2397,6 +2413,7 @@ def _generate(quote, actor, job, report, selection):
                        'facts': provenance, 'labels': labels,
                        'author_mode': 'ai' if ai_context is not None else cfg['author'].get('mode', 'ai'),
                        'ai_usage': ai_usage,
+                       **({'letter_scope': letter_scope_text} if letter_scope_text else {}),
                        **({'ai_writer': {'parts': ai_parts, 'failed_parts': ai_failed, 'no_ai_sections': ai_fallback,
                                          'stopped': stop.message if stop.tripped else ''}}
                           if ai_context is not None else {}),
@@ -2493,17 +2510,30 @@ def _tailored_render_setup(quote, cfg, facts, content):
     text and the tailored facts (addressee, revision, reference label). Returns the config."""
     import copy
 
-    from .tailored_authoring import tailored_facts, tailored_letter
+    from .tailored_authoring import tailored_facts
     from .tender_analysis import current_analysis
 
     job = current_analysis(quote, content.get('source_snapshot'), content.get('selected_source_keys') or [],
                            job_id=content['build_meta'].get('analysis_job'))
     analysis = (job.summary.get('analysis') or {}) if job else {}
     cfg = copy.deepcopy(cfg)
-    cfg['letter']['paragraphs'] = tailored_letter(analysis, cfg.get('company'), cfg.get('sections'))
+    # The build's own letter paragraph (AI mode) is kept; otherwise the no-AI one is written again.
+    _tailored_letter_texts(cfg, analysis, list(cfg['letter']['paragraphs']), quote.client.company_name,
+                           content['build_meta'].get('letter_scope'))
     facts.update(tailored_facts(quote, analysis, facts))
     facts['_tailored'] = True
     return cfg
+
+
+def _tailored_letter_texts(cfg, analysis, approved, client, scope=None):
+    """The tailored covering letter in the configuration: the approved Rejlers wording with this
+    tender's paragraph, plus its compact form for a tall letter heading (proposal_engine.authored
+    chooses when it renders, from the real addressee and subject)."""
+    from .tailored_authoring import tailored_letter
+
+    for key, compact in (('paragraphs', False), ('compact_paragraphs', True)):
+        cfg['letter'][key] = tailored_letter(analysis, cfg.get('company'), cfg.get('sections'), approved, client,
+                                             scope=scope, compact=compact)
 
 
 def signing_placed(content):
