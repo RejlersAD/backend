@@ -44,6 +44,8 @@ def procurement_notification_target(metadata):
 
 def notification_action_url(notification):
     metadata = getattr(notification, 'metadata', None) or {}
+    if isinstance(metadata, dict) and metadata.get('record_removed'):
+        return '/notifications'
     if isinstance(metadata, dict) and _is_approval_assignment(metadata):
         if metadata.get('enquiry_id'):
             if metadata.get('event_type') == 'requisition_stage_assignment':

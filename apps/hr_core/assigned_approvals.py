@@ -157,7 +157,33 @@ def _exit_rows(user):
             approve=_command(url, decision='approved'), reject=_command(url, decision='rejected'))
 
 
-SOURCES = (_workflow_rows, _goal_rows, _work_log_rows, _site_visit_rows, _exit_rows)
+def _manpower_rows(user):
+    from apps.core.enquiry_workflow import can_approve_enquiry, requisition_stage_state
+    from apps.core.models import Enquiry
+    # Any HR Help Desk member may also decide the HR step there; this list holds only what is
+    # assigned to the person, who is also the one notified.
+    requests = Enquiry.objects.filter(inquiry_type='talent_requisition', approval_status='pending', assigned_to=user)
+    for item in requests:
+        if not can_approve_enquiry(user, item):
+            continue
+        stages, index = requisition_stage_state(item)
+        facts = item.requisition_details or {}
+        url = f'/enquiry/{item.pk}/requisition/'
+        yield _row('manpower', 'Man power request', item.pk, reference=item.reference, title=item.subject,
+            requester=item.name, department=item.department,
+            stage=stages[index].get('label', '') if 0 <= index < len(stages) else '',
+            submitted_at=item.created_at, priority=item.urgency,
+            details=_details(('Position', facts.get('job_title')), ('Number of positions', facts.get('num_positions')),
+                             ('Department', facts.get('req_department')), ('Hiring manager', facts.get('hiring_manager')),
+                             ('Reason', ' - '.join(filter(None, [str(facts.get('reason') or '').replace('_', ' ').capitalize(),
+                                                                 facts.get('reason_detail')]))),
+                             ('Target joining', facts.get('target_join_date')),
+                             ('Proposed package', facts.get('proposed_salary')), ('Selected candidate', facts.get('candidate')),
+                             ('Justification', facts.get('justification') or item.message)),
+            approve=_command(url, decision='approved'), reject=_command(url, decision='rejected'))
+
+
+SOURCES = (_workflow_rows, _goal_rows, _work_log_rows, _site_visit_rows, _exit_rows, _manpower_rows)
 
 
 class AssignedApprovalsView(viewsets.ViewSet):

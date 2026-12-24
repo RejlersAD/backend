@@ -8,3 +8,5 @@ class NotificationsConfig(AppConfig):
     
     def ready(self):
         import apps.notifications.signals
+        from . import approval_notices
+        approval_notices.connect()

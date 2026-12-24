@@ -1148,7 +1148,7 @@ def requisition_approval(request, pk: int):
     try:
         decide_requisition_stage(
             locked, actor=request.user, decision=decision,
-            comment=request.data.get('comment', ''),
+            comment=request.data.get('comment') or request.data.get('note', ''),
         )
     except ValueError as exc:
         return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)

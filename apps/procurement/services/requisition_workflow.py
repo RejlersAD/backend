@@ -386,6 +386,9 @@ class RequisitionWorkflowService:
                 # A PO may refer to this PR without being a PR approval alert.
                 # Checking key existence also retains untyped legacy rows.
                 metadata__has_key='entity_type', metadata__entity_type='purchase_order',
+            ).exclude(
+                # A closed notice no longer asks for a decision, so it cannot stand in for a new one.
+                metadata__has_key='approval_obsolete',
             )
             if not force:
                 already_notified_ids = set(existing_requests.values_list('recipient_id', flat=True))
