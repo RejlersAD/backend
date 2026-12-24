@@ -20,6 +20,20 @@ class DurationTests(unittest.TestCase):
         self.assertEqual(duration_days('26 weeks'), 182)
         self.assertIsNone(duration_days('as soon as possible'))
 
+    def test_contract_years_are_read(self):
+        from decimal import Decimal
+
+        from proposal_engine.quality import duration_months
+
+        # A contract stated in years is twelve contractual months a year, not a converted day count.
+        self.assertEqual(duration_months('3 years'), Decimal('36'))
+        self.assertEqual(duration_months('2 (two) years'), Decimal('24'))
+        self.assertEqual(duration_months('1.5 years'), Decimal('18.0'))
+        self.assertEqual(duration_days('2 years'), 730)
+        self.assertEqual([days for days, _ in stated_durations(
+            [{'type': 'paragraph', 'text': 'The contract duration is 3 years from the award.'}])], [1096])
+        self.assertFalse(duration_conflict([(duration_days('3 years'), 'tender'), (1095, 'Planning: 36 months')]))
+
     def test_only_overall_durations_are_taken_from_drafted_text(self):
         blocks = [
             {'type': 'paragraph', 'text': 'The overall project duration is 12 months from kick-off.'},

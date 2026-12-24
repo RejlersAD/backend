@@ -10,9 +10,10 @@ import re
 from decimal import Decimal
 from pathlib import Path
 
-DAYS_PER = {'day': 1.0, 'week': 7.0, 'month': 30.4375}
+DAYS_PER = {'day': 1.0, 'week': 7.0, 'month': 30.4375, 'year': 365.25}
 
-_AMOUNT_UNIT = r'(\d{1,4}(?:\.\d{1,4})?)\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?(days?|weeks?|months?)\b'
+_AMOUNT_UNIT = (r'(\d{1,4}(?:\.\d{1,4})?)\s*(?:\([\w\s-]{1,30}\)\s*)?(?:calendar\s+|working\s+)?'
+                r'(days?|weeks?|months?|years?)\b')
 DURATION = re.compile(_AMOUNT_UNIT, re.I)
 # An overall duration as a proposal states it ("project duration of 12 months", "Overall completion
 # 193 days"); phase and activity durations are not overall durations and are not matched.
@@ -40,6 +41,8 @@ def duration_months(text):
     unit = match[2].casefold().rstrip('s')
     if unit == 'month':
         return value if value > 0 else None
+    if unit == 'year':   # a contract year is twelve contractual months
+        return value * 12 if value > 0 else None
     return (value * Decimal(str(DAYS_PER[unit])) / Decimal('30.4375')).quantize(Decimal('0.0001')) if value > 0 else None
 
 
