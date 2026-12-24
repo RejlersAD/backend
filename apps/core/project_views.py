@@ -46,6 +46,27 @@ class ProjectViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     queryset = Project.objects.filter(is_deleted=False)
 
+    # What the "Set up the project folder" form in RADAI Intelligence sends.
+    FOLDER_SETUP_FIELDS = frozenset({'code', 'name', 'client_name', 'start_date', 'end_date', 'custom_fields'})
+
+    def module_grant_waived(self, request):
+        """Route guard hook: people with full RADAI Intelligence may create a project from its folder form, with
+        themselves as owner. Everything else in Project Control (budget, other owners, edits, deletion, cost and
+        planning records) still needs its own grants, and an explicit Project Control denial still wins."""
+        if self.action != 'create' or request.method != 'POST':
+            return False
+        from apps.file_replica.departments import FIELD
+        from apps.rbac.action_policy import module_action_allowed, record_workflow_not_denied
+        data = request.data
+        if not isinstance(data, dict) or set(data) - self.FOLDER_SETUP_FIELDS:
+            return False
+        custom = data.get('custom_fields')
+        if custom and (not isinstance(custom, dict) or set(custom) - {FIELD}):
+            return False
+        return (module_action_allowed(request.user, 'radai_intelligence', 'create')
+                and module_action_allowed(request.user, 'project_control', 'read')
+                and record_workflow_not_denied(request.user, 'project_control', 'create'))
+
     def get_serializer_class(self):
         if self.action == 'list':
             return ProjectListSerializer
