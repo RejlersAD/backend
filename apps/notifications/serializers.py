@@ -8,6 +8,7 @@ from django.contrib.auth import get_user_model
 from .models import Notification, NotificationCategory, NotificationPreference, NotificationLog
 from .approval_notices import awaits_decision
 from .delivery import approval_assignment_issue, notification_action_url
+from .inbox_clearing import SCOPES
 
 User = get_user_model()
 
@@ -161,6 +162,16 @@ class MarkAsReadSerializer(serializers.Serializer):
         required=False,
         help_text="List of notification IDs to mark as read. If empty, marks all as read."
     )
+
+
+class ClearInboxSerializer(serializers.Serializer):
+    """Which notices to clear, and the time of the preview the person confirmed."""
+    scope = serializers.ChoiceField(choices=SCOPES)
+    as_of = serializers.DateTimeField()
+
+
+class RestoreInboxSerializer(serializers.Serializer):
+    batch = serializers.UUIDField()
 
 
 class WebPushSubscriptionSerializer(serializers.Serializer):

@@ -20,8 +20,10 @@ from .serializers import (
     NotificationSerializer, NotificationListSerializer,
     NotificationCategorySerializer, NotificationPreferenceSerializer,
     NotificationLogSerializer, MarkAsReadSerializer,
-    BulkNotificationSerializer, NotificationStatsSerializer, WebPushSubscriptionSerializer
+    BulkNotificationSerializer, NotificationStatsSerializer, WebPushSubscriptionSerializer,
+    ClearInboxSerializer, RestoreInboxSerializer,
 )
+from . import inbox_clearing
 from .services import NotificationService
 
 
@@ -72,7 +74,8 @@ class NotificationViewSet(PersonalDataMixin, mixins.ListModelMixin, mixins.Retri
             recipient_id=self.request.user.id,
         )
         if self.action == 'list':
-            queryset = queryset.select_related('category')
+            # Cleared notices are archived; they leave the inbox but keep their history.
+            queryset = queryset.exclude(status='ARCHIVED').select_related('category')
         else:
             queryset = queryset.select_related(
                 'category', 'recipient', 'recipient__rbac_profile', 'sender',
@@ -126,7 +129,7 @@ class NotificationViewSet(PersonalDataMixin, mixins.ListModelMixin, mixins.Retri
     def _mark_notifications_as_read(self, notification_ids=None, *, auto_read=False):
         notifications = Notification.objects.filter(
             recipient_id=self.request.user.pk, is_read=False,
-        )
+        ).exclude(status='ARCHIVED')  # Reading must not bring a cleared notice back.
         if notification_ids:
             notifications = notifications.filter(pk__in=notification_ids)
         with transaction.atomic():
@@ -309,7 +312,7 @@ class NotificationViewSet(PersonalDataMixin, mixins.ListModelMixin, mixins.Retri
         user = request.user
         
         # Base queryset
-        all_notifications = Notification.objects.filter(recipient=user)
+        all_notifications = Notification.objects.filter(recipient=user).exclude(status='ARCHIVED')
         
         # Counts
         total_count = all_notifications.count()
@@ -349,6 +352,29 @@ class NotificationViewSet(PersonalDataMixin, mixins.ListModelMixin, mixins.Retri
         
         return Response(data)
     
+    @action(detail=False, methods=['get'])
+    def clear_preview(self, request):
+        """How many of this person's notices each choice would clear, and how many approvals stay."""
+        return Response(inbox_clearing.preview(request.user))
+
+    @action(detail=False, methods=['post'])
+    def clear(self, request):
+        """Clear this person's own inbox. Approvals still waiting for them always stay."""
+        serializer = ClearInboxSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = inbox_clearing.clear(request.user, **serializer.validated_data)
+        self._invalidate_unread_count()
+        return Response(result)
+
+    @action(detail=False, methods=['post'])
+    def restore(self, request):
+        """Undo one clear."""
+        serializer = RestoreInboxSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        restored = inbox_clearing.restore(request.user, serializer.validated_data['batch'])
+        self._invalidate_unread_count()
+        return Response({'restored': restored})
+
     @action(detail=True, methods=['post'])
     def archive(self, request, pk=None):
         """Archive a notification"""
