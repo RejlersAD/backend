@@ -26,13 +26,17 @@ TABLE_STYLE = '{93296810-A885-4BE3-A3E7-6D5BEEA58F35}'   # the table style of th
 ZONE = ZoneInfo('Asia/Dubai')
 
 EMU = 914400
-LEFT, WIDTH = 0.84, 11.98
-TITLE_TOP, TITLE_HEIGHT = 0.45, 0.95
-BODY_TOP, BODY_HEIGHT = 1.55, 5.35
+LEFT, WIDTH = 0.84, 11.75
+# The title sits above the template's accent bar (0.85 in); the body starts under it.
+TITLE_TOP, TITLE_HEIGHT = 0.24, 0.56
+BODY_TOP, BODY_HEIGHT = 1.1, 5.7
+BODY_BOTTOM = 6.85          # body content ends here; the source line sits below, left of the logo
+SOURCE_TOP, SOURCE_WIDTH, SOURCE_PT = 6.98, 10.1, 10
 BODY_PT, TABLE_PT, TITLE_MAX = 16, 12, 90   # 12 pt tables as in the approved KOM sample
 LINE_CHARS = 105            # characters per body line at BODY_PT across the body width
-BODY_LINES = 15             # body lines per slide (with paragraph spacing)
-TABLE_HEIGHT = 5.3          # inches of table per slide
+BODY_LINES = 16             # body lines per slide (with paragraph spacing)
+TABLE_HEIGHT = 5.55         # inches of table per slide
+SIDE_LEFT, SIDE_WIDTH = 7.09, 5.5   # the right-hand table of a two-part slide
 
 
 class DeckTemplateError(ValidationError):
@@ -115,6 +119,29 @@ def _cover_size(title, width):
         if lines * size * 1.05 / 72 <= COVER_TITLE_ROOM:
             return None if size == COVER_SIZES[0] else size
     return COVER_SIZES[-1]
+
+
+def _chars(widths, size):
+    return [max(4, int((width - 0.15) * 72 / (size * 0.5))) for width in widths]   # rendered text: ~0.48 em a character
+
+
+def _wrapped(cell, per):
+    return [line for part in str(cell).split('\n') for line in (textwrap.wrap(part, width=per) or [''])]
+
+
+def _row_lines(row, chars):
+    return max(len(_wrapped(cell, per)) for cell, per in zip(row, chars))
+
+
+def row_height(row, widths, size=TABLE_PT):
+    """Estimated height in inches of a table row at `size` pt."""
+    return max(0.26, 0.08 + _row_lines(row, _chars(widths, size)) * size * 1.25 / 72)   # 0.08: cell margins
+
+
+def _text_lines(text, width, size):
+    """Estimated lines of `text` across `width` inches at `size` pt."""
+    per = max(10, int(width * 72 / (size * 0.5)))
+    return max(1, len(textwrap.wrap(str(text), width=per)))
 
 
 class Deck:
@@ -203,68 +230,227 @@ class Deck:
                 run.font.italic = style == 'italic' or None
             _notes(slide, notes)
 
-    def table(self, title, columns, widths, rows, notes=(), empty='None recorded.'):
-        """A table over as many slides as its rows need; the header row repeats on every slide."""
+    # --- shared parts ------------------------------------------------------------------------------
+
+    def textbox(self, slide, left, top, width, height, paragraphs):
+        """A text box; paragraphs: [(text, size, style)] with style '' | 'bold' | 'italic'."""
+        box = slide.shapes.add_textbox(_inches(left), _inches(top), _inches(width), _inches(height))
+        frame = box.text_frame
+        frame.word_wrap = True
+        for index, (text, size, style) in enumerate(paragraphs):
+            paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+            run = paragraph.add_run()
+            run.text = text
+            run.font.size = self.Pt(size)
+            run.font.bold = style == 'bold' or None
+            run.font.italic = style == 'italic' or None
+        return box
+
+    def source(self, slide, text):
+        """The slide's source line (bottom left, beside the template's logo)."""
+        if text:
+            self.textbox(slide, LEFT, SOURCE_TOP, SOURCE_WIDTH, 0.26, [(text, SOURCE_PT, 'italic')])
+
+    def place_table(self, slide, left, top, columns, widths, rows, size=TABLE_PT):
+        """A table in the company table style; returns its estimated height in inches."""
+        shape = slide.shapes.add_table(len(rows) + 1, len(columns), _inches(left), _inches(top),
+                                       _inches(sum(widths)), _inches(0.3 * (len(rows) + 1)))
+        table = shape.table
+        style = table._tbl.tblPr.find('{http://schemas.openxmlformats.org/drawingml/2006/main}tableStyleId')
+        if style is None:
+            style = etree.SubElement(table._tbl.tblPr, '{http://schemas.openxmlformats.org/drawingml/2006/main}tableStyleId')
+        style.text = TABLE_STYLE
+        for index, width in enumerate(widths):
+            table.columns[index].width = _inches(width)
+        total = 0
+        for row_index, row in enumerate([columns] + list(rows)):
+            height = row_height(row, widths, size)
+            total += height
+            table.rows[row_index].height = _inches(height)
+            for col_index, value in enumerate(row):
+                cell = table.cell(row_index, col_index)
+                cell.margin_left = cell.margin_right = _inches(0.06)
+                cell.margin_top = cell.margin_bottom = _inches(0.04)
+                cell.text_frame.word_wrap = True
+                cell.text_frame.text = str(value)
+                for paragraph in cell.text_frame.paragraphs:
+                    paragraph.space_before = paragraph.space_after = self.Pt(0)
+                    for run in paragraph.runs:
+                        run.font.size = self.Pt(size)
+                        run.font.bold = True if row_index == 0 else None
+        return total
+
+    def _fill_body(self, slide, left, top, width, height, entries, size):
+        """The template's body placeholder (its own bullets per level) holding `entries` [(text, level, style)]."""
+        body = _placeholder(slide, BODY_IDX)
+        body.left, body.top, body.width, body.height = _inches(left), _inches(top), _inches(width), _inches(height)
+        frame = body.text_frame
+        frame.word_wrap = True
+        for index, (text, level, style) in enumerate(entries or [('', 0, '')]):
+            paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+            paragraph.level = level
+            if style == 'bold' and index:
+                paragraph.space_before = self.Pt(size * 0.6)
+            run = paragraph.add_run()
+            run.text = text
+            run.font.size = self.Pt(size + (1 if style == 'bold' else 0))
+            run.font.bold = style == 'bold' or None
+            run.font.italic = style == 'italic' or None
+
+    # --- slide types -------------------------------------------------------------------------------
+
+    def table(self, title, columns, widths, rows, notes=(), empty='None recorded.', source='', after=()):
+        """A table over as many slides as its rows need; the header row repeats on every slide. `after`:
+        lines [(text, style)] under the table on its last slide (on a slide of their own when there is no
+        room); `source`: the source line of every slide."""
         rows = rows or [[empty] + [''] * (len(columns) - 1)]
-        chars = [max(4, int((width - 0.15) * 72 / (TABLE_PT * 0.55))) for width in widths]
-
-        def wrapped(cell, per):
-            return [line for part in str(cell).split('\n') for line in (textwrap.wrap(part, width=per) or [''])]
-
-        def lines_of(row):
-            return max(len(wrapped(cell, per)) for cell, per in zip(row, chars))
-
-        def height(row):
-            return max(0.28, 0.12 + lines_of(row) * TABLE_PT * 1.3 / 72)
+        chars = _chars(widths, TABLE_PT)
 
         # A row taller than one slide continues on the next slide instead of being clipped.
-        max_lines = max(1, int((TABLE_HEIGHT - height(columns) - 0.12) / (TABLE_PT * 1.3 / 72)))
+        max_lines = max(1, int((TABLE_HEIGHT - row_height(columns, widths) - 0.12) / (TABLE_PT * 1.25 / 72)))
         expanded = []
         for row in rows:
-            if lines_of(row) <= max_lines:
+            if _row_lines(row, chars) <= max_lines:
                 expanded.append(row)
                 continue
-            pieces = [wrapped(cell, per) for cell, per in zip(row, chars)]
+            pieces = [_wrapped(cell, per) for cell, per in zip(row, chars)]
             for start in range(0, max(len(piece) for piece in pieces), max_lines):
                 expanded.append(['\n'.join(piece[start:start + max_lines]) for piece in pieces])
         rows = expanded
 
-        pages, page, used = [], [], height(columns)
+        pages, page, used = [], [], row_height(columns, widths)
         for row in rows:
-            needed = height(row)
+            needed = row_height(row, widths)
             if page and used + needed > TABLE_HEIGHT:
                 pages.append(page)
-                page, used = [], height(columns)
+                page, used = [], row_height(columns, widths)
             page.append(row)
             used += needed
         pages.append(page)
+        after_height = sum(_text_lines(text, sum(widths), 13) for text, _ in after) * 13 * 1.35 / 72 + 0.15
         for number, chunk in enumerate(pages):
             slide = self._titled('table', title if number == 0 else f'{title} (cont.)', keep_body=False)
-            shape = slide.shapes.add_table(len(chunk) + 1, len(columns), _inches(LEFT), _inches(BODY_TOP),
-                                           _inches(sum(widths)), _inches(0.3 * (len(chunk) + 1)))
-            table = shape.table
-            style = table._tbl.tblPr.find('{http://schemas.openxmlformats.org/drawingml/2006/main}tableStyleId')
-            if style is None:
-                style = etree.SubElement(table._tbl.tblPr,
-                                         '{http://schemas.openxmlformats.org/drawingml/2006/main}tableStyleId')
-            style.text = TABLE_STYLE
-            for index, width in enumerate(widths):
-                table.columns[index].width = _inches(width)
-            for row_index, row in enumerate([columns] + chunk):
-                table.rows[row_index].height = _inches(height(row))
-                for col_index, value in enumerate(row):
-                    cell = table.cell(row_index, col_index)
-                    cell.margin_left = cell.margin_right = _inches(0.06)
-                    cell.margin_top = cell.margin_bottom = _inches(0.04)
-                    cell.text_frame.word_wrap = True
-                    cell.text_frame.text = str(value)
-                    for paragraph in cell.text_frame.paragraphs:
-                        paragraph.space_before = paragraph.space_after = self.Pt(0)
-                        for run in paragraph.runs:
-                            run.font.size = self.Pt(TABLE_PT)
-                            run.font.bold = True if row_index == 0 else None
+            height = self.place_table(slide, LEFT, BODY_TOP, columns, widths, chunk)
+            last = number == len(pages) - 1
+            if last and after and BODY_TOP + height + 0.15 + after_height <= BODY_BOTTOM:
+                self.textbox(slide, LEFT, BODY_TOP + height + 0.15, sum(widths), after_height,
+                             [(text, 13, style) for text, style in after])
+                after = ()
+            self.source(slide, source)
+            _notes(slide, notes)
+        if after:
+            slide = self._titled('text', f'{title} (cont.)', keep_body=False)
+            self.textbox(slide, LEFT, BODY_TOP, WIDTH, BODY_BOTTOM - BODY_TOP, [(text, 14, style) for text, style in after])
+            self.source(slide, source)
             _notes(slide, notes)
 
+    def panel(self, title, groups, side=None, foot='', source='', notes=()):
+        """Grouped points: [(heading, [bullet, ...])] in the template's body, with an optional table on the
+        right: side = (caption, columns, widths, rows). Text steps down from 16 to 12 pt to fit one slide;
+        groups that still do not fit continue on the next slide."""
+        width = SIDE_LEFT - LEFT - 0.25 if side else WIDTH
+        bottom = BODY_BOTTOM - (0.5 if foot else 0)
+        room = bottom - BODY_TOP
+
+        def height(chunk, size):
+            lines = sum(1 + sum(_text_lines(bullet, width - 0.5, size) for bullet in bullets) for _, bullets in chunk)
+            return lines * size * 1.3 / 72 + len(chunk) * size * 0.6 / 72
+
+        size = next((size for size in (16, 15, 14, 13, 12) if height(groups, size) <= room), 12)
+        pages, page = [], []
+        for group in groups:
+            if page and height(page + [group], size) > room:
+                pages.append(page)
+                page = []
+            page.append(group)
+        pages.append(page)
+        for number, chunk in enumerate(pages):
+            slide = self._titled('text', title if number == 0 else f'{title} (cont.)')
+            entries = [entry for heading, bullets in chunk
+                       for entry in [(heading, 0, 'bold')] + [(bullet, 1, '') for bullet in bullets]]
+            self._fill_body(slide, LEFT, BODY_TOP, width, room, entries, size)
+            if side and number == 0:
+                caption, columns, widths, rows = side
+                scale = SIDE_WIDTH / sum(widths)
+                widths = [value * scale for value in widths]
+                table_size = next((value for value in (12, 11, 10)
+                                   if 0.4 + sum(row_height(row, widths, value) for row in [columns] + rows) <= room), 10)
+                self.textbox(slide, SIDE_LEFT, BODY_TOP, SIDE_WIDTH, 0.35, [(caption, 15, 'bold')])
+                self.place_table(slide, SIDE_LEFT, BODY_TOP + 0.4, columns, widths, rows, table_size)
+            if foot and number == len(pages) - 1:
+                self.textbox(slide, LEFT, bottom + 0.05, WIDTH, 0.45, [(foot, 11, '')])
+            self.source(slide, source)
+            _notes(slide, notes)
+
+    def twin(self, title, left, right, foot='', source='', notes=()):
+        """Two tables side by side: left/right = (caption, columns, widths, rows). False (nothing added)
+        when they do not fit one slide at 10 pt or more; the caller then uses one table."""
+        half = (WIDTH - 0.25) / 2
+        room = BODY_BOTTOM - BODY_TOP - 0.4 - (0.55 if foot else 0)
+        parts = []
+        for caption, columns, widths, rows in (left, right):
+            scale = half / sum(widths)
+            parts.append((caption, columns, [value * scale for value in widths], rows))
+        size = next((size for size in (12, 11, 10)
+                     if all(sum(row_height(row, widths, size) for row in [columns] + rows) <= room
+                            for _, columns, widths, rows in parts)), None)
+        if size is None:
+            return False
+        slide = self._titled('table', title, keep_body=False)
+        heights = []
+        for index, (caption, columns, widths, rows) in enumerate(parts):
+            left_at = LEFT + index * (half + 0.25)
+            self.textbox(slide, left_at, BODY_TOP, half, 0.35, [(caption, 14, 'bold')])
+            heights.append(self.place_table(slide, left_at, BODY_TOP + 0.4, columns, widths, rows, size))
+        if foot:
+            self.textbox(slide, LEFT, BODY_TOP + 0.4 + max(heights) + 0.12, WIDTH, 0.5, [(foot, 11, '')])
+        self.source(slide, source)
+        _notes(slide, notes)
+        return True
+
+    def flow(self, title, steps, groups, source='', notes=()):
+        """A process route: steps [(title, detail)] as boxes joined by arrows, then grouped points below."""
+        from pptx.enum.dml import MSO_THEME_COLOR
+        from pptx.enum.shapes import MSO_SHAPE
+        from pptx.enum.text import MSO_ANCHOR
+
+        slide = self._titled('text', title)
+        count = max(1, len(steps))
+        gap = 0.32
+        width = (WIDTH - gap * (count - 1)) / count
+        top, height = BODY_TOP + 0.1, 1.65
+        for index, (name, detail) in enumerate(steps):
+            left = LEFT + index * (width + gap)
+            box = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, _inches(left), _inches(top),
+                                         _inches(width), _inches(height))
+            box.fill.solid()
+            box.fill.fore_color.theme_color = MSO_THEME_COLOR.ACCENT_1
+            box.line.fill.background()
+            frame = box.text_frame
+            frame.word_wrap = True
+            frame.vertical_anchor = MSO_ANCHOR.TOP
+            frame.margin_left = frame.margin_right = _inches(0.08)
+            frame.margin_top = _inches(0.1)
+            for number, (text, size, bold) in enumerate(((name, 13, True), (detail, 10.5, None))):
+                paragraph = frame.paragraphs[0] if number == 0 else frame.add_paragraph()
+                run = paragraph.add_run()
+                run.text = text
+                run.font.size, run.font.bold = self.Pt(size), bold
+                run.font.color.theme_color = MSO_THEME_COLOR.BACKGROUND_1
+            if index < count - 1:
+                arrow = slide.shapes.add_shape(MSO_SHAPE.RIGHT_ARROW, _inches(left + width + 0.05),
+                                               _inches(top + height / 2 - 0.13), _inches(gap - 0.1), _inches(0.26))
+                arrow.fill.solid()
+                arrow.fill.fore_color.theme_color = MSO_THEME_COLOR.ACCENT_1
+                arrow.line.fill.background()
+        below = top + height + 0.3
+        entries = [entry for heading, bullets in groups
+                   for entry in [(heading, 0, 'bold')] + [(bullet, 1, '') for bullet in bullets]]
+        lines = sum(1 + sum(_text_lines(bullet, WIDTH - 0.5, 14) for bullet in bullets) for _, bullets in groups)
+        size = 14 if lines * 14 * 1.3 / 72 <= BODY_BOTTOM - below else 12
+        self._fill_body(slide, LEFT, below, WIDTH, BODY_BOTTOM - below, entries, size)
+        self.source(slide, source)
+        _notes(slide, notes)
     def end(self):
         slide = self.prs.slides.add_slide(self.layouts['end'])
         heading = _placeholder(slide, TITLE_IDX)
@@ -376,31 +562,46 @@ def render_deck(row, deal, *, quote=None):
     """PPTX bytes of the KOM presentation for the record `row` (draft or approved)."""
     from .kom import CATEGORIES
 
+    from .kom_slides import basic_rows, render as render_written, slide_notes, source_line
+
     deck = Deck()
     client = deal.client.company_name if deal.client_id else ''
     items = [item for item in row.agenda if item.get('included', True)]
     deck.cover(deal.deal_name, [('Customer', client or 'To be confirmed'), ('Topic', 'Bid kick-off meeting'),
                                 ('Date', _when(row.meeting_at) or 'To be confirmed'),
+                                ('Bid submission', deal.submission_due_date.strftime('%d %b %Y')
+                                 if deal.submission_due_date else 'To be confirmed'),
                                 ('Proposal', quote.quote_number if quote else deal.deal_code)])
 
+    registers = row.registers or {}
+    # The AI writer's checked slide text (kom_writer); a component without it is drawn from its facts.
+    written = (registers.get('kom_writer') or {}).get('slides') or {}
     basic = next((item for item in items if item['key'] == 'basic_info'), {'facts': []})
     rows = []
     for fact in basic.get('facts') or []:
         label, _, value = _text(fact.get('text')).partition(': ')
         rows.append([label, value] if value else ['', label])
+    extra, refs = basic_rows(written, [entry[0] for entry in rows], [entry[1] for entry in rows])
+    rows += extra
     rows.append(['Bid manager', _bid_manager(row) or 'To be confirmed in the meeting'])
     rows.append(['Meeting', ', '.join(part for part in (_when(row.meeting_at, '%d %b %Y, %H:%M'), row.location)
                                       if part) or 'To be confirmed'])
-    deck.table('Basic information', ['Item', 'Details'], [3.2, 8.78], rows,
-               notes=[_source_line(fact) for fact in basic.get('facts') or []])
+    notes = [_source_line(fact) for fact in basic.get('facts') or []]
+    if refs:
+        notes += slide_notes({'refs': refs})
+    deck.table('Basic information', ['Item', 'Details'], [3.2, 8.55], rows, notes=notes,
+               source=source_line({**refs, 'record': {'kind': 'record'}}) if refs else '')
 
-    registers = row.registers or {}
     by_key = {item['key']: item for item in items}
     strategy = by_key.get('strategy') or {}
     # The 12 KOM components; risks and the strategy item are shown after them or merged into them.
     for item in items:
         key = item['key']
         if key in ('basic_info', 'risks', 'strategy'):
+            continue
+        if render_written(deck, item, written, registers, row):
+            if item.get('notes'):   # the team's discussion notes follow the written slide
+                deck.bullets(f"{item['title']}: discussion", _discussion({**item, 'prompt': ''}))
             continue
         notes = [_source_line(fact) for fact in item.get('facts') or []]
         if key == 'disciplines' and registers.get('disciplines'):

@@ -274,12 +274,23 @@ def tender_questions(tender, evaluation, known=()):
 
 
 def merge_clarifications(existing, questions):
-    """The team's list with new tender questions added; the team's wording and choices are kept."""
-    rows = [dict(row) for row in existing or []]
+    """The team's list with new questions added; the team's wording and choices are kept. A question
+    carries its origin: 'tender' (the analyses, the default) or 'ai' (suggested by the KOM writer).
+
+    A RADAI question (tender or ai) that is no longer raised is dropped only when the team has not touched
+    it: its wording still gives its own id (as written by RADAI) and it is still included."""
+    current = {question['id'] for question in questions}
+
+    def untouched_stale(row):
+        return (row.get('origin') in ('tender', 'ai') and row.get('id') not in current and row.get('include', True)
+                and row.get('id') == stable_id('Q', _QUESTION_PREFIX.sub('', _text(row.get('question')))))
+
+    rows = [dict(row) for row in existing or [] if not untouched_stale(row)]
     known = {row.get('id') for row in rows}
     for question in questions:
         if question['id'] not in known:
-            rows.append({**question, 'origin': 'tender', 'include': True})
+            known.add(question['id'])
+            rows.append({**question, 'origin': question.get('origin') or 'tender', 'include': True})
     return rows[:MAX_CLARIFICATIONS * 2]
 
 

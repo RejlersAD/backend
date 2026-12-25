@@ -505,7 +505,7 @@ class KomFixtures:
                              format='json')
 
 
-@override_settings(ROOT_URLCONF=__name__)
+@override_settings(ROOT_URLCONF=__name__, SALES_EMAIL_AI_ENABLED=False)   # no AI request from a test
 class KickOffApiTests(KomFixtures, TestCase):
     def test_kick_off_is_available_only_after_the_go_decision(self):
         Deal.objects.filter(pk=self.deal.pk).update(bid_decision='pending', stage='qualified')
@@ -634,6 +634,45 @@ class KickOffApiTests(KomFixtures, TestCase):
         self.assertEqual(self.approve(second).status_code, 200)
         self.assertEqual(self.api.post(url, {}, format='json').status_code, 409)   # revision 1 is superseded
 
+    def test_the_presentation_rebuilds_a_stale_draft_and_keeps_the_team_entries(self):
+        draft = self.ready_draft()
+        saved = self.patch_draft(draft, compliance={'TR-2': {'status': 'comply', 'note': 'Checked.'}},
+                                 actions=[{'task': 'Process estimate', 'owner': 'Kim Lead', 'due': '2027-02-01'}])
+        self.assertEqual(saved.status_code, 200, saved.data)
+        draft = saved.data['draft']
+        # A draft saved by older rules: objectives switched off, registers without package quantities.
+        row = BidKickOffMeeting.objects.get(pk=draft['id'])
+        row.agenda = [dict(item, included=False, include_set=False) if item['key'] == 'objectives' else item
+                      for item in row.agenda]
+        row.registers = {key: value for key, value in row.registers.items() if key != 'package_quantities'}
+        row.save(update_fields=['agenda', 'registers'])
+        quantities = {'job_id': TENDER['job_id'], 'status': 'read', 'sheets': [], 'unsupported': [], 'unavailable': []}
+        with patch('apps.sales.kom_quantities.package_quantities', return_value=quantities):
+            response = self.api.post(f"{self.url}{draft['id']}/presentation/", {'row_version': draft['row_version']},
+                                     format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data['draft']
+        agenda = {item['key']: item for item in data['agenda']}
+        self.assertTrue(agenda['objectives']['included'])                   # rebuilt by the current rules
+        self.assertEqual(data['registers']['package_quantities'], quantities)
+        self.assertEqual(agenda['scope']['notes'], 'Scope split agreed.')   # the team's entries are kept
+        self.assertEqual(len(data['decisions']), len(draft['decisions']))
+        self.assertEqual(data['compliance'], {'TR-2': {'status': 'comply', 'note': 'Checked.'}})
+        self.assertEqual(data['actions'][0]['owner'], 'Kim Lead')
+        self.assertEqual(data['row_version'], draft['row_version'] + 1)
+        stored = BidKickOffMeeting.objects.get(pk=draft['id'])
+        self.assertEqual(stored.registers['package_quantities'], quantities)   # the deck matches the record
+        # An approved revision is rendered as approved: never rebuilt.
+        approved = self.approve(data).data['approved']
+        frozen = BidKickOffMeeting.objects.get(pk=approved['id'])
+        before = (frozen.agenda, frozen.registers)
+        with patch('apps.sales.kom._agenda') as rebuild:
+            self.assertEqual(self.api.post(f"{self.url}{approved['id']}/presentation/", {}, format='json')
+                             .status_code, 200)
+            rebuild.assert_not_called()
+        frozen.refresh_from_db()
+        self.assertEqual((frozen.agenda, frozen.registers), before)
+
     def test_edits_check_the_row_version_and_validate_decisions(self):
         draft = self.start()
         stale = dict(draft, row_version=draft['row_version'] + 5)
@@ -707,7 +746,7 @@ class KickOffApiTests(KomFixtures, TestCase):
         self.assertFalse(any(item['requirement'] for item in excerpts))
 
 
-@override_settings(ROOT_URLCONF=__name__)
+@override_settings(ROOT_URLCONF=__name__, SALES_EMAIL_AI_ENABLED=False)
 class MinutesPdfTests(KomFixtures, TestCase):
     def test_minutes_render_as_a_pdf_with_the_meeting_content(self):
         from django.utils import timezone
@@ -762,7 +801,7 @@ def sample_row(case):
         decisions=_decisions(DECISIONS))
 
 
-@override_settings(ROOT_URLCONF=__name__)
+@override_settings(ROOT_URLCONF=__name__, SALES_EMAIL_AI_ENABLED=False)
 class PresentationTests(KomFixtures, TestCase):
     def test_the_deck_uses_the_company_template_and_only_included_sections(self):
         import io

@@ -163,9 +163,10 @@ def _quantities(quote, actor, tender, previous_registers):
     return package_quantities(quote, actor)
 
 
-def _agenda(deal, actor, previous=None, previous_registers=None):
+def _agenda(deal, actor, previous=None, previous_registers=None, with_tender=False):
     """(agenda, basis, registers, tender questions) from the opportunity analysis and the proposal's tender
-    analysis and tender scope. Needs at least one of the two analyses."""
+    analysis and tender scope. Needs at least one of the two analyses. `with_tender`: the proposal's tender
+    reading (kom_sources.proposal_tender, or None) is returned fifth, for the KOM writer."""
     evaluation, data = _evaluation(deal, actor)
     quote = linked_quote(deal)
     tender = _tender(quote)
@@ -182,7 +183,8 @@ def _agenda(deal, actor, previous=None, previous_registers=None):
              'tender_job_id': tender['job_id'] if tender else ''}
     agenda = build_agenda(evaluation or {}, scope, previous, _record(deal, quote), tender, registers,
                           _milestones(deal))
-    return agenda, basis, registers, tender_questions(tender, evaluation, _known_facts(deal))
+    result = agenda, basis, registers, tender_questions(tender, evaluation, _known_facts(deal))
+    return (*result, tender) if with_tender else result
 
 
 def _milestones(deal):
@@ -467,6 +469,9 @@ def start_draft(deal_id, actor, data=None):
         approved = deal.kick_off_meetings.filter(status='approved').order_by('-revision').first()
         agenda, basis, registers, questions = _agenda(deal, actor, approved.agenda if approved else None,
                                                       approved.registers if approved else None)
+        if approved and (approved.registers or {}).get('kom_writer'):
+            # The approved slides' text is reused while the tender is unchanged (no new AI request).
+            registers = {**registers, 'kom_writer': approved.registers['kom_writer']}
         revision = (deal.kick_off_meetings.aggregate(value=Max('revision'))['value'] or 0) + 1
         if approved:
             # Decisions and actions of an earlier agenda version move to the current item keys.
@@ -547,18 +552,38 @@ def refresh_agenda(deal_id, kom_id, actor, data):
     with transaction.atomic():
         row = _row(deal, kom_id, lock=True)
         _require_draft(row, data.get('row_version'))
-        first_registers = not row.registers   # a draft built before the registers existed
-        row.agenda, row.agenda_basis, row.registers, questions = _agenda(deal, actor, row.agenda, row.registers)
-        row.clarifications = merge_clarifications(row.clarifications, questions)
-        row.decisions = [{**item, 'agenda_key': current_key(item.get('agenda_key') or '')} for item in row.decisions]
-        if first_registers and not row.actions:
-            due = deal.submission_due_date.isoformat() if deal.submission_due_date else ''
-            row.actions = suggested_actions(row.registers, due, len(row.clarifications))
+        _refresh(deal, actor, row)
         row.row_version += 1
-        row.save(update_fields=['agenda', 'agenda_basis', 'registers', 'clarifications', 'decisions', 'actions',
-                                'row_version', 'updated_at'])
-        _audit(deal, actor, 'kick_off_agenda_refreshed', data={'kom_id': str(row.pk), 'revision': row.revision})
+        row.save(update_fields=REFRESHED_FIELDS + ['row_version', 'updated_at'])
     return projection(deal_id, actor)
+
+
+REFRESHED_FIELDS = ['agenda', 'agenda_basis', 'registers', 'clarifications', 'decisions', 'actions']
+
+
+def _refresh(deal, actor, row):
+    """Rebuild a draft's tender-derived content (agenda facts, registers, tender questions) from the
+    current analyses, then the slides' text (kom_writer: AI, reused while its inputs are unchanged; the
+    no-AI text when the AI is off or fails). The team's notes, include choices, decisions, compliance
+    statuses, actions and clarification wording are kept. The caller saves REFRESHED_FIELDS."""
+    from .kom_writer import suggested_questions, write_slides
+
+    first_registers = not row.registers   # a draft built before the registers existed
+    previous_writer = (row.registers or {}).get('kom_writer')
+    row.agenda, row.agenda_basis, registers, questions, tender = _agenda(deal, actor, row.agenda, row.registers,
+                                                                         with_tender=True)
+    # Questions already on the list (the writer does not repeat them); its own earlier ones are not
+    # counted, so its inputs stay the same from one refresh to the next.
+    raised = [entry['question'] for entry in merge_clarifications(row.clarifications, questions)
+              if entry.get('origin') != 'ai']
+    writer = write_slides(row.agenda, registers, tender, previous_writer, raised)
+    row.registers = {**registers, 'kom_writer': writer}
+    row.clarifications = merge_clarifications(row.clarifications, questions + suggested_questions(writer))
+    row.decisions = [{**item, 'agenda_key': current_key(item.get('agenda_key') or '')} for item in row.decisions]
+    if first_registers and not row.actions:
+        due = deal.submission_due_date.isoformat() if deal.submission_due_date else ''
+        row.actions = suggested_actions(row.registers, due, len(row.clarifications))
+    _audit(deal, actor, 'kick_off_agenda_refreshed', data={'kom_id': str(row.pk), 'revision': row.revision})
 
 
 def _minutes_folder(actor, deal):
@@ -621,7 +646,11 @@ def _file_code(deal):
 
 def create_presentation(deal_id, kom_id, actor, data):
     """Generate the KOM PowerPoint from the record (draft or approved revision) with the company KOM
-    template and file it in the internal KOM folder; a later one becomes a new version of the same file."""
+    template and file it in the internal KOM folder; a later one becomes a new version of the same file.
+
+    A draft's tender-derived content is rebuilt first (`_refresh`, the team's entries kept), so the deck
+    never shows an agenda built by older rules or from an older analysis. An approved revision is
+    rendered exactly as approved."""
     from .kom_pptx import render_deck
     from .private_attachments import upload_private_file
 
@@ -634,8 +663,10 @@ def create_presentation(deal_id, kom_id, actor, data):
         row = _row(deal, kom_id, lock=True)
         if row.status == 'superseded':
             raise KickOffConflict('This revision is superseded; use the current kick-off meeting.')
-        if row.status == 'draft':
+        refreshed = row.status == 'draft'
+        if refreshed:
             _require_draft(row, data.get('row_version'))
+            _refresh(deal, actor, row)
         deck = render_deck(row, deal, quote=linked_quote(deal))
         digest = hashlib.sha256(deck).hexdigest()
         name = f'{_file_code(deal)}-KOM-Presentation-Rev{row.revision}.pptx'   # see KOM_DECK_NAME
@@ -646,9 +677,9 @@ def create_presentation(deal_id, kom_id, actor, data):
                          'document_version': item.get('version'), 'generated_at': timezone.now().isoformat(),
                          'from_status': row.status}
         fields = ['deck_file', 'updated_at']
-        if row.status == 'draft':
+        if refreshed:
             row.row_version += 1
-            fields.append('row_version')
+            fields += REFRESHED_FIELDS + ['row_version']
         row.save(update_fields=fields)
         _audit(deal, actor, 'kick_off_presentation_created', data={
             'kom_id': str(row.pk), 'revision': row.revision, 'status': row.status, 'sha256': digest})

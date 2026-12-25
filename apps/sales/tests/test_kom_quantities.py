@@ -219,3 +219,33 @@ class WiringTests(SimpleTestCase):
             read.assert_not_called()
             self.assertEqual(kom._quantities(None, None, {'job_id': 'j2'}, earlier), {'job_id': 'j2'})
             self.assertEqual(kom._quantities(None, None, None, earlier), {})
+
+
+class ClarificationMergeTests(SimpleTestCase):
+    """A refresh replaces tender questions that the current rules no longer raise, unless the team touched them."""
+
+    def test_untouched_stale_tender_questions_are_replaced_and_team_choices_kept(self):
+        from apps.sales.kom_registers import merge_clarifications, stable_id
+
+        def tender(text, **extra):
+            body = text.split(': ', 1)[1] if text.startswith('Please confirm: ') else text
+            return {'id': stable_id('Q', body), 'question': text, 'origin': 'tender', 'include': True, **extra}
+
+        stale = tender('Please confirm: Pump rates to be agreed with COMPANY ▪ The study shall cover:')
+        edited = {**tender('Please confirm: Valve list to be issued by COMPANY'),
+                  'question': 'Please confirm the valve list issue date.'}
+        excluded = tender('Please confirm: Cable sizes to be agreed with COMPANY', include=False)
+        team = {'id': 'T-1', 'question': 'Who attends the site visit?', 'origin': 'team', 'include': True}
+        kept = tender('Please confirm: Survey data to be provided by COMPANY')
+        current = [{'id': kept['id'], 'question': kept['question']},
+                   {'id': stable_id('Q', 'Pump rates to be agreed with COMPANY'),
+                    'question': 'Please confirm: Pump rates to be agreed with COMPANY'}]
+
+        rows = merge_clarifications([stale, edited, excluded, team, kept], current)
+
+        questions = [row['question'] for row in rows]
+        self.assertNotIn(stale['question'], questions)
+        self.assertEqual(questions, ['Please confirm the valve list issue date.', excluded['question'],
+                                     team['question'], kept['question'],
+                                     'Please confirm: Pump rates to be agreed with COMPANY'])
+        self.assertEqual(len({row['id'] for row in rows}), len(rows))
