@@ -705,7 +705,33 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                                            request.query_params.get('page', 1)),
                         headers={'Cache-Control': 'no-store, private'})
 
-    business_approval_actions = {'bid_decision', 'approve_award', 'reject_award'}
+    @action(detail=True, methods=['get', 'post'], url_path='kick-off')
+    def kick_off(self, request, pk=None):
+        """Internal bid kick-off meeting: GET the projection; POST starts the draft (or a new revision)."""
+        from .kom import projection, start_draft
+        result = (projection(pk, request.user) if request.method == 'GET' else
+                  start_draft(pk, request.user, request.data))
+        return Response(result, headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['patch'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})')
+    def kick_off_update(self, request, pk=None, kom_id=None):
+        from .kom import update_draft
+        return Response(update_draft(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/refresh-agenda')
+    def kick_off_refresh(self, request, pk=None, kom_id=None):
+        from .kom import refresh_agenda
+        return Response(refresh_agenda(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/approve')
+    def kick_off_approve(self, request, pk=None, kom_id=None):
+        from .kom import approve
+        return Response(approve(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    business_approval_actions = {'bid_decision', 'approve_award', 'reject_award', 'kick_off_approve'}
     """
     ViewSet for Deal/Opportunity Management
     

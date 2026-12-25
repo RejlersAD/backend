@@ -374,7 +374,10 @@ def operation_action(request, view):
                            'workspace_file_classification': 'read' if method in ('GET', 'HEAD') else 'update',
                            'workspace_file_classification_retry': 'update',
                            'bid_preparation': 'read' if method == 'GET' else 'update',
-                           'bid_preparation_candidates': 'read'}
+                           'bid_preparation_candidates': 'read',
+                           # Bid kick-off meeting; approving it is a business approval (business_approval_actions).
+                           'kick_off': 'read' if method in ('GET', 'HEAD') else 'update',
+                           'kick_off_update': 'update', 'kick_off_refresh': 'update'}
         if operation in storage_actions:
             return storage_actions[operation]
     if operation == 'review_assistant' and (view.__class__.__module__, view.__class__.__name__) in {

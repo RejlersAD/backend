@@ -39,6 +39,8 @@ ANALYSIS_LEASE_SECONDS = 3900   # above the analysis task's time limit (tasks.an
 MAX_ATTEMPTS = 3
 OUTPUT_FOLDER = 'proposal'
 GENERATED_OUTPUT_NAME = re.compile(r'^.+ Technical Proposal\.pdf$')
+KOM_MINUTES_FOLDER = 'internal'
+KOM_MINUTES_NAME = re.compile(r'^.+-KOM-Minutes-Rev\d+\.pdf$')
 DISPATCH_RETRY_SECONDS = 30
 
 
@@ -48,7 +50,10 @@ def is_generated_output(folder_key, name, upload=None):
 
     With `upload`, the Technical Proposal folder is ignored too (DEC-TP-001): its documents are
     company templates that every build writes the proposal into, never tender evidence.
+    Issued bid kick-off minutes (internal folder) are internal records, not tender evidence either.
     """
+    if folder_key == KOM_MINUTES_FOLDER and KOM_MINUTES_NAME.match(str(name or '')):
+        return True
     if folder_key != OUTPUT_FOLDER:
         return False
     if GENERATED_OUTPUT_NAME.match(str(name or '')):
@@ -269,6 +274,41 @@ def planning_excerpt(quote, actor):
             'location': 'Bid preparation', 'text': ' '.join(facts), 'categories': ['submission', 'technical'],
             'duration_months': f'{duration:f}' if duration else None,
             'requirement': False, 'primary': True, 'name': project.name}, None
+
+
+KOM_CATEGORIES = {
+    'technical_qualification': ['qualification', 'technical'],
+    'commercial_qualification': ['qualification', 'commercial'],
+    'scope_assumption': ['technical', 'qualification'],
+    'schedule': ['submission', 'technical'],
+    'win_theme': ['technical'],
+}
+
+
+def kom_excerpts(quote):
+    """Approved bid kick-off decisions as citable company facts: (excerpts, meta, finding code).
+
+    Only the latest approved KOM revision is read; a draft is never used. The build already
+    enforces access to the proposal and its opportunity.
+    """
+    from .kom import QUALIFICATION_TABLE, kick_off_state, proposal_decisions
+
+    approved, draft = kick_off_state(quote.deal)
+    if approved is None:
+        return [], None, 'KOM_NOT_APPROVED' if draft else 'KOM_NOT_HELD'
+    source = f'Bid kick-off meeting Rev {approved.revision}'
+    excerpts = []
+    for number, decision in enumerate(proposal_decisions(approved), 1):
+        category = decision['category']
+        excerpts.append({
+            'id': f'KOM-{number}', 'kind': 'kom', 'source': source, 'location': f'Decision {number}',
+            'text': decision['text'], 'categories': list(KOM_CATEGORIES.get(category, [])),
+            'requirement': False, 'primary': True, 'name': source, 'kom_category': category,
+            'kom_table': QUALIFICATION_TABLE.get(category, ''), 'reference': decision.get('reference') or '',
+            'justification': decision.get('justification') or ''})
+    meta = {'id': str(approved.pk), 'revision': approved.revision, 'decisions_used': len(excerpts),
+            'draft_pending': draft}
+    return excerpts, meta, 'KOM_DECISIONS_USED' if excerpts else 'KOM_NO_DECISIONS'
 
 
 def _tender(quote, actor, selection, included=None, standard=True):
@@ -2061,6 +2101,18 @@ def _generate(quote, actor, job, report, selection):
             'No Planning project is connected to this opportunity; connect or create one under Preparation › '
             'Planning workspace so the work schedule uses its duration and dates.') if planning_issue == 'PLANNING_NOT_CONNECTED'
             else 'The connected Planning project could not be read with your access; the schedule uses the tender only.'))
+    # Approved bid kick-off decisions are company facts for drafting and the Qualification Statement.
+    kom_pool, kom_meta, kom_code = kom_excerpts(quote)
+    pool.extend(kom_pool)
+    findings.append(finding('WARN' if kom_code == 'KOM_NOT_APPROVED' else 'INFO', kom_code, {
+        'KOM_DECISIONS_USED': f"Bid kick-off meeting Rev {(kom_meta or {}).get('revision')}: "
+                              f"{len(kom_pool)} approved decision(s) used.",
+        'KOM_NO_DECISIONS': f"Bid kick-off meeting Rev {(kom_meta or {}).get('revision')} has no decisions for "
+                            'the proposal.',
+        'KOM_NOT_APPROVED': 'The bid kick-off meeting is still a draft; its decisions are not used until it is '
+                            'approved.',
+        'KOM_NOT_HELD': 'No bid kick-off meeting is recorded for this opportunity.',
+    }[kom_code]))
     latest_sections = {s['key']: s for s in (latest.content.get('sections') or [])} if same_template else {}
     for section in cfg['sections']:
         if section['kind'] not in ('authored', 'evidence', 'not_applicable'):
@@ -2417,6 +2469,7 @@ def _generate(quote, actor, job, report, selection):
                        'author_mode': 'ai' if ai_context is not None else cfg['author'].get('mode', 'ai'),
                        'ai_usage': ai_usage,
                        **({'letter_scope': letter_scope_text} if letter_scope_text else {}),
+                       **({'kick_off': kom_meta} if kom_meta else {}),
                        **({'planning_draft': _planning_draft(tailored_analysis, facts)} if tailored else {}),
                        **({'ai_writer': {'parts': ai_parts, 'failed_parts': ai_failed, 'no_ai_sections': ai_fallback,
                                          'stopped': stop.message if stop.tripped else ''}}
