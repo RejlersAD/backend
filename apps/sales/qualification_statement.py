@@ -137,6 +137,26 @@ def rule_rows(part, pool, facts):
     return rows
 
 
+def kick_off_rows(pool):
+    """Qualifications decided and approved at the bid kick-off meeting (pool items of kind 'kom')."""
+    rows = {'technical': [], 'commercial': []}
+    for item in pool:
+        table = item.get('kom_table') if item.get('kind') == 'kom' else ''
+        text, justification = _clean(item.get('text')), _clean(item.get('justification'))
+        if table in rows and text and justification:
+            rows[table].append({'reference': _clean(item.get('reference'))[:200] or '-', 'qualification': text[:700],
+                                'justification': justification[:250], 'citations': [item['id']]})
+    return rows
+
+
+def _with_kick_off(kick_off, rows, limit):
+    """Kick-off qualifications first, then the other rows that still fit; rows citing only kick-off
+    decisions are dropped as repeats of them."""
+    kom_ids = {c for row in kick_off for c in row['citations']}
+    others = [row for row in rows if not (row['citations'] and set(row['citations']) <= kom_ids)]
+    return (kick_off + others)[:limit]
+
+
 def _ai_rows(rows, allowed, limit):
     kept, dropped = [], 0
     for row in rows or []:
@@ -191,7 +211,19 @@ def qualification_blocks(part, facts, config, technical, commercial):
     return lead, blocks
 
 
-def _result(part, facts, config, technical, commercial, findings):
+def _result(part, facts, config, technical, commercial, findings, kick_off=None):
+    if kick_off and (kick_off['technical'] or kick_off['commercial']):
+        limits = _limits(part)
+        technical = _with_kick_off(kick_off['technical'], technical, limits['technical'])
+        commercial = _with_kick_off(kick_off['commercial'], commercial, limits['commercial'])
+        findings = findings + [finding('INFO', 'KOM_QUALIFICATIONS_USED', (
+            f"{part['heading']}: {len(kick_off['technical']) + len(kick_off['commercial'])} qualification(s) "
+            'from the approved bid kick-off meeting'))]
+        over = sum(max(0, len(kick_off[table]) - limits[table]) for table in ('technical', 'commercial'))
+        if over:
+            findings.append(finding('WARN', 'KOM_QUALIFICATIONS_OVER_LIMIT', (
+                f"{part['heading']}: {over} kick-off qualification(s) do not fit the one-page table and were "
+                'left out; shorten the list in the kick-off meeting')))
     lead, blocks = qualification_blocks(part, facts, config, technical, commercial)
     cited = {c for row in technical + commercial for c in row['citations']}
     return {'lead_blocks': lead, 'blocks': blocks, 'cited': cited, 'findings': findings}
@@ -211,16 +243,17 @@ def draft_qualification(part, pool, standard, facts, config, reviewer_note=''):
     """Draft the qualification statement part. Returns {'lead_blocks', 'blocks', 'cited', 'findings'}."""
     label = part['heading']
     rules = rule_rows(part, pool, facts)
+    kick_off = kick_off_rows(pool)
     findings = _rule_findings(part, facts, label)
     if (config.get('author') or {}).get('mode') == 'deterministic':
         findings.append(finding('INFO', 'DRAFTED_WITHOUT_AI', f'{label}: approved Rejlers qualifications that '
                                                               f'apply to this tender (no AI)'))
-        return _result(part, facts, config, rules['technical'], rules['commercial'], findings)
+        return _result(part, facts, config, rules['technical'], rules['commercial'], findings, kick_off)
     limits = _limits(part)
     excerpts = select_excerpts(part, [item for item in pool if item.get('primary')] or pool, standard,
                                config['author']['excerpt_budget_bytes'])
     if not excerpts:
-        return _result(part, facts, config, rules['technical'], rules['commercial'], findings)
+        return _result(part, facts, config, rules['technical'], rules['commercial'], findings, kick_off)
     style = '\n'.join(filter(None, (config['author']['style'], config['author'].get('rules'))))
     result = _call(_payload(facts, part, excerpts, reviewer_note), SCHEMA,
                    f"{style}\n{part['guidance']}", stop=facts.get('_provider_stop'))
@@ -237,4 +270,5 @@ def draft_qualification(part, pool, standard, facts, config, reviewer_note=''):
                                 f'{label}: {dropped_t + dropped_c} qualification(s) without a tender source '
                                 f'or justification were removed'))
     findings.extend(_open_points(label, proposal.get('open_points')))
-    return _result(part, facts, config, technical or rules['technical'], commercial or rules['commercial'], findings)
+    return _result(part, facts, config, technical or rules['technical'], commercial or rules['commercial'], findings,
+                   kick_off)

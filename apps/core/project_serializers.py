@@ -148,6 +148,8 @@ class ProjectSerializer(serializers.ModelSerializer):
             'tasks_summary', 'milestones_summary', 'is_overdue', 'budget_utilization',
             'team_size', 'created_at', 'updated_at',
         ]
+        # Left out on create, the server assigns the next project number (project_codes.py).
+        extra_kwargs = {'code': {'required': False}}
 
     def get_tasks_summary(self, obj):
         """Get task counts by status"""
