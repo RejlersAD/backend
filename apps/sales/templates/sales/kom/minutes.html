@@ -10,6 +10,7 @@
         @bottom-center { content: element(footer); width: 174mm; }
         @bottom-right {
           content: counter(page) " (" counter(pages) ")";
+          font-family: "Liberation Sans", Arial, Helvetica, sans-serif;
           font-size: 7pt;
           color: #26354e;
           white-space: nowrap;
@@ -95,6 +96,8 @@
       <tbody>
       {% for person in attendees %}
       <tr><td>{{ forloop.counter }}.</td><td>{{ person.name }}</td><td>{{ person.role|default:"-" }}</td></tr>
+      {% empty %}
+      <tr><td>-</td><td colspan="2">Not recorded</td></tr>
       {% endfor %}
       </tbody>
     </table>
@@ -112,7 +115,7 @@
       {% elif item.empty %}
       <div class="muted">{{ item.empty }}</div>
       {% elif not item.notes %}
-      <div class="muted">See the decisions below.</div>
+      <div class="muted">See the decisions and actions below.</div>
       {% endif %}
       {% if item.notes %}<div class="notes"><strong>Discussion:</strong> {{ item.notes }}</div>{% endif %}
     </div>
@@ -140,6 +143,79 @@
     </table>
     {% else %}
     <div class="muted">No decisions were recorded.</div>
+    {% endif %}
+
+    <h2>Bid preparation actions</h2>
+    {% if actions %}
+    <table class="grid">
+      <colgroup>
+        <col style="width: 6%" /><col style="width: 50%" /><col style="width: 20%" />
+        <col style="width: 13%" /><col style="width: 11%" />
+      </colgroup>
+      <thead><tr><th>No.</th><th>Action</th><th>Owner</th><th>Due</th><th>Status</th></tr></thead>
+      <tbody>
+      {% for action in actions %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ action.task }}{% if action.agenda_title %}<br /><span class="source">{{ action.agenda_title }}</span>{% endif %}</td>
+        <td>{{ action.owner|default:"To assign" }}</td>
+        <td>{{ action.due|default:"To agree" }}</td>
+        <td>{% if action.status == "done" %}Done{% else %}Open{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="muted">No actions were recorded.</div>
+    {% endif %}
+
+    <h2>Clarification questions</h2>
+    {% if clarifications %}
+    <table class="grid">
+      <colgroup><col style="width: 6%" /><col style="width: 64%" /><col style="width: 30%" /></colgroup>
+      <thead><tr><th>No.</th><th>Question</th><th>Source</th></tr></thead>
+      <tbody>
+      {% for question in clarifications %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ question.question }}</td>
+        <td>{% if question.source_file %}{{ question.source_file }}{% if question.source_page %}, {{ question.source_page }}{% endif %}{% else %}Bid team{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="muted">No clarification questions were recorded.</div>
+    {% endif %}
+
+    {% if compliance %}
+    <h2>Compliance summary</h2>
+    <table class="grid">
+      <colgroup><col style="width: 70%" /><col style="width: 30%" /></colgroup>
+      <thead><tr><th>Compliance status (bid team)</th><th>Requirements</th></tr></thead>
+      <tbody>
+      {% for row in compliance %}<tr><td>{{ row.label }}</td><td>{{ row.count }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    {% if compliance_items %}
+    <h3>Requirements with a status set by the bid team</h3>
+    <table class="grid">
+      <colgroup>
+        <col style="width: 6%" /><col style="width: 48%" /><col style="width: 16%" /><col style="width: 30%" />
+      </colgroup>
+      <thead><tr><th>No.</th><th>Requirement</th><th>Status</th><th>Note / source</th></tr></thead>
+      <tbody>
+      {% for entry in compliance_items %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ entry.text }}</td>
+        <td>{{ entry.compliance }}</td>
+        <td>{{ entry.note|default:"-" }}<br /><span class="source">{{ entry.source_file }}{% if entry.source_page %}, {{ entry.source_page }}{% endif %}</span></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
     {% endif %}
   </body>
 </html>

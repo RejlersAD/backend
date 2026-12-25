@@ -40,7 +40,7 @@ MAX_ATTEMPTS = 3
 OUTPUT_FOLDER = 'proposal'
 GENERATED_OUTPUT_NAME = re.compile(r'^.+ Technical Proposal\.pdf$')
 KOM_MINUTES_FOLDER = 'internal'
-KOM_MINUTES_NAME = re.compile(r'^.+-KOM-Minutes-Rev\d+\.pdf$')
+KOM_MINUTES_NAME = re.compile(r'^.+-KOM-(?:Minutes-Rev\d+\.pdf|Presentation-Rev\d+\.pptx)$')
 DISPATCH_RETRY_SECONDS = 30
 
 
@@ -50,7 +50,8 @@ def is_generated_output(folder_key, name, upload=None):
 
     With `upload`, the Technical Proposal folder is ignored too (DEC-TP-001): its documents are
     company templates that every build writes the proposal into, never tender evidence.
-    Issued bid kick-off minutes (internal folder) are internal records, not tender evidence either.
+    Issued bid kick-off minutes and presentations (internal folder) are internal records, not tender
+    evidence either.
     """
     if folder_key == KOM_MINUTES_FOLDER and KOM_MINUTES_NAME.match(str(name or '')):
         return True

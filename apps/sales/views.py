@@ -731,6 +731,24 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
         return Response(approve(pk, kom_id, request.user, request.data),
                         headers={'Cache-Control': 'no-store, private'})
 
+    @action(detail=True, methods=['post'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/presentation')
+    def kick_off_presentation(self, request, pk=None, kom_id=None):
+        from .kom import create_presentation
+        return Response(create_presentation(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['get'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/presentation-preview')
+    def kick_off_presentation_preview(self, request, pk=None, kom_id=None):
+        """The filed KOM PowerPoint as a PDF, shown before download (nothing is filed)."""
+        from django.http import HttpResponse
+        from .kom import presentation_preview
+        pdf, name = presentation_preview(pk, kom_id, request.user)
+        response = HttpResponse(pdf, content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="{name}"'
+        response['Cache-Control'] = 'no-store, private'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
     business_approval_actions = {'bid_decision', 'approve_award', 'reject_award', 'kick_off_approve'}
     """
     ViewSet for Deal/Opportunity Management

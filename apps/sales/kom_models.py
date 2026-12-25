@@ -23,7 +23,14 @@ class BidKickOffMeeting(models.Model):
     agenda = models.JSONField(default=list, blank=True)
     decisions = models.JSONField(default=list, blank=True)
     agenda_basis = models.JSONField(default=dict, blank=True)
+    # Tender-derived registers (discipline breakdown, deliverables, requirements), rebuilt with the agenda.
+    registers = models.JSONField(default=dict, blank=True)
+    # Bid-team entries: compliance status by requirement id, clarification questions, bid actions.
+    compliance = models.JSONField(default=dict, blank=True)
+    clarifications = models.JSONField(default=list, blank=True)
+    actions = models.JSONField(default=list, blank=True)
     minutes_file = models.JSONField(default=dict, blank=True)
+    deck_file = models.JSONField(default=dict, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -41,11 +48,13 @@ class BidKickOffMeeting(models.Model):
         ]
 
     def save(self, *args, **kwargs):
-        # An approved revision is frozen; only its own supersession may be recorded.
+        # An approved revision is frozen; only its own supersession, or a presentation generated from its
+        # frozen content, may be recorded.
         if not self._state.adding:
             stored = type(self).objects.filter(pk=self.pk).values_list('status', flat=True).first()
+            fields = set(kwargs.get('update_fields') or ())
             if stored in ('approved', 'superseded') and not (
-                    stored == 'approved' and self.status == 'superseded'
-                    and set(kwargs.get('update_fields') or ()) <= {'status', 'updated_at'}):
+                    (stored == 'approved' and self.status == 'superseded' and fields <= {'status', 'updated_at'})
+                    or (stored == self.status == 'approved' and fields and fields <= {'deck_file', 'updated_at'})):
                 raise ValueError('An approved kick-off meeting is immutable; start a new revision.')
         return super().save(*args, **kwargs)

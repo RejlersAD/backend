@@ -377,7 +377,10 @@ def operation_action(request, view):
                            'bid_preparation_candidates': 'read',
                            # Bid kick-off meeting; approving it is a business approval (business_approval_actions).
                            'kick_off': 'read' if method in ('GET', 'HEAD') else 'update',
-                           'kick_off_update': 'update', 'kick_off_refresh': 'update'}
+                           'kick_off_update': 'update', 'kick_off_refresh': 'update',
+                           'kick_off_presentation': 'update',
+                           # The PDF view of the filed deck: the same right as downloading it.
+                           'kick_off_presentation_preview': 'export'}
         if operation in storage_actions:
             return storage_actions[operation]
     if operation == 'review_assistant' and (view.__class__.__module__, view.__class__.__name__) in {
