@@ -92,6 +92,8 @@ class ProjectSerializer(serializers.ModelSerializer):
     team_size = serializers.IntegerField(read_only=True)
     client_id = serializers.CharField(write_only=True, required=False, max_length=80)
     client_identity = serializers.SerializerMethodField()
+    # Create only: the Sales opportunity this project starts from (linked by the server after saving).
+    source_opportunity_id = serializers.UUIDField(write_only=True, required=False)
 
     def get_client_identity(self, obj):
         from .shared_record_targets import visible_payload
@@ -101,6 +103,8 @@ class ProjectSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         from .shared_record_targets import require_target, validate_project_client
         request = self.context.get('request')
+        if 'source_opportunity_id' in attrs and self.instance:
+            raise serializers.ValidationError({'source_opportunity_id': 'A project starts from an opportunity only when it is created.'})
         if 'client' in self.initial_data or 'client_identity' in self.initial_data:
             raise serializers.ValidationError({'client_id': 'Use the client selector when creating a project.'})
         identifier = attrs.pop('client_id', None)
@@ -138,6 +142,7 @@ class ProjectSerializer(serializers.ModelSerializer):
             'id', 'name', 'code', 'description', 'status', 'priority', 'progress',
             'start_date', 'end_date', 'owner', 'owner_id', 'team_members_data',
             'budget', 'spent', 'client_name', 'client_id', 'client_identity', 'location', 'tags', 'custom_fields',
+            'source_opportunity_id',
             # Project Dashboard fields — added in migration 0002
             'contract_value', 'currency', 'scope_type',
             'tasks_summary', 'milestones_summary', 'is_overdue', 'budget_utilization',

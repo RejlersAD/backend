@@ -1061,6 +1061,13 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
             ],
         })
 
+    @action(detail=False, methods=['get'], url_path='project-candidates')
+    def project_candidates(self, request):
+        """Opportunities from the proposal stage onward without a project: Create Project → Start from opportunity."""
+        from .project_link import project_candidates
+
+        return Response(project_candidates(request.user, request.query_params.get('search', '')))
+
     @action(detail=False, methods=['post'], url_path='export')
     def export(self, request):
         from .opportunity_export import opportunity_export_ids, opportunity_export_response

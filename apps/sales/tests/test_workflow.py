@@ -76,6 +76,69 @@ class OpportunityWorkflowTests(TestCase):
             result={'id': 'file-1'},
         )
 
+    def _award_and_accept_handover(self):
+        submit_qualification(self.opportunity, self.owner)
+        self.opportunity = record_bid_decision(self.opportunity, self.approver, 'bid', 'Strategic client and available capacity')
+        Quote.objects.create(
+            quote_number='PROP-PRE', deal=self.opportunity, client=self.client, status='sent',
+            subtotal=Decimal('1200000'), tax_amount=Decimal('60000'), total_amount=Decimal('1260000'),
+            currency='AED', valid_until=date.today() + timedelta(days=45), prepared_by=self.owner)
+        enter_negotiation(self.opportunity, self.owner)
+        submit_award(self.opportunity, self.owner, reference='PO-PRE', award_date=date.today(),
+                     award_value=Decimal('1235000'), handover_data={'payment_terms': '45 days'})
+        self.opportunity = decide_award(self.opportunity, self.approver, approved=True)
+        handover = self.opportunity.project_handover
+        handover.checklist = {item: True for item in HANDOVER_REQUIRED_ITEMS}
+        handover.save(update_fields=['checklist', 'updated_at'])
+        submit_handover_for_acceptance(handover, self.owner)
+        return handover
+
+    def _pre_award_project(self):
+        from apps.core.project_models import Project
+        project = Project.objects.create(code='PRE-AWARD-1', name='Created at proposal stage', owner=self.owner,
+                                         client=self.client, client_name=self.client.company_name,
+                                         custom_fields={'award_state': 'pre_award'})
+        Deal.objects.filter(pk=self.opportunity.pk).update(pre_award_project=project)
+        self.opportunity.refresh_from_db()
+        return project
+
+    def test_award_conversion_adopts_the_pre_award_project(self):
+        from apps.core.project_models import Project
+
+        handover = self._award_and_accept_handover()
+        pre_award = self._pre_award_project()
+        with self.assertRaises(ValidationError):   # still governed: the handover must be accepted
+            convert_to_project(self.opportunity.pk, self.approver, project_code=None)
+        decide_handover(handover, self.project_manager, accepted=True, comment='Delivery inputs verified')
+        opportunity, project, created = convert_to_project(self.opportunity.pk, self.approver, project_code=None)
+        self.assertEqual(project.pk, pre_award.pk)   # adopted, not duplicated
+        self.assertEqual(Project.objects.count(), 1)
+        self.assertEqual(project.code, 'PRE-AWARD-1')   # keeps its code
+        self.assertEqual((project.owner_id, project.contract_value), (self.project_manager.pk, Decimal('1235000')))
+        self.assertEqual((project.custom_fields['award_state'], project.custom_fields['award_reference']),
+                         ('awarded', 'PO-PRE'))
+        self.assertEqual((opportunity.stage, opportunity.converted_project_id), ('converted', project.pk))
+        self.assertTrue(Estimate.objects.filter(project=project, kind='awarded').exists())
+        event = OpportunityAuditEvent.objects.get(opportunity=self.opportunity, event_type='project_converted')
+        self.assertTrue(event.data['adopted_pre_award_project'])
+
+    def test_no_go_cancels_the_pre_award_project(self):
+        submit_qualification(self.opportunity, self.owner)
+        self.opportunity = record_bid_decision(self.opportunity, self.approver, 'bid', 'Strategic client')
+        project = self._pre_award_project()
+        record_bid_decision(self.opportunity, self.approver, 'no_bid', 'Capacity withdrawn', expected_decision='bid')
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'cancelled')
+
+    def test_ceo_no_go_cancels_the_pre_award_project(self):
+        submit_qualification(self.opportunity, self.owner)
+        self.opportunity = record_bid_decision(self.opportunity, self.approver, 'bid', 'Strategic client')
+        project = self._pre_award_project()
+        grant_sales_actions(self.owner, 'sales_opportunities')
+        record_ceo_decision(self.opportunity, self.owner, 'no_go', 'Strategy changed')
+        project.refresh_from_db()
+        self.assertEqual(project.status, 'cancelled')
+
     def test_governed_award_converts_exactly_once(self):
         submit_qualification(self.opportunity, self.owner)
         self.opportunity = record_bid_decision(self.opportunity, self.approver, 'bid', 'Strategic client and available capacity')

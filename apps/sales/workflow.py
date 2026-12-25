@@ -229,6 +229,9 @@ def record_bid_decision(opportunity, actor, decision, reason='', expected_decisi
     )
     if decision in {'bid', 'conditional_bid'}:
         _connect_planning_at_go(opportunity, actor)
+    else:
+        from .project_link import cancel_pre_award_project
+        cancel_pre_award_project(opportunity, actor, reason)
     return opportunity
 
 
@@ -295,6 +298,9 @@ def record_ceo_decision(opportunity, actor, decision, reason=''):
         reason=note,
         data={'decision': 'approved' if approved else 'rejected'},
     )
+    if not approved:
+        from .project_link import cancel_pre_award_project
+        cancel_pre_award_project(opportunity, actor, note)
     return opportunity
 
 
@@ -314,6 +320,9 @@ def close_opportunity(opportunity, actor, *, outcome, reason):
         opportunity, actor, 'opportunity_closed', from_stage=old, to_stage=outcome,
         reason=reason, data={'outcome': outcome},
     )
+    from .project_link import cancel_pre_award_project
+    with transaction.atomic():
+        cancel_pre_award_project(opportunity, actor, reason)
     return opportunity
 
 
@@ -476,37 +485,56 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
         raise ValidationError({'handover': 'A formal project handover is required before conversion.'}) from exc
     if handover.status != 'accepted':
         raise ValidationError({'handover': 'The nominated Project Manager must accept the complete handover.'})
-    if not project_code:
-        raise ValidationError({'project_code': 'A reserved project code is required.'})
-    if Project.objects.filter(code=project_code).exists():
-        raise ValidationError({'project_code': 'This project code is already in use.'})
+    from .project_link import adopt_pre_award_project
+
+    # A project created from this opportunity before award is adopted, not duplicated; it keeps its code.
+    adopted = adopt_pre_award_project(opportunity)
+    if adopted is None:
+        if not project_code:
+            raise ValidationError({'project_code': 'A reserved project code is required.'})
+        if Project.objects.filter(code=project_code).exists():
+            raise ValidationError({'project_code': 'This project code is already in use.'})
 
     start = opportunity.expected_start_date or opportunity.award_date
     end = start + timedelta(days=30 * opportunity.project_duration_months) if start and opportunity.project_duration_months else None
     owner = require_project_manager(handover.project_manager)
-    project = Project.objects.create(
-        code=project_code,
-        name=project_name or opportunity.deal_name,
-        description=opportunity.description,
-        status='planning',
-        owner=owner,
-        start_date=start,
-        end_date=end,
-        contract_value=opportunity.award_value,
-        currency=opportunity.currency,
-        scope_type=opportunity.scope_type,
-        client_name=opportunity.client.company_name,
-        client=opportunity.client,
-        location=opportunity.location,
-        tags=opportunity.tags,
-        custom_fields={
-            **opportunity.handover_data,
-            'source_opportunity_id': str(opportunity.id),
-            'source_opportunity_code': opportunity.deal_code,
-            'award_reference': opportunity.award_reference,
-            'mobilisation_status': 'pending',
-        },
-    )
+    award_fields = {
+        **opportunity.handover_data,
+        'source_opportunity_id': str(opportunity.id),
+        'source_opportunity_code': opportunity.deal_code,
+        'award_reference': opportunity.award_reference,
+        'mobilisation_status': 'pending',
+    }
+    if adopted is not None:
+        project = adopted
+        project.owner = owner
+        project.contract_value = opportunity.award_value
+        project.currency = opportunity.currency or project.currency
+        project.start_date = project.start_date or start
+        project.end_date = project.end_date or end
+        if project.status == 'cancelled':
+            project.status = 'planning'
+        project.custom_fields = {**(project.custom_fields or {}), **award_fields, 'award_state': 'awarded'}
+        project.save(update_fields=['owner', 'contract_value', 'currency', 'start_date', 'end_date', 'status',
+                                    'custom_fields', 'updated_at'])
+    else:
+        project = Project.objects.create(
+            code=project_code,
+            name=project_name or opportunity.deal_name,
+            description=opportunity.description,
+            status='planning',
+            owner=owner,
+            start_date=start,
+            end_date=end,
+            contract_value=opportunity.award_value,
+            currency=opportunity.currency,
+            scope_type=opportunity.scope_type,
+            client_name=opportunity.client.company_name,
+            client=opportunity.client,
+            location=opportunity.location,
+            tags=opportunity.tags,
+            custom_fields=award_fields,
+        )
     ProjectMember.objects.get_or_create(project=project, user=owner, defaults={'role': 'project_manager'})
     Estimate.objects.create(
         project=project,
@@ -536,6 +564,7 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
     _audit(opportunity, actor, 'project_converted', from_stage=old, to_stage='converted', data={
         'project_id': project.id, 'project_code': project.code,
         'planning_project_id': planning.pk if planning else None,
+        'adopted_pre_award_project': adopted is not None,
     })
     return opportunity, project, True
 
