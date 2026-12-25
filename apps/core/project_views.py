@@ -123,11 +123,20 @@ class ProjectViewSet(viewsets.ModelViewSet):
         return self.get_paginated_response(data) if page is not None else Response(data)
 
     def perform_create(self, serializer):
-        """Set owner to current user if not specified"""
-        if 'owner' not in serializer.validated_data:
-            serializer.save(owner=self.request.user)
-        else:
-            serializer.save()
+        """Set owner to current user if not specified. A project started from a Sales opportunity is
+        linked to it (and to its Planning project) in the same transaction."""
+        from django.db import transaction
+
+        source = serializer.validated_data.pop('source_opportunity_id', None)
+        with transaction.atomic():
+            if 'owner' not in serializer.validated_data:
+                project = serializer.save(owner=self.request.user)
+            else:
+                project = serializer.save()
+            if source is not None:
+                from apps.sales.project_link import link_new_project
+                link_new_project(project, source, self.request.user)
+                project.refresh_from_db()   # the response shows the client and link fields just set
 
     def destroy(self, request, *args, **kwargs):
         from .project_deletion import PermanentProjectDeleteSerializer, delete_project

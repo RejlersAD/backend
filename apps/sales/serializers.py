@@ -346,7 +346,7 @@ class DealListSerializer(serializers.ModelSerializer):
             'owner_name', 'ai_win_probability', 'created_at', 'days_in_stage',
             'scope_type', 'location', 'client_reference', 'submission_due_date',
             'next_action_date', 'bid_decision', 'award_status', 'award_value',
-            'converted_project', 'stage_entered_at',
+            'converted_project', 'pre_award_project', 'stage_entered_at',
             'framework', 'framework_number', 'client_contact', 'disciplines',
             'estimated_hours', 'delivery_office', 'opportunity_source', 'service_categories',
             'next_action', 'risk_level',
@@ -496,6 +496,8 @@ class DealCreateSerializer(serializers.ModelSerializer):
             'award_submitted_at', 'award_approved_by', 'award_approved_at',
             'award_rejection_reason', 'converted_project', 'converted_by',
             'converted_at', 'actual_close_date',
+            # Set only by Create Project → Start from opportunity (project_link.link_new_project).
+            'pre_award_project',
         ]
 
     def _actor(self):
@@ -665,6 +667,8 @@ class ProjectHandoverSerializer(serializers.ModelSerializer):
     owner_name = serializers.CharField(source='owner.get_full_name', read_only=True)
     project_manager_name = serializers.CharField(source='project_manager.get_full_name', read_only=True)
     accepted_by_name = serializers.CharField(source='accepted_by.get_full_name', read_only=True)
+    # The project created before award; conversion adopts it, so no new project code is needed.
+    pre_award_project = serializers.ReadOnlyField(source='opportunity.pre_award_project_id')
 
     def validate_project_manager(self, value):
         from .workflow import require_project_manager

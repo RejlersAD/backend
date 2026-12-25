@@ -107,9 +107,13 @@ def _sales(user, projects, allowed, rows):
         return {}, _department('sales', status='restricted', count=None)
     deals, handovers = {}, {}
     if can_deals:
-        deals = {str(row['converted_project_id']): str(row['pk']) for row in _visible(
-            Deal.objects.filter(converted_project_id__in=projects), user, 'sales', 'owner',
-        ).values('pk', 'converted_project_id')}
+        from django.db.models import Q
+        # The converted opportunity, or the one a pre-award project was created from.
+        for row in _visible(Deal.objects.filter(Q(converted_project_id__in=projects) | Q(pre_award_project_id__in=projects)),
+                            user, 'sales', 'owner').values('pk', 'converted_project_id', 'pre_award_project_id'):
+            for linked in (row['pre_award_project_id'], row['converted_project_id']):
+                if linked:
+                    deals[str(linked)] = str(row['pk'])
     if can_handovers:
         handovers = {str(row['project_id']): str(row['pk']) for row in
                      ProjectHandover.objects.filter(project_id__in=projects).values('pk', 'project_id')}

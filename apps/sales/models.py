@@ -469,6 +469,12 @@ class Deal(TimeStampedModel, SoftDeleteModel):
         'core.Project', on_delete=models.PROTECT, null=True, blank=True,
         related_name='source_sales_opportunity',
     )
+    # A project created from this opportunity before award (Create Project → Start from opportunity).
+    # Set only by the server; the governed award conversion adopts it as `converted_project`.
+    pre_award_project = models.OneToOneField(
+        'core.Project', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='pre_award_opportunity',
+    )
     converted_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='sales_opportunities_converted',
