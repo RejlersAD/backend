@@ -102,6 +102,16 @@ class OpportunityWorkflowTests(TestCase):
         self.opportunity.refresh_from_db()
         return project
 
+    def test_award_conversion_without_a_code_assigns_the_next_project_number(self):
+        from apps.core.project_models import Project
+
+        handover = self._award_and_accept_handover()
+        decide_handover(handover, self.project_manager, accepted=True, comment='Delivery inputs verified')
+        Project.objects.create(code='5901226', name='Invented earlier project', owner=self.project_manager)
+        opportunity, project, created = convert_to_project(self.opportunity.pk, self.approver, project_code=None)
+        self.assertTrue(created)
+        self.assertEqual(project.code, '5901227')
+
     def test_award_conversion_adopts_the_pre_award_project(self):
         from apps.core.project_models import Project
 

@@ -489,11 +489,9 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
 
     # A project created from this opportunity before award is adopted, not duplicated; it keeps its code.
     adopted = adopt_pre_award_project(opportunity)
-    if adopted is None:
-        if not project_code:
-            raise ValidationError({'project_code': 'A reserved project code is required.'})
-        if Project.objects.filter(code=project_code).exists():
-            raise ValidationError({'project_code': 'This project code is already in use.'})
+    # Without a code the next company project number is assigned (decision 2026-12-25).
+    if adopted is None and project_code and Project.objects.filter(code=project_code).exists():
+        raise ValidationError({'project_code': 'This project code is already in use.'})
 
     start = opportunity.expected_start_date or opportunity.award_date
     end = start + timedelta(days=30 * opportunity.project_duration_months) if start and opportunity.project_duration_months else None
@@ -518,8 +516,12 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
         project.save(update_fields=['owner', 'contract_value', 'currency', 'start_date', 'end_date', 'status',
                                     'custom_fields', 'updated_at'])
     else:
-        project = Project.objects.create(
-            code=project_code,
+        from apps.core.project_codes import save_with_next_code
+
+        def create(code):
+            return Project.objects.create(code=code, **new_fields)
+
+        new_fields = dict(
             name=project_name or opportunity.deal_name,
             description=opportunity.description,
             status='planning',
@@ -535,6 +537,7 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
             tags=opportunity.tags,
             custom_fields=award_fields,
         )
+        project = create(project_code) if project_code else save_with_next_code(create)
     ProjectMember.objects.get_or_create(project=project, user=owner, defaults={'role': 'project_manager'})
     Estimate.objects.create(
         project=project,
