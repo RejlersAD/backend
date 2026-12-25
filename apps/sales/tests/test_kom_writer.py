@@ -217,3 +217,76 @@ class WrittenSlidesTests(SimpleTestCase):
         self.assertIn('Scope of work – package quantities', titles)
         self.assertNotIn('Tender at a glance', texts)
         self.assertFalse(any(text.startswith('Sources:') for text in texts))
+
+
+GROUPS = [('Client intent', ['Engineering contract for the fields', 'Detail design and procurement support']),
+          ('What is bought', ['Technical packages for each well', 'Site visits to the existing facilities']),
+          ('Work split', ['The consultant prepares the packages', 'The contractor builds from them'])]
+STEPS = [('Verify documents', 'Check the technical documents and raise clarifications'),
+         ('Site visits', 'Visit the fields and confirm the existing data'),
+         ('Detailed design', 'Prepare the design for each package'),
+         ('Technical package', 'Compile the deliverables for the contractor')]
+SLIDE_WIDTH, SLIDE_HEIGHT = 13.34, 7.5
+
+
+class DesignTests(SimpleTestCase):
+    """The varied designs: each fits the slide or draws nothing; the choice is stable per opportunity."""
+
+    def _deck(self):
+        from apps.sales.kom_pptx import Deck
+
+        return Deck()
+
+    def _inside(self, deck):
+        for slide in deck.prs.slides:
+            for shape in slide.shapes:
+                right, bottom = (shape.left + shape.width) / 914400, (shape.top + shape.height) / 914400
+                self.assertLessEqual(right, SLIDE_WIDTH, shape.name)
+                self.assertLessEqual(bottom, SLIDE_HEIGHT, shape.name)
+
+    def test_every_design_draws_one_slide_inside_the_page(self):
+        deck = self._deck()
+        self.assertTrue(deck.cards('Objectives', GROUPS, 'band'))
+        self.assertTrue(deck.cards('Objectives', GROUPS, 'rule', strip=[('Areas', 'North and South'), ('Life', '25 years')]))
+        self.assertTrue(deck.cards('Objectives', GROUPS, 'bar', foot='Common services: power and telecom'))
+        self.assertTrue(deck.chevrons('Approach', STEPS, GROUPS[:2]))
+        self.assertTrue(deck.steps('Approach', STEPS, GROUPS[:2]))
+        self.assertTrue(deck.callout_table('Background', ['Area', 'What exists'], [2, 5],
+                                           [['North', 'Wells and flowlines'], ['South', 'A cluster']],
+                                           'Why the work is needed', ['Old wells are replaced']))
+        self.assertTrue(deck.timeline('Schedule', [('Kick-off', 'TBC'), ('Clarifications', 'TBC'),
+                                                   ('Bid submission', '10 Mar 2027')]))
+        self.assertEqual(len(deck.prs.slides), 7)
+        self._inside(deck)
+
+    def test_content_that_does_not_fit_draws_nothing(self):
+        deck = self._deck()
+        self.assertFalse(deck.cards('One group', GROUPS[:1], 'band'))             # cards need two groups or more
+        self.assertFalse(deck.cards('Too much', [(f'Group {n}', ['A long point about the work ' * 12] * 6)
+                                                 for n in range(8)], 'band'))
+        self.assertFalse(deck.chevrons('Approach', [('Interdisciplinaryengineeringcoordination', 'x')] * 4, []))
+        self.assertFalse(deck.timeline('Schedule', [('Milestone', 'TBC')] * 12))
+        self.assertEqual(len(deck.prs.slides), 0)
+
+    def test_the_design_is_stable_per_opportunity_and_varies_between_opportunities(self):
+        from apps.sales.kom_slides import choose
+
+        def pick(seed, last=None):
+            deck = self._deck()
+            deck.seed, deck.last_design = seed, last
+            choose(deck, 'objectives', [(name, lambda: True) for name in ('band', 'rule', 'bar', 'panel')])
+            return deck.last_design
+
+        self.assertEqual(pick('opportunity-1'), pick('opportunity-1'))
+        self.assertGreater(len({pick(f'opportunity-{n}') for n in range(12)}), 1)
+        first = pick('opportunity-1')
+        self.assertNotEqual(pick('opportunity-1', last=first), first)   # never the same design twice in a row
+
+    def test_a_design_that_does_not_fit_gives_way_to_the_next(self):
+        from apps.sales.kom_slides import choose
+
+        deck = self._deck()
+        drawn = []
+        self.assertTrue(choose(deck, 'schedule', [('timeline', lambda: False),
+                                                  ('table', lambda: drawn.append('table'))]))
+        self.assertEqual((drawn, deck.last_design), (['table'], 'table'))

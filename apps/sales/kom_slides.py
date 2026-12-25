@@ -7,6 +7,7 @@ the writer's; quantities come from the tender sheet reader; layout comes from th
 """
 from __future__ import annotations
 
+import hashlib
 import re
 
 WRITER_NOTE = 'Slide text written by RADAI\'s AI writer from the cited tender text: check it before the meeting.'
@@ -65,6 +66,29 @@ def slide_notes(content, item=None, extra=()):
     lines += [f"- [{cite}] {ref.get('source')}{', ' + ref['location'] if ref.get('location') else ''}: {ref.get('text')}"
               for cite, ref in (content.get('refs') or {}).items()]
     return lines
+
+
+def choose(deck, key, options):
+    """Draw component `key` in one of its designs: options [(design, draw)] where draw() returns False
+    when its content does not fit (nothing drawn). The first design tried depends on the tender (deck.seed),
+    so tenders look different while a rebuild of the same tender looks the same; the design of the slide
+    before is tried last. The last option always draws (a table or the grouped-points panel)."""
+    options = [option for option in options if option[1]]
+    if not options:
+        return False
+    start = int(hashlib.sha1(f'{deck.seed}:{key}'.encode()).hexdigest(), 16) % len(options)
+    ordered = options[start:] + options[:start]
+    ordered.sort(key=lambda option: option[0] == deck.last_design)
+    for design, draw in ordered:
+        if draw() is not False:
+            deck.last_design = design
+            return True
+    return False
+
+
+def _split(text):
+    parts = [part.strip() for part in re.split(r';\s+', text or '') if part.strip()]
+    return [part[0].upper() + part[1:] for part in parts]
 
 
 def _groups(content, field='groups'):
@@ -136,7 +160,15 @@ def _scope(deck, item, content, registers):
     areas = list(dict.fromkeys(entry[3] for entry in table))
     if sheets and len(areas) == 2 and all(areas):
         parts = [(area.upper(), columns, widths, [entry[:3] for entry in table if entry[3] == area]) for area in areas]
-        if deck.twin(item['title'], parts[0], parts[1], foot=foot, source=source, notes=notes):
+        # Figure tiles: counts of the package rows (never sums of tender quantities).
+        strip = [('Work packages', str(len(table)))] + [(f'{area} packages', str(len(part[3])))
+                                                       for area, part in zip(areas, parts)]
+        unclear = sum(1 for sheet in sheets.values() if sheet.get('issues'))
+        if unclear:
+            strip.append(('Sheets to clarify', str(unclear)))
+        if deck.twin(item['title'], parts[0], parts[1], foot=foot, source=source, notes=notes, strip=strip) or \
+                deck.twin(item['title'], parts[0], parts[1], foot=foot, source=source, notes=notes):
+            deck.last_design = 'twin'
             return True
     if sheets and any(areas):
         columns, widths = ['Area', 'Pkg', 'Work package', 'Tender quantity'], [1.5, 0.8, 4.6, 4.85]
@@ -149,14 +181,6 @@ def _scope(deck, item, content, registers):
     return True
 
 
-def _tables(deck, item, content, rows, columns, widths, after=()):
-    if not rows:
-        return False
-    deck.table(item['title'], columns, widths, rows, notes=slide_notes(content, item),
-               source=source_line(content.get('refs')), after=after)
-    return True
-
-
 def render(deck, item, slides, registers, row):
     """Draw agenda component `item` from the writer's content; False when there is none."""
     key = item['key']
@@ -165,12 +189,25 @@ def render(deck, item, slides, registers, row):
     if not content:
         return False
     source, notes = source_line(content.get('refs')), slide_notes(content, item)
+    title = item['title']
+
+    def cards(groups, style, strip=(), foot=''):
+        return lambda: deck.cards(title, groups, style, strip=strip, foot=foot, source=source, notes=notes)
+
+    def panel(groups, side=None):
+        return lambda: deck.panel(title, groups, side=side, source=source, notes=notes)
+
+    def table(rows, columns, widths, after=()):
+        return lambda: deck.table(title, columns, widths, rows, notes=notes, source=source, after=after)
+
     if key == 'introduction':
         glance = [[entry['label'], entry['value']] for entry in content.get('glance') or []]
-        deck.panel(item['title'], _groups(content),
-                   side=('Tender at a glance', ['Parameter', 'Tender basis'], [2.0, 3.5], glance) if glance else None,
-                   source=source, notes=notes)
-        return True
+        groups = _groups(content)
+        strip = [tuple(entry) for entry in glance] if 2 <= len(glance) <= 6 else ()
+        side = ('Tender at a glance', ['Parameter', 'Tender basis'], [2.0, 3.5], glance) if glance else None
+        return choose(deck, key, [('band', strip and cards(groups, 'band', strip)),
+                                  ('rule', strip and cards(groups, 'rule', strip)),
+                                  ('panel', panel(groups, side))])
     if key in ('objectives', 'inputs'):
         groups = _groups(content)
         if key == 'inputs':
@@ -179,30 +216,49 @@ def render(deck, item, slides, registers, row):
             agreed = [entry for entry in row.decisions or [] if entry.get('category') in QUALIFICATION_CATEGORIES]
             if agreed:
                 groups.append(('Agreed in the meeting', [f'Qualifications and assumptions: {len(agreed)} (see KOM decisions)']))
-        deck.panel(item['title'], groups, source=source, notes=notes)
-        return True
+        return choose(deck, key, [('band', cards(groups, 'band')), ('rule', cards(groups, 'rule')),
+                                  ('bar', cards(groups, 'bar')), ('panel', panel(groups))])
     if key == 'background':
         why = [entry['text'] for entry in content.get('why') or []]
+        rows = [[entry['area'], entry['item'], entry['description']] for entry in content.get('rows') or []]
+        if not rows:
+            return False
+        columns, widths = ['Area', 'Existing facility', 'What exists'], [2.2, 2.9, 6.65]
         after = ([('Why the work is needed', 'bold')] + [(f'•  {text}', '') for text in why]) if why else ()
-        return _tables(deck, item, content, [[entry['area'], entry['item'], entry['description']]
-                                             for entry in content.get('rows') or []],
-                       ['Area', 'Existing facility', 'What exists'], [2.2, 2.9, 6.65], after)
+        return choose(deck, key, [
+            ('callout', why and (lambda: deck.callout_table(title, columns, widths, rows, 'Why the work is needed',
+                                                            why, source=source, notes=notes))),
+            ('table', table(rows, columns, widths, after))])
     if key == 'scope':
         return _scope(deck, item, content, registers)
     if key == 'approach':
         steps = [(entry['title'], entry['detail']) for entry in content.get('steps') or []]
-        deck.flow(f"{item['title']}: proposed execution route", steps, _groups(content), source=source, notes=notes)
-        return True
+        groups, heading = _groups(content), f"{title}: proposed execution route"
+        return choose(deck, key, [
+            ('chevrons', steps and (lambda: deck.chevrons(heading, steps, groups, source=source, notes=notes))),
+            ('steps', steps and (lambda: deck.steps(heading, steps, groups, source=source, notes=notes))),
+            ('flow', lambda: deck.flow(heading, steps, groups, source=source, notes=notes))])
     if key == 'facilities':
         common = [entry['text'] for entry in content.get('common') or []]
-        return _tables(deck, item, content, [[entry['area'], entry['existing'], entry['change']]
-                                             for entry in content.get('rows') or []],
-                       ['Area', 'Existing', 'New or modified scope'], [2.6, 4.0, 5.15],
-                       [('Common engineering services: ' + '  •  '.join(common), '')] if common else ())
+        entries = content.get('rows') or []
+        if not entries:
+            return False
+        foot = ('Common engineering services: ' + '  •  '.join(common)) if common else ''
+        groups = [(entry['area'], [f"Existing: {entry['existing']}", f"New or modified: {entry['change']}"])
+                  for entry in entries]
+        return choose(deck, key, [
+            ('bar', cards(groups, 'bar', foot=foot)), ('band', cards(groups, 'band', foot=foot)),
+            ('table', table([[entry['area'], entry['existing'], entry['change']] for entry in entries],
+                            ['Area', 'Existing', 'New or modified scope'], [2.6, 4.0, 5.15],
+                            [(foot, '')] if foot else ()))])
     if key == 'disciplines':
-        drawn = _tables(deck, item, content, [[entry['discipline'], entry['activities'], entry['deliverables']]
-                                              for entry in content.get('rows') or []],
-                        ['Discipline', 'Key activities', 'Deliverables'], [2.3, 5.6, 3.85])
+        entries = content.get('rows') or []
+        groups = [(entry['discipline'], [entry['activities'], f"Deliverables: {entry['deliverables']}"])
+                  for entry in entries]
+        drawn = bool(entries) and choose(deck, key, [
+            ('band', cards(groups, 'band')),
+            ('table', table([[entry['discipline'], entry['activities'], entry['deliverables']] for entry in entries],
+                            ['Discipline', 'Key activities', 'Deliverables'], [2.3, 5.6, 3.85]))])
         support = (slides or {}).get('support')
         if drawn and support:
             people = [(f"{entry['experience']}: {entry['roles']}", '') for entry in support.get('personnel') or []]
@@ -212,6 +268,7 @@ def render(deck, item, slides, registers, row):
                 deck.table(f"{item['title']}: management and support", ['Function', 'Key activities', 'Outputs'],
                            [2.8, 5.3, 3.65], rows, notes=slide_notes(support), source=source_line(support.get('refs')),
                            after=after)
+                deck.last_design = 'table'
             elif people:
                 deck.panel(f"{item['title']}: management and support",
                            [('Key personnel: minimum experience', [text for text, _ in people])],
@@ -226,9 +283,11 @@ def render(deck, item, slides, registers, row):
         foot = status[0][0] if status else ''
         if not rows:
             return False
+        deck.last_design = 'table'
         if software and deck.twin(item['title'], ('Engineering basis', ['Topic', 'Requirement'], [1.7, 4.05], rows),
                                   ('Software required by the tender', ['Discipline', 'Software'], [1.7, 4.05], software),
                                   foot=foot, source=source, notes=notes):
+            deck.last_design = 'twin'
             return True
         deck.table(item['title'], ['Topic', 'Requirement'], [2.6, 9.15], rows, notes=notes, source=source,
                    after=[(foot, '')] if foot else ())
@@ -238,12 +297,21 @@ def render(deck, item, slides, registers, row):
         return True
     if key == 'deliverables':
         listed = registers.get('deliverables') or []
-        after = [(f'Deliverables register: {len(listed)} entries in the KOM record. Quantities and hours are '
-                  'estimated by the disciplines.', '')] if listed else ()
-        return _tables(deck, item, content, [[entry['discipline'], entry['groups'], 'TBC']
-                                             for entry in content.get('rows') or []],
-                       ['Discipline', 'Main deliverable groups', 'Qty / hours'], [2.6, 7.65, 1.5], after)
+        entries = content.get('rows') or []
+        if not entries:
+            return False
+        note = (f'Deliverables register: {len(listed)} entries in the KOM record. ' if listed else '') + \
+            'Quantities and hours are estimated by the disciplines (TBC).'
+        groups = [(entry['discipline'], _split(entry['groups'])) for entry in entries]
+        return choose(deck, key, [
+            ('rule', cards(groups, 'rule', foot=note)),
+            ('table', table([[entry['discipline'], entry['groups'], 'TBC'] for entry in entries],
+                            ['Discipline', 'Main deliverable groups', 'Qty / hours'], [2.6, 7.65, 1.5], [(note, '')]))])
     if key == 'schedule':
-        return _tables(deck, item, content, [[entry['milestone'], entry['status']] for entry in content.get('rows') or []],
-                       ['Milestone', 'Date / status'], [4.6, 7.15])
+        entries = [[entry['milestone'], entry['status']] for entry in content.get('rows') or []]
+        if not entries:
+            return False
+        return choose(deck, key, [
+            ('timeline', lambda: deck.timeline(title, [tuple(entry) for entry in entries], source=source, notes=notes)),
+            ('table', table(entries, ['Milestone', 'Date / status'], [4.6, 7.15]))])
     return False

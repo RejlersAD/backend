@@ -15,6 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from lxml import etree
+from pptx.enum.dml import MSO_THEME_COLOR as THEME
 from pptx.oxml.ns import qn
 from rest_framework.exceptions import ValidationError
 
@@ -37,6 +38,9 @@ LINE_CHARS = 105            # characters per body line at BODY_PT across the bod
 BODY_LINES = 16             # body lines per slide (with paragraph spacing)
 TABLE_HEIGHT = 5.55         # inches of table per slide
 SIDE_LEFT, SIDE_WIDTH = 7.09, 5.5   # the right-hand table of a two-part slide
+# Varied designs: shapes in the template's theme colours (accent 1 navy, accent 6 teal, background 1).
+CARD_GAP, BULLET_INDENT = 0.22, 0.16
+PARA_GAP, LINE_SPACING = 0.35, 1.22      # space before a paragraph (ems); line height (ems)
 
 
 class DeckTemplateError(ValidationError):
@@ -144,12 +148,32 @@ def _text_lines(text, width, size):
     return max(1, len(textwrap.wrap(str(text), width=per)))
 
 
+def _block(paragraphs, width):
+    """Estimated height in inches of paragraphs [(text, size, bold, colour, bullet)] across `width`."""
+    total = 0
+    for index, (text, size, bold, _, bullet) in enumerate(paragraphs):
+        per = max(6, int((width - (BULLET_INDENT if bullet else 0)) * 72 / (size * (0.55 if bold else 0.52))))
+        lines = max(1, len(textwrap.wrap(str(text), width=per)))
+        total += lines * size * LINE_SPACING / 72 + (size * PARA_GAP / 72 if index else 0)
+    return total
+
+
+def _foot_height(foot):
+    return _text_lines(foot, WIDTH, 11) * 11 * 1.3 / 72 + 0.14 if foot else 0
+
+
+GRIDS = {1: [(1, 1)], 2: [(1, 2)], 3: [(1, 3)], 4: [(1, 4), (2, 2)], 5: [(2, 3)], 6: [(2, 3)],
+         7: [(2, 4)], 8: [(2, 4)]}
+
+
 class Deck:
     def __init__(self):
         from pptx.util import Pt
 
         self.Pt = Pt
         self.prs, self.layouts = _presentation()
+        self.seed = ''           # varies the designs per tender (kom_slides.choose)
+        self.last_design = None  # the design of the last written slide, so the next one differs
 
     def _titled(self, layout, title, keep_body=True):
         slide = self.prs.slides.add_slide(self.layouts[layout])
@@ -382,11 +406,16 @@ class Deck:
             self.source(slide, source)
             _notes(slide, notes)
 
-    def twin(self, title, left, right, foot='', source='', notes=()):
-        """Two tables side by side: left/right = (caption, columns, widths, rows). False (nothing added)
-        when they do not fit one slide at 10 pt or more; the caller then uses one table."""
+    def twin(self, title, left, right, foot='', source='', notes=(), strip=()):
+        """Two tables side by side: left/right = (caption, columns, widths, rows), with an optional row of
+        figure tiles above them (strip: [(label, value)]). False (nothing added) when they do not fit one
+        slide at 10 pt or more; the caller then uses one table."""
         half = (WIDTH - 0.25) / 2
-        room = BODY_BOTTOM - BODY_TOP - 0.4 - (0.55 if foot else 0)
+        strip_plan = self._strip_plan(strip) if strip else None
+        if strip and strip_plan is None:
+            return False
+        top = BODY_TOP + (strip_plan[3] + 0.2 if strip_plan else 0)
+        room = BODY_BOTTOM - top - 0.4 - (0.55 if foot else 0)
         parts = []
         for caption, columns, widths, rows in (left, right):
             scale = half / sum(widths)
@@ -397,13 +426,15 @@ class Deck:
         if size is None:
             return False
         slide = self._titled('table', title, keep_body=False)
+        if strip_plan:
+            self._draw_strip(slide, strip, strip_plan, BODY_TOP)
         heights = []
         for index, (caption, columns, widths, rows) in enumerate(parts):
             left_at = LEFT + index * (half + 0.25)
-            self.textbox(slide, left_at, BODY_TOP, half, 0.35, [(caption, 14, 'bold')])
-            heights.append(self.place_table(slide, left_at, BODY_TOP + 0.4, columns, widths, rows, size))
+            self.textbox(slide, left_at, top, half, 0.35, [(caption, 14, 'bold')])
+            heights.append(self.place_table(slide, left_at, top + 0.4, columns, widths, rows, size))
         if foot:
-            self.textbox(slide, LEFT, BODY_TOP + 0.4 + max(heights) + 0.12, WIDTH, 0.5, [(foot, 11, '')])
+            self.textbox(slide, LEFT, top + 0.4 + max(heights) + 0.12, WIDTH, 0.5, [(foot, 11, '')])
         self.source(slide, source)
         _notes(slide, notes)
         return True
@@ -451,6 +482,318 @@ class Deck:
         self._fill_body(slide, LEFT, below, WIDTH, BODY_BOTTOM - below, entries, size)
         self.source(slide, source)
         _notes(slide, notes)
+
+    # --- varied designs: each returns False and adds nothing when its content does not fit ---------
+
+    def _shape(self, slide, kind, left, top, width, height, fill=None):
+        from pptx.enum.shapes import MSO_SHAPE
+
+        shape = slide.shapes.add_shape(getattr(MSO_SHAPE, kind), _inches(left), _inches(top),
+                                       _inches(width), _inches(height))
+        if fill is None:
+            shape.fill.background()
+        else:
+            shape.fill.solid()
+            shape.fill.fore_color.theme_color = fill
+        shape.line.fill.background()
+        shape.shadow.inherit = False
+        return shape
+
+    def _write(self, shape, paragraphs, margin=0.1, top=0.08, bottom=0.08, anchor='top', align='left'):
+        """Text in a shape: paragraphs [(text, size, bold, colour, bullet)] (colour None: theme text 1)."""
+        from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
+
+        frame = shape.text_frame
+        frame.word_wrap = True
+        frame.auto_size = MSO_AUTO_SIZE.NONE
+        frame.vertical_anchor = {'middle': MSO_ANCHOR.MIDDLE, 'bottom': MSO_ANCHOR.BOTTOM}.get(anchor, MSO_ANCHOR.TOP)
+        frame.margin_left = frame.margin_right = _inches(margin)
+        frame.margin_top, frame.margin_bottom = _inches(top), _inches(bottom)
+        for index, (text, size, bold, colour, bullet) in enumerate(paragraphs):
+            paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+            paragraph.space_before = self.Pt(round(size * PARA_GAP) if index else 0)
+            paragraph.space_after = self.Pt(0)
+            paragraph.alignment = {'center': PP_ALIGN.CENTER}.get(align, PP_ALIGN.LEFT)
+            if bullet:
+                props = paragraph._p.get_or_add_pPr()
+                props.set('marL', str(_inches(BULLET_INDENT)))
+                props.set('indent', str(-_inches(BULLET_INDENT)))
+                etree.SubElement(props, qn('a:buChar'), char='•')
+            run = paragraph.add_run()
+            run.text = text
+            run.font.size = self.Pt(size)
+            run.font.bold = bold or None
+            run.font.color.theme_color = THEME.TEXT_1 if colour is None else colour
+
+    @staticmethod
+    def _card_text(heading, bullets, size, style):
+        head = [(heading, size + (2 if style == 'rule' else 1), True,
+                 THEME.BACKGROUND_1 if style == 'band' else THEME.ACCENT_1, False)]
+        return head, [(text, size, False, None, True) for text in bullets]
+
+    def _band(self, groups, width, size):
+        """The heading band height shared by all band cards of one slide."""
+        return max(_block(self._card_text(heading, bullets, size, 'band')[0], width - 0.2) for heading, bullets in groups) + 0.14
+
+    def _need(self, groups, width, size, style):
+        """The card height the tallest card of `groups` needs."""
+        needs = []
+        for heading, bullets in groups:
+            head, body = self._card_text(heading, bullets, size, style)
+            if style == 'band':
+                needs.append(_block(body, width - 0.2) + 0.24)
+            elif style == 'rule':
+                needs.append(0.12 + _block(head + body, width - 0.2) + 0.2)
+            else:   # bar
+                needs.append(_block(head + body, width - 0.34) + 0.24)
+        return max(needs) + (self._band(groups, width, size) if style == 'band' else 0)
+
+    def _card(self, slide, left, top, width, height, heading, bullets, size, style, band=0.0):
+        head, body = self._card_text(heading, bullets, size, style)
+        if style == 'band':   # white card under a navy heading band
+            card = self._shape(slide, 'RECTANGLE', left, top, width, height, THEME.BACKGROUND_1)
+            self._write(card, body, top=band + 0.12, bottom=0.1)
+            self._write(self._shape(slide, 'RECTANGLE', left, top, width, band, THEME.ACCENT_1), head,
+                        top=0.07, bottom=0.07, anchor='middle')
+        elif style == 'rule':   # open column under a teal rule
+            self._shape(slide, 'RECTANGLE', left, top, width, 0.06, THEME.ACCENT_6)
+            self._write(self._shape(slide, 'RECTANGLE', left, top + 0.06, width, height - 0.06), head + body,
+                        top=0.08, bottom=0.08)
+        else:                   # white card with a teal bar on the left
+            card = self._shape(slide, 'RECTANGLE', left, top, width, height, THEME.BACKGROUND_1)
+            self._write(card, head + body, margin=0.12, top=0.12, bottom=0.1)
+            card.text_frame.margin_left = _inches(0.22)
+            self._shape(slide, 'RECTANGLE', left, top, 0.07, height, THEME.ACCENT_6)
+
+    def _grid_plan(self, groups, top, bottom, style, sizes=(16, 15, 14, 13, 12, 11, 10), max_rows=2):
+        """(rows, columns, card width, card height, text size) for cards that fit; None when none fits."""
+        for size in sizes:
+            for rows, cols in GRIDS.get(len(groups), []):
+                if rows > max_rows:
+                    continue
+                width = (WIDTH - CARD_GAP * (cols - 1)) / cols
+                room = (bottom - top - CARD_GAP * (rows - 1)) / rows
+                need = self._need(groups, width, size, style)
+                if room > 0.6 and need <= room:
+                    # Cards a little taller than their text, not stretched over an empty slide.
+                    return rows, cols, width, min(room, need * 1.12 + 0.3), size
+        return None
+
+    def _draw_grid(self, slide, groups, top, plan, style):
+        rows, cols, width, height, size = plan
+        band = self._band(groups, width, size) if style == 'band' else 0
+        for index, (heading, bullets) in enumerate(groups):
+            row, col = divmod(index, cols)
+            in_row = min(cols, len(groups) - row * cols)
+            offset = (WIDTH - in_row * width - (in_row - 1) * CARD_GAP) / 2   # a short last row is centred
+            self._card(slide, LEFT + offset + col * (width + CARD_GAP), top + row * (height + CARD_GAP),
+                       width, height, heading, bullets, size, style, band)
+
+    def _strip_plan(self, tiles):
+        """(tile width, gap, value size, height) for a row of figure tiles [(label, value)]; None if too long."""
+        if not 1 <= len(tiles) <= 6:
+            return None
+        gap = 0.18
+        width = (WIDTH - gap * (len(tiles) - 1)) / len(tiles)
+        big = all(len(str(value)) <= 8 for _, value in tiles)
+        for size in ((26,) if big else (13, 12, 11)):
+            height = max(_block(self._tile_text(label, value, size, big), width - 0.2) for label, value in tiles) + 0.2
+            if height <= 1.3:
+                return width, gap, size, height
+        return None
+
+    @staticmethod
+    def _tile_text(label, value, size, big):
+        label_line = (str(label).upper(), 9.5, True, THEME.ACCENT_6, False)
+        value_line = (str(value), size, True, THEME.ACCENT_1, False)
+        return [value_line, label_line] if big else [label_line, value_line]
+
+    def _draw_strip(self, slide, tiles, plan, top):
+        width, gap, size, height = plan
+        big = size >= 20
+        for index, (label, value) in enumerate(tiles):
+            left = LEFT + index * (width + gap)
+            tile = self._shape(slide, 'RECTANGLE', left, top, width, height, THEME.BACKGROUND_1)
+            self._write(tile, self._tile_text(label, value, size, big), top=0.1, bottom=0.08,
+                        anchor='middle', align='center' if big else 'left')
+            self._shape(slide, 'RECTANGLE', left, top + height - 0.05, width, 0.05, THEME.ACCENT_1)
+
+    def cards(self, title, groups, style='band', strip=(), foot='', source='', notes=()):
+        """Grouped points [(heading, [bullet])] as 2–8 cards ('band', 'rule' or 'bar' style), with an
+        optional row of figure tiles above (strip: [(label, value)]) and a foot line."""
+        groups = [(heading, [text for text in bullets if text]) for heading, bullets in groups]
+        groups = [group for group in groups if group[1]]
+        if not 2 <= len(groups) <= 8:
+            return False
+        strip_plan = self._strip_plan(strip) if strip else None
+        if strip and strip_plan is None:
+            return False
+        top = BODY_TOP + (strip_plan[3] + 0.25 if strip_plan else 0)
+        bottom = BODY_BOTTOM - _foot_height(foot)
+        plan = self._grid_plan(groups, top, bottom, style)
+        if plan is None:
+            return False
+        slide = self._titled('text', title, keep_body=False)
+        if strip_plan:
+            self._draw_strip(slide, strip, strip_plan, BODY_TOP)
+        self._draw_grid(slide, groups, top, plan, style)
+        if foot:
+            self.textbox(slide, LEFT, bottom + 0.06, WIDTH, _foot_height(foot), [(foot, 11, '')])
+        self.source(slide, source)
+        _notes(slide, notes)
+        return True
+
+    def chevrons(self, title, steps, groups, source='', notes=()):
+        """A process route as chevrons [(title, detail)], details under each, then the groups as columns."""
+        count = len(steps)
+        if not 3 <= count <= 7:
+            return False
+        gap, top, high = 0.05, BODY_TOP + 0.1, 0.72
+        width = (WIDTH - gap * (count - 1)) / count
+        inner = width - high - 0.12   # the chevron's points take about half its height on each side
+
+        def fits(name, size):   # at most two lines, and no word wider than the line (no broken words)
+            longest = max((len(word) for word in name.split()), default=0)
+            return (_block([(name, size, True, None, False)], inner) <= 2.1 * size * LINE_SPACING / 72
+                    and longest * size * 0.62 / 72 <= inner)
+
+        name_size = next((size for size in (12, 11, 10) if all(fits(name, size) for name, _ in steps)), None)
+        details = lambda size: max(_block([(detail, size, False, None, False)], width - 0.12) for _, detail in steps)
+        detail_size = next((size for size in (12, 11, 10) if details(size) <= 1.7), None)
+        if name_size is None or detail_size is None:
+            return False
+        below = top + high + 0.15 + details(detail_size) + 0.3
+        plan = self._grid_plan(groups, below, BODY_BOTTOM, 'rule', sizes=(13, 12, 11, 10), max_rows=1) if groups else None
+        if groups and plan is None:
+            return False
+        slide = self._titled('text', title, keep_body=False)
+        for index, (name, detail) in enumerate(steps):
+            left = LEFT + index * (width + gap)
+            shape = self._shape(slide, 'PENTAGON' if index == 0 else 'CHEVRON', left, top, width, high,
+                                THEME.ACCENT_1 if index % 2 == 0 else THEME.ACCENT_6)
+            self._write(shape, [(name, name_size, True, THEME.BACKGROUND_1, False)], margin=0.03, top=0.03,
+                        bottom=0.03, anchor='middle', align='center')
+            box = slide.shapes.add_textbox(_inches(left), _inches(top + high + 0.1), _inches(width), _inches(1.8))
+            self._write(box, [(detail, detail_size, False, None, False)], margin=0.06, top=0.02)
+        if plan:
+            self._draw_grid(slide, groups, below, plan, 'rule')
+        self.source(slide, source)
+        _notes(slide, notes)
+        return True
+
+    def steps(self, title, steps, groups, source='', notes=()):
+        """Numbered steps down the left [(title, detail)], the groups in a navy panel on the right."""
+        count = len(steps)
+        if not 2 <= count <= 8:
+            return False
+        room = BODY_BOTTOM - BODY_TOP
+        left_width = 7.1 if groups else WIDTH
+        text_width = left_width - 0.62
+        for size in (14, 13, 12, 11):
+            rows = [[(name, size, True, THEME.ACCENT_1, False), (detail, size - 2, False, None, False)]
+                    for name, detail in steps]
+            heights = [max(0.46, _block(row, text_width - 0.1) + 0.08) for row in rows]
+            spacing = 0.14
+            if sum(heights) + spacing * (count - 1) <= room:
+                break
+        else:
+            return False
+        panel_width = WIDTH - left_width - 0.3
+        panel = None
+        for panel_size in (13, 12, 11, 10):
+            panel = [entry for heading, bullets in groups
+                     for entry in [(heading, panel_size + 1, True, THEME.BACKGROUND_1, False)]
+                     + [(text, panel_size, False, THEME.BACKGROUND_1, True) for text in bullets]]
+            if _block(panel, panel_width - 0.36) + 0.4 <= room:
+                break
+        else:
+            if groups:
+                return False
+        slide = self._titled('text', title, keep_body=False)
+        tops, at = [], BODY_TOP
+        for height in heights:
+            tops.append(at)
+            at += height + spacing
+        if count > 1:   # the thread joining the numbers
+            self._shape(slide, 'RECTANGLE', LEFT + 0.2, tops[0] + 0.21, 0.03, tops[-1] - tops[0], THEME.ACCENT_6)
+        for number, (row, row_top, height) in enumerate(zip(rows, tops, heights), 1):
+            dot = self._shape(slide, 'OVAL', LEFT, row_top, 0.42, 0.42, THEME.ACCENT_6)
+            self._write(dot, [(str(number), 14, True, THEME.BACKGROUND_1, False)], margin=0, top=0, bottom=0,
+                        anchor='middle', align='center')
+            box = slide.shapes.add_textbox(_inches(LEFT + 0.6), _inches(row_top), _inches(text_width), _inches(height))
+            self._write(box, row, margin=0.05, top=0.02, bottom=0)
+        if groups:
+            left = LEFT + left_width + 0.3
+            height = min(room, _block(panel, panel_width - 0.36) + 0.5)
+            self._write(self._shape(slide, 'RECTANGLE', left, BODY_TOP, panel_width, height, THEME.ACCENT_1),
+                        panel, margin=0.18, top=0.18, bottom=0.12)
+        self.source(slide, source)
+        _notes(slide, notes)
+        return True
+
+    def callout_table(self, title, columns, widths, rows, heading, bullets, source='', notes=()):
+        """A table on the left and a navy callout (heading, bullets) on the right, on one slide."""
+        if not rows or not bullets:
+            return False
+        room = BODY_BOTTOM - BODY_TOP
+        table_width = 7.55
+        widths = [value * table_width / sum(widths) for value in widths]
+        size = next((size for size in (12, 11, 10)
+                     if sum(row_height(row, widths, size) for row in [columns] + rows) <= room), None)
+        width = WIDTH - table_width - 0.3
+        text = None
+        for text_size in (14, 13, 12, 11):
+            text = [(heading, text_size + 2, True, THEME.BACKGROUND_1, False)] + \
+                   [(entry, text_size, False, THEME.BACKGROUND_1, True) for entry in bullets]
+            if _block(text, width - 0.4) + 0.45 <= room:
+                break
+        else:
+            return False
+        if size is None:
+            return False
+        slide = self._titled('table', title, keep_body=False)
+        self.place_table(slide, LEFT, BODY_TOP, columns, widths, rows, size)
+        height = min(room, _block(text, width - 0.4) + 0.55)
+        self._write(self._shape(slide, 'RECTANGLE', LEFT + table_width + 0.3, BODY_TOP, width, height, THEME.ACCENT_1),
+                    text, margin=0.2, top=0.2, bottom=0.12)
+        self.source(slide, source)
+        _notes(slide, notes)
+        return True
+
+    def timeline(self, title, items, source='', notes=()):
+        """Milestones [(milestone, date or status)] on a line, labels above and below in turn."""
+        count = len(items)
+        if not 3 <= count <= 8:
+            return False
+        slot = WIDTH / count
+        width = min(2 * slot - 0.2, 3.4)
+        line = BODY_TOP + 2.75
+        room = min(line - 0.35 - BODY_TOP, BODY_BOTTOM - line - 0.35)
+        text, size = None, None
+        for size in (17, 16, 15, 14, 13, 12, 11, 10):
+            text = [[(when, size + 1, True, THEME.ACCENT_6, False), (name, size, False, None, False)]
+                    for name, when in items]
+            if max(_block(entry, width - 0.12) for entry in text) + 0.1 <= room:
+                break
+        else:
+            return False
+        slide = self._titled('text', title, keep_body=False)
+        self._shape(slide, 'RECTANGLE', LEFT, line - 0.025, WIDTH, 0.05, THEME.ACCENT_1)
+        for index, entry in enumerate(text):
+            centre = LEFT + slot * (index + 0.5)
+            need = _block(entry, width - 0.12) + 0.1
+            above = index % 2 == 0
+            self._shape(slide, 'RECTANGLE', centre - 0.01, line - 0.3 if above else line, 0.02, 0.3, THEME.ACCENT_6)
+            self._shape(slide, 'OVAL', centre - 0.13, line - 0.13, 0.26, 0.26, THEME.ACCENT_6)
+            left = min(max(centre - width / 2, LEFT), LEFT + WIDTH - width)
+            box = slide.shapes.add_textbox(_inches(left), _inches(line - 0.32 - need if above else line + 0.32),
+                                           _inches(width), _inches(need))
+            self._write(box, entry, margin=0.06, top=0.02, bottom=0.02, anchor='bottom' if above else 'top',
+                        align='center')
+        self.source(slide, source)
+        _notes(slide, notes)
+        return True
+
     def end(self):
         slide = self.prs.slides.add_slide(self.layouts['end'])
         heading = _placeholder(slide, TITLE_IDX)
@@ -565,6 +908,8 @@ def render_deck(row, deal, *, quote=None):
     from .kom_slides import basic_rows, render as render_written, slide_notes, source_line
 
     deck = Deck()
+    # The same opportunity keeps the same designs on every rebuild; other opportunities look different.
+    deck.seed = str(getattr(row, 'opportunity_id', '') or getattr(deal, 'pk', '') or '')
     client = deal.client.company_name if deal.client_id else ''
     items = [item for item in row.agenda if item.get('included', True)]
     deck.cover(deal.deal_name, [('Customer', client or 'To be confirmed'), ('Topic', 'Bid kick-off meeting'),
