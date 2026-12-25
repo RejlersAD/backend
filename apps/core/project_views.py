@@ -123,20 +123,34 @@ class ProjectViewSet(viewsets.ModelViewSet):
         return self.get_paginated_response(data) if page is not None else Response(data)
 
     def perform_create(self, serializer):
-        """Set owner to current user if not specified. A project started from a Sales opportunity is
-        linked to it (and to its Planning project) in the same transaction."""
+        """Set owner to current user if not specified. Without a code the server assigns the next project
+        number. A project started from a Sales opportunity is linked to it (and to its Planning project)
+        in the same transaction."""
         from django.db import transaction
+        from .project_codes import save_with_next_code
 
         source = serializer.validated_data.pop('source_opportunity_id', None)
+        extra = {} if 'owner' in serializer.validated_data else {'owner': self.request.user}
         with transaction.atomic():
-            if 'owner' not in serializer.validated_data:
-                project = serializer.save(owner=self.request.user)
+            if serializer.validated_data.get('code'):
+                project = serializer.save(**extra)
             else:
-                project = serializer.save()
+                project = save_with_next_code(lambda code: serializer.save(code=code, **extra))
             if source is not None:
                 from apps.sales.project_link import link_new_project
                 link_new_project(project, source, self.request.user)
                 project.refresh_from_db()   # the response shows the client and link fields just set
+
+    @action(detail=False, methods=['get'], url_path='next-code')
+    def next_code(self, request):
+        """The project number Create Project suggests. The server assigns it again at save time."""
+        from rest_framework.exceptions import PermissionDenied
+        from apps.rbac.action_policy import module_action_allowed
+        from .project_codes import next_project_code
+
+        if not module_action_allowed(request.user, 'project_control', 'create'):
+            raise PermissionDenied('Project Control create access is required.')
+        return Response({'code': next_project_code()})
 
     def destroy(self, request, *args, **kwargs):
         from .project_deletion import PermanentProjectDeleteSerializer, delete_project
