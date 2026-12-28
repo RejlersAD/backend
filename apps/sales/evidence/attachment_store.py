@@ -29,11 +29,18 @@ def safe_filename(value, index):
     return name
 
 
-def ingest_original_eml_attachments(intake, mailbox, raw):
-    """Validate source identity, retain direct MIME parts privately and index text."""
+def ingest_original_eml_attachments(intake, mailbox, raw, *, verified_source=False):
+    """Validate source identity, retain direct MIME parts privately and index text.
+
+    ``verified_source``: the caller downloaded this exact message from the
+    intake's own mailbox connection by its Graph id and checked its Message-ID,
+    so the content comparison below (written for uploaded files) is skipped.
+    """
     if len(raw) > MAX_FILE_BYTES:
         raise ValidationError({'original_eml': 'The original email exceeds the 32 MiB limit.'})
-    if intake.source_message_id.startswith('onedrive-test:'):
+    if verified_source:
+        pass
+    elif intake.source_message_id.startswith('onedrive-test:'):
         try:
             payload = payload_from_eml(raw, mailbox)
         except Exception:
@@ -44,7 +51,7 @@ def ingest_original_eml_attachments(intake, mailbox, raw):
         ):
             raise ValidationError({'original_eml': 'The original email does not match this intake.'})
     message = BytesParser(policy=policy.default).parsebytes(raw)
-    if not intake.source_message_id.startswith('onedrive-test:'):
+    if not verified_source and not intake.source_message_id.startswith('onedrive-test:'):
         name, sender = parseaddr(str(message.get('From', '')))
         recipients = {address.casefold() for _, address in getaddresses(
             [str(value) for key in ('To', 'Cc') for value in message.get_all(key, [])])}

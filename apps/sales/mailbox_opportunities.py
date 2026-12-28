@@ -287,4 +287,9 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
                 **match_audit,
             },
         )
+        from .email_filing import file_mailbox_message
+        connection_id, opportunity_id, actor_id = connection.pk, opportunity.pk, user.pk
+        trace = {key: source[key] for key in ('source_mailbox_address', 'sender_email', 'received_at')}
+        transaction.on_commit(lambda: file_mailbox_message(
+            connection_id, message['id'], opportunity_id, actor_id=actor_id, trace=trace))
         return opportunity, True

@@ -393,6 +393,10 @@ def link_intake(intake, candidate, *, actor, method, classification=None, snapsh
             candidate.deal.deal_code, ', '.join(SIGNAL_TEXT.get(s, s) for s in candidate.signals).lower()))[:1000]
     intake.save(update_fields=['opportunity', 'status', 'reviewed_by', 'reviewed_at',
                                'resolution_note', 'updated_at'])
+    # File the email and its attachments under this opportunity once the link commits.
+    from .email_filing import file_intake
+    intake_id, actor_id = intake.pk, getattr(actor, 'pk', None)
+    transaction.on_commit(lambda: file_intake(intake_id, actor_id=actor_id, method=method))
     return intake
 
 

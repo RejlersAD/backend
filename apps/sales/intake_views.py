@@ -511,6 +511,9 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
                 'opportunity', 'status', 'reviewed_by', 'reviewed_at',
                 'resolution_note', 'updated_at',
             ])
+            from .email_filing import file_intake
+            intake_id, actor_id = intake.pk, request.user.pk
+            transaction.on_commit(lambda: file_intake(intake_id, actor_id=actor_id, method='created_from_email'))
 
         return Response({
             'intake': self.get_serializer(intake).data,
