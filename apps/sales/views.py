@@ -167,11 +167,14 @@ class SalesMailboxConnectionViewSet(viewsets.ModelViewSet):
         connection = self.get_object()
         if request.query_params:
             return Response({'detail': 'The opportunity request is invalid.'}, status=400)
+        from .email_opportunity_matching import EmailMatchesOpportunity, email_match_response
         try:
             opportunity, created = convert_mailbox_message(
                 connection=connection, connection_queryset=self.get_queryset,
                 user=request.user, data=request.data,
             )
+        except EmailMatchesOpportunity as conflict:
+            return email_match_response(conflict, request.user)
         except SalesMailboxReadError as exc:
             return Response({'detail': str(exc)}, status=exc.status_code)
         except (APIException, Http404):

@@ -117,6 +117,7 @@ def _read_review_token(token, connection, user, message_id):
 def _reviewed_serializer(data, user, *, legacy_scope=False):
     if not isinstance(data, dict) or set(data) - {
         *REVIEW_FIELDS, 'new_client', 'message_id', 'source_token', 'classification_code', 'classification_confirmed',
+        'duplicate_override_reason',
     }:
         raise serializers.ValidationError({'detail': 'Only reviewed opportunity fields may be submitted.'})
     classification_code = require_classification_review(data)
@@ -237,6 +238,22 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
             client=client, reviewed_reference=serializer.validated_data.get('client_reference'),
             snapshot=analysis_snapshot,
         )
+        from .email_opportunity_matching import REPLY_PREFIX, EmailFacts, require_new_opportunity
+        from .models import SalesEmailIntake
+        captured = SalesEmailIntake.objects.filter(
+            mailbox_connection=locked, source_message_id=message['id'],
+        ).only('pk', 'conversation_id').first()
+        match_audit = require_new_opportunity(EmailFacts(
+            client_id=getattr(client, 'pk', None),
+            reference=serializer.validated_data.get('client_reference') or '',
+            names=tuple(name for name in (
+                serializer.validated_data.get('deal_name'), REPLY_PREFIX.sub('', message.get('subject') or ''),
+            ) if name),
+            conversation_id=(captured.conversation_id if captured else message.get('conversation_id')) or '',
+            mailbox_connection_id=locked.pk,
+            exclude_intake_id=captured.pk if captured else None,
+            source_portal=analysis_snapshot.get('source_portal') or '',
+        ), data.get('duplicate_override_reason'))
         source = {
             'source_mailbox_connection_id': str(connection.pk),
             'source_mailbox_address': connection.mailbox_address,
@@ -267,6 +284,7 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
                 'reviewed_classification': classification_review_evidence(classification_code, user),
                 'reviewed_email_analysis': analysis_snapshot,
                 'reviewed_customer_resolution': customer_resolution,
+                **match_audit,
             },
         )
         return opportunity, True
