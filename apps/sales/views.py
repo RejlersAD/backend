@@ -1100,7 +1100,7 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                          'Use the governed lifecycle command endpoint for the current stage.'
             })
 
-        from .request_routing import keep_stored_routing, preparation_workflow, reopen_go_after_eoi
+        from .request_routing import keep_stored_routing, preparation_workflow
         previous_type = instance.opportunity_type
         # request_routing is owned by the request-type action; an edit cannot change or drop it.
         data = keep_stored_routing(instance, request.data)
@@ -1114,7 +1114,6 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                 data={'from': previous_type, 'to': instance.opportunity_type, 'method': 'edit',
                       'workflow': preparation_workflow(instance)},
             )
-            reopen_go_after_eoi(instance, request.user, previous_type, method='edit')
         instance._prefetched_objects_cache = {}
         return Response(DealDetailSerializer(instance, context=self.get_serializer_context()).data)
 
