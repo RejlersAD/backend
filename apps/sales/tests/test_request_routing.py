@@ -3,6 +3,7 @@
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.urls import include, path
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.routers import DefaultRouter
 from rest_framework.test import APIClient
@@ -11,8 +12,8 @@ from apps.rbac.route_guard import secure_module_endpoints
 from apps.sales.models import Client, Deal, OpportunityAuditEvent
 from apps.sales.proposal_readiness import _creation_blocker
 from apps.sales.request_routing import (
-    change_request_type, detect_request, preparation_workflow, projection, require_technical_proposal,
-    suggest_progress,
+    change_request_type, detect_request, preparation_workflow, projection, require_new_go,
+    require_technical_proposal, suggest_progress,
 )
 from apps.sales.views import DealViewSet
 
@@ -110,6 +111,43 @@ class WorkflowTests(TestCase):
         self.assertEqual((event.data['progressed_from_eoi'], event.data['accepted_suggestion']['to']), (True, 'rft'))
         self.assertFalse(suggest_progress(eoi, {'type': 'rft'}, source_email_intake_id='intake-2'))
 
+    def test_leaving_eoi_needs_a_new_go_and_keeps_the_eoi_decision_in_the_audit(self):
+        flags = {'can_create': True, 'client_visible': True, 'internal_notified': True, 'ceo_approved': True}
+        for index, kind in enumerate(('rft', 'rfp', 'itt', 'rfq')):
+            with self.subTest(kind=kind):
+                decided = timezone.now()
+                eoi = self.deal('eoi', code=f'Q-10217{index}', stage='proposal', bid_decision='bid',
+                                bid_decision_reason='Strategic client', bid_decided_by=self.actor,
+                                bid_decided_at=decided)
+                change_request_type(eoi, self.actor, opportunity_type=kind, technical_required=True,
+                                    reason='Client issued the tender')
+                eoi.refresh_from_db()
+                self.assertEqual((eoi.deal_code, eoi.stage, eoi.bid_decision, eoi.bid_decided_by_id),
+                                 (f'Q-10217{index}', 'qualified', 'pending', None))
+                event = OpportunityAuditEvent.objects.get(opportunity=eoi, event_type='go_decision_reopened')
+                self.assertEqual((event.from_stage, event.to_stage), ('proposal', 'qualified'))
+                self.assertEqual(event.data['previous_decision'],
+                                 {'decision': 'bid', 'reason': 'Strategic client', 'decided_by': self.actor.pk,
+                                  'decided_at': decided.isoformat()})
+                # Drafting and building stay blocked until a new Go is recorded.
+                self.assertEqual(_creation_blocker(eoi, **flags)[0], 'deal')
+                with self.assertRaises(ValidationError):
+                    require_new_go(eoi)
+                Deal.objects.filter(pk=eoi.pk).update(stage='proposal', bid_decision='bid')
+                eoi.refresh_from_db()
+                require_new_go(eoi)
+                self.assertNotEqual(_creation_blocker(eoi, **flags)[0], 'deal')
+
+    def test_no_reset_without_an_eoi_go_or_when_staying_an_eoi(self):
+        pending = self.deal('eoi', code='Q-102160', stage='qualified', bid_decision='pending')
+        change_request_type(pending, self.actor, opportunity_type='rft', reason='Tender issued')
+        tender = self.deal('rfp', code='Q-102161', stage='proposal', bid_decision='bid')
+        change_request_type(tender, self.actor, opportunity_type='rft', reason='Correction')
+        tender.refresh_from_db()
+        self.assertEqual((tender.stage, tender.bid_decision), ('proposal', 'bid'))
+        self.assertFalse(OpportunityAuditEvent.objects.filter(event_type='go_decision_reopened').exists())
+        require_new_go(tender)
+
 
 @override_settings(ROOT_URLCONF=__name__)
 class RequestTypeAPITests(TestCase):
@@ -142,3 +180,33 @@ class RequestTypeAPITests(TestCase):
         deny_sales_action(self.actor, 'sales_opportunities', 'update')
         self.assertEqual(self.api.post(self.url + 'request-type/', {'opportunity_type': 'rft'},
                                        format='json').status_code, 403)
+
+    def test_edit_from_eoi_to_a_tender_also_needs_a_new_go(self):
+        Deal.objects.filter(pk=self.deal.pk).update(opportunity_type='eoi', stage='proposal', bid_decision='bid')
+        response = self.api.patch(self.url, {'opportunity_type': 'rft'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.deal.refresh_from_db()
+        self.assertEqual((self.deal.opportunity_type, self.deal.stage, self.deal.bid_decision),
+                         ('rft', 'qualified', 'pending'))
+        event = OpportunityAuditEvent.objects.get(opportunity=self.deal, event_type='go_decision_reopened')
+        self.assertEqual((event.data['method'], event.data['previous_decision']['decision']), ('edit', 'bid'))
+        self.assertEqual(response.data['stage'], 'qualified')
+
+    def test_general_edit_cannot_change_or_remove_the_stored_routing(self):
+        stored = {'detected_type': 'rfq', 'technical_required': False, 'evidence': ['request for quotation']}
+        Deal.objects.filter(pk=self.deal.pk).update(custom_fields={'request_routing': stored, 'region': 'North'})
+        forged = {'request_routing': {'detected_type': 'rft', 'technical_required': True}, 'region': 'South',
+                  'package': 'B'}
+        self.assertEqual(self.api.patch(self.url, {'custom_fields': forged}, format='json').status_code, 200)
+        self.deal.refresh_from_db()
+        self.assertEqual(self.deal.custom_fields, {'request_routing': stored, 'region': 'South', 'package': 'B'})
+        self.assertEqual(self.api.patch(self.url, {'custom_fields': {'region': 'East'}},
+                                        format='json').status_code, 200)
+        self.deal.refresh_from_db()
+        self.assertEqual(self.deal.custom_fields, {'request_routing': stored, 'region': 'East'})
+        self.assertEqual(projection(self.deal)['workflow'], 'quotation')
+        # A deal without routing cannot be given one through an edit.
+        Deal.objects.filter(pk=self.deal.pk).update(custom_fields={})
+        self.api.patch(self.url, {'custom_fields': {'request_routing': {'technical_required': True}}}, format='json')
+        self.deal.refresh_from_db()
+        self.assertEqual(self.deal.custom_fields, {})

@@ -543,6 +543,9 @@ def request_build(actor, quote_id, *, section_key='', reason='', author='', corr
         active = ProposalBuildJob.objects.filter(quote=quote, status__in=('queued', 'running')).first()
         if active:
             return _serialize_job(active), False
+        if quote.deal_id:
+            from .request_routing import require_new_go
+            require_new_go(quote.deal)   # EOI -> tender: a new Go before any build
         if quote.deal_id and not quote.technical_proposal_versions.exists():
             # A technical proposal only for requests that ask for one (request_routing.py);
             # a proposal already started keeps working.

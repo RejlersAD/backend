@@ -1100,18 +1100,21 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                          'Use the governed lifecycle command endpoint for the current stage.'
             })
 
+        from .request_routing import keep_stored_routing, preparation_workflow, reopen_go_after_eoi
         previous_type = instance.opportunity_type
-        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        # request_routing is owned by the request-type action; an edit cannot change or drop it.
+        data = keep_stored_routing(instance, request.data)
+        serializer = self.get_serializer(instance, data=data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
         if instance.opportunity_type != previous_type:
             # The request type decides the preparation workflow: every change is audited.
-            from .request_routing import preparation_workflow
             OpportunityAuditEvent.objects.create(
                 opportunity=instance, actor=request.user, event_type='request_type_changed',
                 data={'from': previous_type, 'to': instance.opportunity_type, 'method': 'edit',
                       'workflow': preparation_workflow(instance)},
             )
+            reopen_go_after_eoi(instance, request.user, previous_type, method='edit')
         instance._prefetched_objects_cache = {}
         return Response(DealDetailSerializer(instance, context=self.get_serializer_context()).data)
 

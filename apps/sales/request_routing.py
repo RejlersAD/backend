@@ -172,6 +172,70 @@ def require_technical_proposal(deal):
         raise ValidationError({'opportunity_type': NOT_A_PROPOSAL[workflow]})
 
 
+EOI_TYPES = ('eoi', 'eio')
+GO_DECISIONS = ('bid', 'conditional_bid')
+
+
+def reopen_go_after_eoi(deal, actor, previous_type, *, method):
+    """An EOI's Go does not authorise a tender proposal: leaving EOI needs a new Go/No-Go.
+
+    The opportunity returns to Qualified / Pending on the same VF. The EOI decision is kept in
+    the audit trail; the EOI letter, Planning link and pre-award project are not touched.
+    Call inside the caller's transaction, after the new type is saved.
+    """
+    if previous_type not in EOI_TYPES or deal.opportunity_type in EOI_TYPES:
+        return False
+    if deal.stage != 'proposal' or deal.bid_decision not in GO_DECISIONS:
+        return False
+    from .models import Deal, OpportunityAuditEvent
+    now = timezone.now()
+    previous = {
+        'decision': deal.bid_decision, 'reason': deal.bid_decision_reason or '',
+        'decided_by': deal.bid_decided_by_id,
+        'decided_at': deal.bid_decided_at.isoformat() if deal.bid_decided_at else None,
+    }
+    fields = dict(deal.custom_fields or {})
+    data = dict(routing(deal))
+    data['go_reopened'] = {'at': now.isoformat(), 'by': getattr(actor, 'pk', None),
+                           'from_type': previous_type, 'to_type': deal.opportunity_type}
+    fields['request_routing'] = data
+    changes = {'stage': 'qualified', 'bid_decision': 'pending', 'bid_decision_reason': '',
+               'bid_decided_by': None, 'bid_decided_at': None, 'stage_entered_at': now,
+               'custom_fields': fields, 'updated_at': now}
+    Deal.objects.filter(pk=deal.pk).update(**changes)
+    for name, value in changes.items():
+        setattr(deal, name, value)
+    OpportunityAuditEvent.objects.create(
+        opportunity=deal, actor=actor, event_type='go_decision_reopened',
+        from_stage='proposal', to_stage='qualified',
+        reason='The EOI Go does not cover the tender: a new Go/No-Go decision is required.',
+        data={'from_type': previous_type, 'to_type': deal.opportunity_type, 'method': method,
+              'previous_decision': previous},
+    )
+    return True
+
+
+def require_new_go(deal):
+    """After EOI -> tender, nothing is built until a new Go is recorded."""
+    if routing(deal).get('go_reopened') and not (deal.stage == 'proposal' and deal.bid_decision in GO_DECISIONS):
+        raise ValidationError({'bid_decision': 'This opportunity moved from EOI to a tender. Record a new '
+                                               'Go/No-Go decision before building the proposal.'})
+
+
+def keep_stored_routing(deal, data):
+    """General edits cannot change or remove request_routing; only the request-type action can."""
+    incoming = data.get('custom_fields')
+    if not isinstance(incoming, dict):
+        return data
+    stored = (deal.custom_fields or {}).get('request_routing')
+    fields = {key: value for key, value in incoming.items() if key != 'request_routing'}
+    if stored is not None:
+        fields['request_routing'] = stored
+    data = data.dict() if hasattr(data, 'dict') else dict(data)
+    data['custom_fields'] = fields
+    return data
+
+
 def suggest_progress(deal, detected, *, source_email_intake_id):
     """An RFT/RFP/ITT arriving for an EOI opportunity: suggest progressing it (same VF)."""
     if deal.opportunity_type not in ('eoi', 'eio') or detected.get('type') not in ('rft', 'rfp', 'itt', 'rfq'):
@@ -221,4 +285,5 @@ def change_request_type(deal, actor, *, opportunity_type, technical_required=Non
               'accepted_suggestion': suggestion, 'reason': reason,
               'workflow': preparation_workflow(deal)},
     )
+    reopen_go_after_eoi(deal, actor, previous_type, method='request_type')
     return deal
