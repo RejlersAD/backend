@@ -117,11 +117,14 @@ def prevent_duplicate_tender(*, client, reviewed_reference, snapshot):
         duplicate = True
         break
     if not duplicate:
-        # Historical/manual opportunities with the exact reviewed reference are
-        # also potential matches. Proven distinct portals may reuse a code.
-        duplicate = Deal.objects.filter(client=client, client_reference__iexact=reference).exclude(
-            pk__in=different_portal_ids,
-        ).exists()
+        # Historical/manual opportunities with the same reviewed reference
+        # (normalized: 'RFQ-123' == 'rfq 123') are also potential matches.
+        # Proven distinct portals may reuse a code.
+        from .opportunity_duplicates import deals_with_reference
+        duplicate = any(
+            deal.pk not in different_portal_ids
+            for deal in deals_with_reference(reference, Deal.objects.filter(client=client))
+        )
     if not duplicate:
         return
     from .mailbox_opportunities import EmailReviewConflict

@@ -480,6 +480,12 @@ class Deal(TimeStampedModel, SoftDeleteModel):
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='sales_opportunities_converted',
     )
+    # Re-tender link, set only at registration: the same client's earlier tender
+    # (lost / no-bid / cancelled) that this new VF re-tenders.
+    previous_opportunity = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='retenders',
+    )
     converted_at = models.DateTimeField(null=True, blank=True)
     handover_data = models.JSONField(default=dict, blank=True)
     

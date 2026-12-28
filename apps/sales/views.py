@@ -1028,12 +1028,17 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     @transaction.atomic
     def create(self, request, *args, **kwargs):
         from .manual_registration import RegistrationConflict, registration_fingerprint
+        from .opportunity_duplicates import MAX_OVERRIDE_REASON, OpportunityMayExist, serialize_matches
 
         data = request.data.copy()
         request_id = None
         if 'registration_request_id' in data:
             request_id = str(serializers.UUIDField().run_validation(data.pop('registration_request_id')))
+        override_reason = serializers.CharField(
+            allow_blank=True, required=False, max_length=MAX_OVERRIDE_REASON,
+        ).run_validation(data.pop('duplicate_override_reason', '') or '')
         serializer = self.get_serializer(data=data)
+        serializer.context['duplicate_check'] = {'override_reason': override_reason}
         serializer.is_valid(raise_exception=True)
         fingerprint = registration_fingerprint(serializer.validated_data)
         if request_id:
@@ -1051,13 +1056,24 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                 if previous.data.get('registration_fingerprint') != fingerprint:
                     raise RegistrationConflict()
                 return Response(DealDetailSerializer(opportunity, context=self.get_serializer_context()).data)
-        opportunity = serializer.save()
+        try:
+            opportunity = serializer.save()
+        except OpportunityMayExist as conflict:
+            # The registration savepoint rolled back: no VF number is consumed.
+            visible = self.get_queryset().filter(
+                pk__in=[deal.pk for _, deal in conflict.matches],
+            ).values_list('pk', flat=True)
+            return Response({
+                'detail': conflict.detail, 'code': conflict.default_code,
+                'matches': serialize_matches(conflict.matches, visible),
+            }, status=status.HTTP_409_CONFLICT)
         _audit(
             opportunity, request.user, 'opportunity_created',
             to_stage=opportunity.stage,
             data={
                 'opportunity_source': opportunity.opportunity_source,
                 **({'registration_request_id': request_id, 'registration_fingerprint': fingerprint} if request_id else {}),
+                **getattr(opportunity, 'registration_audit', {}),
             },
         )
         return Response(
@@ -1104,6 +1120,32 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                 for value, label in Deal._meta.get_field('opportunity_type').choices
             ],
         })
+
+    @action(detail=False, methods=['get'], url_path='possible-duplicates')
+    def possible_duplicates(self, request):
+        """Live warning for the Register Opportunity dialog (the server re-checks on save)."""
+        from .email_permissions import visible_email_clients
+        from .opportunity_duplicates import find_possible_duplicates, serialize_matches
+
+        if not all(module_action_allowed(request.user, 'sales_opportunities', verb) for verb in ('read', 'create')):
+            raise PermissionDenied('You do not have access to register opportunities.')
+        params = request.query_params
+        client = None
+        if params.get('client'):
+            try:
+                client_id = serializers.UUIDField().run_validation(params['client'])
+            except ValidationError:
+                raise ValidationError({'client': 'Choose a client within your Sales access.'}) from None
+            client = visible_email_clients(request.user).filter(pk=client_id).first()
+            if client is None:
+                raise ValidationError({'client': 'Choose a client within your Sales access.'})
+        matches = find_possible_duplicates(
+            client=client, client_reference=params.get('client_reference', '')[:120],
+            deal_name=params.get('deal_name', '')[:300],
+        )
+        visible = self.get_queryset().filter(pk__in=[deal.pk for _, deal in matches]).values_list('pk', flat=True)
+        return Response({'matches': serialize_matches(matches, visible)},
+                        headers={'Cache-Control': 'no-store, private'})
 
     @action(detail=False, methods=['get'], url_path='project-candidates')
     def project_candidates(self, request):
