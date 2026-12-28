@@ -264,6 +264,14 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
         identity = tender_identity(analysis_snapshot)
         if identity:
             source['email_tender_identity'] = identity
+        # Request type from the requested deliverables; the reviewer's choice wins.
+        from .request_routing import detect_for_intake, detect_request, routing_record
+        detected = (detect_for_intake(captured, classification_code) if captured else detect_request(
+            subject=message.get('subject') or '', body=message.get('body_text') or '',
+            classification=classification_code))
+        reviewed_type = serializer.validated_data.get('opportunity_type') or ''
+        source_routing = routing_record(detected, reviewed_type)
+        type_fill = {} if reviewed_type or not detected['type'] else {'opportunity_type': detected['type']}
         resolved_owner = serializer.validated_data.get('owner') or user
         if not visible_opportunity_owners(user).filter(pk=resolved_owner.pk).exists():
             raise serializers.ValidationError({'owner': 'Choose an active owner from the Sales Department.'})
@@ -272,7 +280,8 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
             open_date=serializer.validated_data.get('open_date') or email_open_date(message.get('received_at')),
             client=client, opportunity_source='client_email',
             next_action='Qualify email-originated opportunity',
-            next_action_date=timezone.now().date(), custom_fields=source,
+            next_action_date=timezone.now().date(), custom_fields={**source, 'request_routing': source_routing},
+            **type_fill,
         )
         OpportunityAuditEvent.objects.create(
             opportunity=opportunity, actor=user,

@@ -90,8 +90,13 @@ OPPORTUNITY_TYPE_CHOICES = [
     ('techno_commercial', 'Techno Commerical'),
     ('other', 'Others'),
     ('tender', 'Tender'),
+    ('rft', 'RFT (Request for Tender)'),
+    ('rfp', 'RFP (Request for Proposal)'),
+    ('itt', 'ITT (Invitation to Tender)'),
     ('rfq', 'RFQ'),
     ('eoi', 'EOI'),
+    ('rfi', 'RFI (Request for Information)'),
+    ('pqq', 'PQQ (Prequalification)'),
     ('direct_enquiry', 'Direct enquiry'),
 ]
 

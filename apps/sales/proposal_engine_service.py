@@ -543,6 +543,11 @@ def request_build(actor, quote_id, *, section_key='', reason='', author='', corr
         active = ProposalBuildJob.objects.filter(quote=quote, status__in=('queued', 'running')).first()
         if active:
             return _serialize_job(active), False
+        if quote.deal_id and not quote.technical_proposal_versions.exists():
+            # A technical proposal only for requests that ask for one (request_routing.py);
+            # a proposal already started keeps working.
+            from .request_routing import require_technical_proposal
+            require_technical_proposal(quote.deal)
         selection, report, _ = _selection(quote, actor)
         summary = {'author': author} if author == 'deterministic' else {}
         if tailored_engine_enabled():

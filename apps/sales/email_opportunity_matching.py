@@ -393,6 +393,12 @@ def link_intake(intake, candidate, *, actor, method, classification=None, snapsh
             candidate.deal.deal_code, ', '.join(SIGNAL_TEXT.get(s, s) for s in candidate.signals).lower()))[:1000]
     intake.save(update_fields=['opportunity', 'status', 'reviewed_by', 'reviewed_at',
                                'resolution_note', 'updated_at'])
+    # An RFT/RFP/ITT/RFQ for an EOI opportunity: suggest progressing it on the same VF
+    # (a person confirms; nothing changes type automatically).
+    if candidate.deal.opportunity_type in ('eoi', 'eio'):
+        from .request_routing import detect_for_intake, suggest_progress
+        code = classification.get('code') if isinstance(classification, dict) else classification
+        suggest_progress(candidate.deal, detect_for_intake(intake, code or ''), source_email_intake_id=intake.pk)
     # File the email and its attachments under this opportunity once the link commits.
     from .email_filing import file_intake
     intake_id, actor_id = intake.pk, getattr(actor, 'pk', None)

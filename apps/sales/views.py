@@ -1100,11 +1100,37 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                          'Use the governed lifecycle command endpoint for the current stage.'
             })
 
+        previous_type = instance.opportunity_type
         serializer = self.get_serializer(instance, data=request.data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
+        if instance.opportunity_type != previous_type:
+            # The request type decides the preparation workflow: every change is audited.
+            from .request_routing import preparation_workflow
+            OpportunityAuditEvent.objects.create(
+                opportunity=instance, actor=request.user, event_type='request_type_changed',
+                data={'from': previous_type, 'to': instance.opportunity_type, 'method': 'edit',
+                      'workflow': preparation_workflow(instance)},
+            )
         instance._prefetched_objects_cache = {}
         return Response(DealDetailSerializer(instance, context=self.get_serializer_context()).data)
+
+    @action(detail=True, methods=['post'], url_path='request-type')
+    def request_type(self, request, pk=None):
+        """Confirm or correct the client request type (also EOI -> RFT on the same VF)."""
+        from .request_routing import change_request_type
+        if not module_action_allowed(request.user, 'sales_opportunities', 'update'):
+            raise PermissionDenied('You do not have access to change this opportunity.')
+        with transaction.atomic():
+            deal = Deal.objects.select_for_update(no_key=True).get(pk=self.get_object().pk)
+            if deal.stage in {'lost', 'no_bid', 'cancelled', 'converted'}:
+                raise ValidationError({'opportunity_type': 'A closed opportunity cannot change its request type.'})
+            technical = request.data.get('technical_required')
+            if technical is not None and not isinstance(technical, bool):
+                raise ValidationError({'technical_required': 'Use true or false.'})
+            change_request_type(deal, request.user, opportunity_type=str(request.data.get('opportunity_type') or ''),
+                                technical_required=technical, reason=request.data.get('reason', ''))
+        return Response(DealDetailSerializer(deal, context=self.get_serializer_context()).data)
 
     @action(detail=False, methods=['get'], url_path='registration-options')
     def registration_options(self, request):

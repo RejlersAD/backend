@@ -472,6 +472,13 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
             identity = tender_identity(analysis_snapshot)
             if identity:
                 payload['custom_fields']['email_tender_identity'] = identity
+            # Request type from the requested deliverables; the reviewer's choice wins.
+            from .request_routing import detect_for_intake, routing_record
+            detected = detect_for_intake(intake, classification_code)
+            reviewed_type = opportunity_serializer.validated_data.get('opportunity_type') or ''
+            payload['custom_fields']['request_routing'] = routing_record(detected, reviewed_type)
+            if not reviewed_type and detected['type']:
+                payload['opportunity_type'] = detected['type']
             resolved_owner = opportunity_serializer.validated_data.get('owner') or request.user
             if not visible_opportunity_owners(request.user).filter(pk=resolved_owner.pk).exists():
                 raise serializers.ValidationError({'owner': 'Choose an active owner from the Sales Department.'})

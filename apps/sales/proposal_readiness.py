@@ -60,6 +60,10 @@ def _creation_blocker(deal, *, can_create, client_visible, internal_notified, ce
         return 'access', 'Proposal create access is required to start a draft.'
     if deal.stage != 'proposal' or deal.bid_decision not in GO_DECISIONS:
         return 'deal', 'A recorded Go or Conditional Go in the Proposal stage is required.'
+    from .request_routing import proposal_blocker
+    routed_elsewhere = proposal_blocker(deal)
+    if routed_elsewhere:
+        return 'opportunity_type', routed_elsewhere
     if not internal_notified:
         return 'workflow', 'A Sales team member must act on the internal qualification notification before proposal drafting.'
     if not ceo_approved:
@@ -134,9 +138,13 @@ def preparation_opportunities(actor, params):
         raise PermissionDenied('Proposal and Opportunity read access are required to view preparation.')
     page, page_size, search, pending_only = _parameters(params)
     from .bid_preparation import visible_deals
+    from .request_routing import NON_PROPOSAL_TYPES, WORKFLOWS, preparation_workflow
+    # EOI, RFI and PQQ have their own output; only proposal and quotation work is listed here.
+    # A draft already started for one of them stays listed so no existing work is hidden.
     query = visible_deals(current).filter(stage='proposal', bid_decision__in=GO_DECISIONS).annotate(
         has_proposal=Exists(Quote.objects.filter(deal_id=OuterRef('pk'))),
-    ).select_related('client', 'owner').order_by('-stage_entered_at', '-id')
+    ).exclude(opportunity_type__in=NON_PROPOSAL_TYPES, has_proposal=False).select_related(
+        'client', 'owner').order_by('-stage_entered_at', '-id')
     if pending_only:
         query = query.filter(has_proposal=False)
     client_read = module_action_allowed(current, 'sales_clients', 'read')
@@ -182,6 +190,7 @@ def preparation_opportunities(actor, params):
             'service_categories': deal.service_categories, 'currency': deal.currency,
             'updated_at': deal.updated_at.isoformat(), 'has_proposal': deal.has_proposal,
             'can_create_proposal': reason is None, 'blocked_reason': reason,
+            'workflow': preparation_workflow(deal), 'workflow_label': WORKFLOWS[preparation_workflow(deal)],
         })
 
     def link(number):

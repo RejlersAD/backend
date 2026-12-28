@@ -406,6 +406,12 @@ class DealDetailSerializer(serializers.ModelSerializer):
     can_delete = serializers.SerializerMethodField()
     previous_opportunity_code = serializers.CharField(source='previous_opportunity.deal_code', read_only=True, default='')
     related_opportunities = serializers.SerializerMethodField()
+    request_routing = serializers.SerializerMethodField()
+
+    def get_request_routing(self, obj):
+        """Which preparation workflow this client request needs (request_routing.py)."""
+        from .request_routing import projection
+        return projection(obj)
 
     def get_can_delete(self, obj):
         return bool(self.context.get('sales_can_delete'))
