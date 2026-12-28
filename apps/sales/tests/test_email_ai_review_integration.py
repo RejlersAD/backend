@@ -188,8 +188,10 @@ class EmailAIReviewIntegrationTests(TestCase):
                 with patch('apps.sales.email_ai_analysis.enhance_email_analysis', side_effect=self.proposal):
                     token = self.client.get(url).data['source_token']
                 with patch('apps.sales.intake_views.read_saved_email_review', return_value=snapshot):
+                    # Distinct tenders: the same client + reference is now a duplicate.
                     response = self.client.post(url + 'convert-to-opportunity/', {
                         **self.fields, 'scope_type': scope_type, 'source_token': token,
+                        'client_reference': f'RFT-2026-{key}-7',
                     }, format='json')
                 self.assertEqual(response.status_code, 201, response.data)
                 deal = Deal.objects.get(email_intakes=intake)

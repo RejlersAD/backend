@@ -205,7 +205,7 @@ class EmailArchiveFilesTests(PrivateFixtures, TestCase):
         payload = self.matching_source()
         result = self.api.get(self.match_url + 'opportunity-matches/')
         self.assertEqual(result.status_code, 200, result.data)
-        self.assertEqual(result.data['state'], 'unique_match')
+        self.assertEqual(result.data['state'], 'certain')
         self.intake.refresh_from_db()
         self.assertIsNone(self.intake.opportunity_id)
         for _ in range(2):
@@ -219,19 +219,23 @@ class EmailArchiveFilesTests(PrivateFixtures, TestCase):
         self.assertEqual(self.request(upload=True).status_code, 200)
         self.assertEqual(OpportunityWorkspaceUpload.objects.count(), 2)
 
-    def test_ambiguous_reference_requires_review_and_cannot_link(self):
+    def test_ambiguous_reference_asks_the_user_who_may_choose_one(self):
         payload = self.matching_source()
         Deal.objects.create(deal_code='Q-102102', deal_name='Other', client=self.client_record,
                             owner=self.actor, client_reference='SOURCE-123')
         result = self.api.get(self.match_url + 'opportunity-matches/')
-        self.assertEqual(result.data['state'], 'requires_review')
-        self.assertEqual(self.api.post(self.match_url + 'link-opportunity/', payload, format='json').status_code, 409)
+        self.assertEqual(result.data['state'], 'possible')
+        self.assertEqual({row['certainty'] for row in result.data['matches']}, {'possible'})
+        # Uncertain matches are confirmed by a person choosing the opportunity.
+        self.assertEqual(self.api.post(self.match_url + 'link-opportunity/', payload, format='json').status_code, 200)
 
-    def test_ambiguous_company_never_suggests_a_link(self):
+    def test_ambiguous_company_is_never_a_certain_match(self):
         self.matching_source()
         Client.objects.create(client_code='DUP', company_name='Synthetic Client',
                               industry_type='other', account_manager=self.other)
-        self.assertEqual(self.api.get(self.match_url + 'opportunity-matches/').data['matches'], [])
+        result = self.api.get(self.match_url + 'opportunity-matches/').data
+        self.assertEqual(result['state'], 'possible')
+        self.assertEqual(result['matches'][0]['signals'], ['reference_only'])
 
     def test_stale_source_denied_permission_and_unconfirmed_classification(self):
         payload = self.matching_source()
@@ -248,13 +252,13 @@ class EmailArchiveFilesTests(PrivateFixtures, TestCase):
         self.assertEqual(self.api.post(self.match_url + 'link-opportunity/', fresh, format='json').status_code, 403)
         self.assertFalse(OpportunityAuditEvent.objects.filter(event_type='opportunity_linked_from_email').exists())
 
-    def test_nonpilot_and_rejected_sources_cannot_link(self):
+    def test_rejected_sources_cannot_link_and_matching_is_not_pilot_only(self):
         payload = self.matching_source()
         self.intake.status = 'rejected'
         self.intake.save()
         self.assertEqual(self.api.post(self.match_url + 'link-opportunity/', payload, format='json').status_code, 409)
         with override_settings(ENVIRONMENT='production'):
-            self.assertEqual(self.api.get(self.match_url + 'opportunity-matches/').status_code, 404)
+            self.assertEqual(self.api.get(self.match_url + 'opportunity-matches/').status_code, 200)
 
     def test_routes_only_unambiguous_content_and_preserves_destinations_on_retry(self):
         self.intake.delete()

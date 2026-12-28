@@ -56,8 +56,14 @@ def visible_opportunity_owners(actor):
 
 
 @transaction.atomic
-def create_registered_opportunity(*, actor, validated_data):
-    """Allocate and persist together; a failed registration consumes no number."""
+def create_registered_opportunity(*, actor, validated_data, duplicate_check=None):
+    """Allocate and persist together; a failed registration consumes no number.
+
+    ``duplicate_check`` (manual registration only; email paths keep their own
+    ``prevent_duplicate_tender``) is ``{'override_reason': str}``. The check runs
+    under the VF sequence lock, so two people saving the same tender at once
+    cannot both pass. An accepted override is left on ``deal.registration_audit``.
+    """
     if not actor or not actor.is_authenticated or not actor.is_active:
         raise ValidationError({'created_by': 'An active authenticated creator is required.'})
 
@@ -75,6 +81,15 @@ def create_registered_opportunity(*, actor, validated_data):
     # initialized model-sync database. The unique primary key serializes setup.
     OpportunityNumberSequence.objects.get_or_create(pk=1)
     sequence = OpportunityNumberSequence.objects.select_for_update().get(pk=1)
+    registration_audit = {}
+    if duplicate_check is not None:
+        from .opportunity_duplicates import check_registration
+        registration_audit = check_registration(
+            client=values.get('client'), client_reference=values.get('client_reference', ''),
+            deal_name=values.get('deal_name', ''), override_reason=duplicate_check.get('override_reason'),
+        )
+    if values.get('previous_opportunity') is not None:
+        registration_audit['retender_of'] = values['previous_opportunity'].deal_code
     number = sequence.next_number
     while Deal.objects.filter(deal_code=f'Q-{number}').exists():
         number += 1
@@ -86,4 +101,5 @@ def create_registered_opportunity(*, actor, validated_data):
         deal.team_members.set(team_members)
     from .opportunity_workspace import register_workspace
     register_workspace(deal, actor)
+    deal.registration_audit = registration_audit
     return deal
