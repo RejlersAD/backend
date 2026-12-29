@@ -370,7 +370,7 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
             'management_approval', 'management_approval_remarks', 'management_approval_evidence',
             
             # Reference Section (Field 14) - Enhanced with PO Applicable
-            'po_applicable', 'po_number_reference', 'linked_po_id', 'linked_po_number',
+            'po_applicable', 'po_number_reference', 'linked_po_id', 'linked_po_number', 'pass_through',
             
             # Purchase Recommendation Section (Field 15) - RENAMED from special_notes
             'purchase_recommendation',

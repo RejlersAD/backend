@@ -98,6 +98,19 @@ class PurchaseRequisitionSaveSubmitAPITests(TestCase):
     def notices(self, pr):
         return Notification.objects.filter(metadata__pr_id=str(pr.pk), metadata__event_type='approval_assignment')
 
+    def test_pass_through_defaults_to_no_and_saves_without_changing_the_pr_number(self):
+        pr = self.save_new()
+        self.assertIs(pr.pass_through, False)
+        for sent, expected in (('true', True), (None, True), ('false', False)):
+            # The form saves as multipart; an omitted choice must stay as saved.
+            payload = {'notes': 'Edit', **({'pass_through': sent} if sent else {})}
+            response = self.client.patch(f'{BASE}{pr.pk}/', payload, format='multipart')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertIs(response.data['pass_through'], expected)
+            pr.refresh_from_db()
+            self.assertIs(pr.pass_through, expected)
+            self.assertEqual(pr.pr_number, 'RAD-PRJ-PR-0530_2026')
+
     def test_create_and_repeated_draft_saves_store_route_without_notifying_anyone(self):
         pr = self.save_new()
         self.assertEqual(pr.status, 'draft')

@@ -1701,7 +1701,7 @@ class PurchaseRequisitionViewSet(viewsets.ModelViewSet):
             ],
             [
                 Paragraph(
-                    f'<b>PR Number:</b> {pr.pr_number or "N/A"}<br/>'
+                    f'<b>PR Number:</b> {pr.pr_number or "N/A"}{" (PT)" if getattr(pr, "pass_through", False) else ""}<br/>'
                     f'<b>Date Issued:</b> {pr.issued_date or "N/A"}<br/>'
                     f'<b>Issued By:</b> {requester_name}<br/>'
                     f'<b>Department:</b> {department_name}',

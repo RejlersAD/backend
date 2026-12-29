@@ -116,6 +116,10 @@ class RequisitionWordDocumentTests(SimpleTestCase):
         self.assertNotIn('Single source', export(single_source_justification='', selected_vendors=one))
         self.assertNotIn('Single source', export(single_source_justification='Old text', selected_vendors=two))
 
+    def test_pass_through_marks_the_pr_number_only_when_selected(self):
+        self.assertIn('RAD-PRJ-PR-0910_2026 (PT)', docx_text(build_purchase_requisition_docx(self.record(pass_through=True))))
+        self.assertNotIn('(PT)', docx_text(build_purchase_requisition_docx(self.record(pass_through=False))))
+
     def record(self, **changes):
         return {
             'pr_number': 'RAD-PRJ-PR-0910_2026', 'status': 'draft', 'status_display': 'Draft',

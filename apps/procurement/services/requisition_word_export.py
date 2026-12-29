@@ -230,6 +230,11 @@ def _role_label(stage, index, level_one_index, labels):
     return stage.get('role') or f'L{stage.get("level") or index + 1}'
 
 
+def _pr_number(record):
+    number = record.get('pr_number')
+    return f'{number} (PT)' if number and record.get('pass_through') else number
+
+
 def build_purchase_requisition_docx(record):
     """Render the company PR form as editable Word cells, without remote reads."""
     document = Document()
@@ -257,7 +262,7 @@ def build_purchase_requisition_docx(record):
         paragraph.add_run('REJLERS')
     issuer, number, issued_date = form.row(form.THREE, 9.2)
     _label(issuer, 'Issued by:', record.get('issued_by_name'))
-    _label(number, 'PR No.', record.get('pr_number'))
+    _label(number, 'PR No.', _pr_number(record))
     date = str(record.get('issued_date') or '')
     try:
         date = datetime.strptime(date[:10], '%Y-%m-%d').strftime('%d.%m.%Y')
