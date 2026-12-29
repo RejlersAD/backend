@@ -44,6 +44,7 @@ GEMINI_REQUEST_TIMEOUT_MS = 45000
 MAX_CONTEXT_ROWS      = 200     # max extracted rows forwarded
 MAX_CONTEXT_CHARS     = 20000   # hard cap on the serialized context block
 MAX_DOC_EXCERPT_CHARS = 8000    # source-document text excerpt cap (within the total)
+MAX_ATTACHED_DOC_CHARS = 70000  # most document text a caller may ask for (document_chars)
 MAX_HISTORY_MESSAGES  = 20      # prior turns included for continuity
 MAX_ANSWER_TOKENS     = 1500    # generous but bounded replies
 CHAT_REQUEST_TIMEOUT_S = 90.0
@@ -54,6 +55,7 @@ CLAUDE_THINKING_MAX_OUTPUT_TOKENS = 16000
 CLAUDE_THINKING_TIMEOUT_S = 200.0  # below the browser's own waiting limit (CHAT_STALL_LIMIT_MS)
 # Claude 3 and 4 models do not think unless asked; every newer one is treated as a thinking model.
 _CLAUDE_NO_DEFAULT_THINKING = re.compile(r'claude-(?:[34]\b|(?:opus|sonnet|haiku)-[34]\b)')
+_SHORT_ANSWER_MODELS = re.compile(r'claude-3|gpt-3|gpt-4(?:-|$)')
 # Cache-augmented generation (CAG): stable project context (folder index, project rules) is sent as the
 # end of the system prompt, identical from message to message, so providers can reuse it from cache:
 # Claude via explicit prompt caching, OpenAI and Gemini via their automatic prefix caching.
@@ -191,15 +193,18 @@ class ChatConfigurationError(ValueError):
     """Raised for missing/invalid BYOK provider or key."""
 
 
-def _serialize_context(context: dict) -> str:
-    """Serialize the page context to a compact JSON block, size-capped."""
+def _serialize_context(context: dict, document_chars: int | None = None) -> str:
+    """Serialize the page context to a compact JSON block, size-capped.
+
+    `document_chars` lets a caller give more document text than the default; the total cap grows by the same amount."""
+    document_limit = max(MAX_DOC_EXCERPT_CHARS, min(int(document_chars or 0), MAX_ATTACHED_DOC_CHARS))
     import json
     rows = (context or {}).get('rows') or []
     if isinstance(rows, list) and len(rows) > MAX_CONTEXT_ROWS:
         rows = rows[:MAX_CONTEXT_ROWS]
     # Source-document excerpt (uploaded PDF text) — lets the assistant answer
     # from the document itself, not only the extracted rows. Soft-capped.
-    doc_excerpt = str((context or {}).get('document_excerpt') or '')[:MAX_DOC_EXCERPT_CHARS]
+    doc_excerpt = str((context or {}).get('document_excerpt') or '')[:document_limit]
     slim = {
         'page':        (context or {}).get('page'),
         'project':     (context or {}).get('project'),
@@ -212,15 +217,17 @@ def _serialize_context(context: dict) -> str:
         'notes':       (context or {}).get('notes'),
     }
     text = json.dumps(slim, default=str, ensure_ascii=False)
-    if len(text) > MAX_CONTEXT_CHARS:
-        text = text[:MAX_CONTEXT_CHARS] + '\n… [context truncated]'
+    # Line breaks and quotes take two characters in JSON, so a long document gets a little extra room.
+    total_limit = MAX_CONTEXT_CHARS + int((document_limit - MAX_DOC_EXCERPT_CHARS) * 1.25)
+    if len(text) > total_limit:
+        text = text[:total_limit] + '\n… [context truncated]'
     return text
 
 
 def _build_messages(question: str, context: dict, history: list,
-                    project_instructions: dict | None = None) -> tuple[str, list]:
+                    project_instructions: dict | None = None, document_chars: int | None = None) -> tuple[str, list]:
     """Compose (user_content, anthropic/openai message list)."""
-    ctx = _serialize_context(context)
+    ctx = _serialize_context(context, document_chars)
     import json
     preferences = json.dumps(project_instructions or {}, ensure_ascii=False)
     user_content = (
@@ -275,6 +282,9 @@ def answer_question(
     skill_prompt: str = '',
     on_delta=None,
     base_url: str | None = None,
+    extra_rules: str = '',
+    document_chars: int | None = None,
+    answer_tokens: int | None = None,
 ) -> dict:
     """Answer a question grounded in page context via BYOK Claude/OpenAI.
 
@@ -284,6 +294,8 @@ def answer_question(
     Raises ChatConfigurationError for missing provider/key.
     `on_delta(text)`, when given, receives answer text as the provider streams it
     (Claude, OpenAI, Gemini and Ollama); the return value is the same complete result either way.
+    `extra_rules` is added to the system prompt; `document_chars` allows a longer document excerpt;
+    `answer_tokens` raises the answer length limit on models that support it.
     `base_url` points the OpenAI engine at an OpenAI-compatible service (Groq, OpenRouter) with its own key.
     """
     from apps.core.ai_consumer_clients import lazy_provider_client, provider_api_key
@@ -306,8 +318,10 @@ def answer_question(
     if provider == 'ollama' and not model:
         raise ChatConfigurationError('Choose an enabled local Ollama model.')
     resolved_model = model or CHAT_MODELS[provider]
-    _, messages = _build_messages(question, context, history or [], project_instructions)
-    system_prompt = _system_prompt(context, general_chat=general_chat) + (skill_prompt or '')
+    _, messages = _build_messages(question, context, history or [], project_instructions, document_chars)
+    system_prompt = _system_prompt(context, general_chat=general_chat) + (extra_rules or '') + (skill_prompt or '')
+    # Models before 2024 refuse a limit above 4,096, so they keep the normal one.
+    longer = 0 if _SHORT_ANSWER_MODELS.match(resolved_model) else int(answer_tokens or 0)
 
     from .token_accounting import UsageMeter, read_cache_usage, read_claude_usage, read_gemini_usage, read_openai_usage
     meter = UsageMeter(feature='radai_chat')
@@ -370,7 +384,7 @@ def answer_question(
         request = {'model': resolved_model, 'messages': [{'role': 'system', 'content': system_prompt}] + messages}
         # Reasoning models (o-series, GPT-5) take max_completion_tokens instead of max_tokens.
         limit_field = 'max_completion_tokens' if resolved_model.startswith(('o1', 'o3', 'o4', 'gpt-5')) else 'max_tokens'
-        request[limit_field] = MAX_ANSWER_TOKENS
+        request[limit_field] = max(MAX_ANSWER_TOKENS, longer)
         if on_delta:
             parts, final = [], None
             for chunk in client.chat.completions.create(stream=True, stream_options={'include_usage': True}, **request):
@@ -405,9 +419,9 @@ def answer_question(
         contents = [types.Content(role='model' if turn['role'] == 'assistant' else 'user',
                                   parts=[types.Part(text=turn['content'])]) for turn in messages]
         plain = types.GenerateContentConfig(system_instruction=system_prompt,
-                                            max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS)
+                                            max_output_tokens=max(GEMINI_MAX_OUTPUT_TOKENS, longer))
         cache_name, gemini_cache = _gemini_cache(client, types, resolved_model, system_prompt, context)
-        config = (types.GenerateContentConfig(cached_content=cache_name, max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS)
+        config = (types.GenerateContentConfig(cached_content=cache_name, max_output_tokens=max(GEMINI_MAX_OUTPUT_TOKENS, longer))
                   if cache_name else plain)
 
         def generate(config):
@@ -440,6 +454,7 @@ def answer_question(
     else:
         import anthropic
         output_limit, timeout_s = claude_limits(resolved_model)
+        output_limit = max(output_limit, longer)
         if byok_key:
             # User's own key — direct client, registry bypassed by design.
             client = anthropic.Anthropic(api_key=byok_key, timeout=timeout_s)
