@@ -12,7 +12,7 @@ from statistics import median
 
 from django.db import transaction
 from django.db.models import Count, F, Q, Sum
-from django.db.models.functions import TruncMonth
+from django.db.models.functions import TruncMonth, TruncYear
 from django.utils import timezone
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError as WorkflowValidationError
@@ -29,12 +29,12 @@ from apps.procurement.models import (
 from apps.procurement.services.purchase_order_approvals import _entry_matches_user, can_approve as can_approve_order
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService
 from apps.invoice_tracker.services.finance_engine import FINANCE_RULES
-from .purchase_order_analysis import build_order_analysis
+from .purchase_order_analysis import ICV_BANDS, build_order_analysis, project_values
 from .requisition_budget import price_or_budget
 from .requisition_status import canonicalize_pr_status
 
 
-DEFINITION_VERSION = '2026.4'
+DEFINITION_VERSION = '2026.5'
 REPORTING_CURRENCY = 'AED'
 VENDOR_REQUIRED_FIELDS = (
     ('tax_id', 'Tax information'),
@@ -55,6 +55,7 @@ TERMINOLOGY = {
     'realized_savings': 'Unavailable until Procurement and Finance approve a baseline-based savings register.',
     'budget_savings': 'AED budget on the linked purchase requisition minus the gross value of its issued PO. Orders without an AED budget, or sharing one requisition with another order, are left out. This is not a Finance-approved realized saving.',
     'pr_to_po_cycle': 'Working days (Monday to Friday, without public holidays) from requisition approval until the PO was first sent to the vendor, or was approved when no sending is recorded. The target is at least 90% within 10 days.',
+    'icv_score': 'In-Country Value percentage recorded for the supplier in Vendors. The average counts each issued PO whose supplier has a score, with equal weight. An expired certificate keeps its recorded score.',
     'overdue_requisition': 'Submitted or in-review requisition whose review deadline or required date is before today.',
     'overdue_delivery': 'Non-completed, non-cancelled purchase order whose expected delivery date is before today.',
     'pending_inspection': 'Goods receipt with Pending Inspection status.',
@@ -237,12 +238,20 @@ def _scope_querysets(user, params):
 def _parse_focus(params):
     """Optional chart selections that narrow a report inside its own scope."""
     month = (params.get('month') or '').strip()
+    day = (params.get('day') or '').strip()
+    icv = (params.get('icv') or '').strip().lower()
     supplier = (params.get('supplier') or '').strip()
     po_status = (params.get('po_status') or '').strip().lower()
     if month:
         first = _parse_date(f'{month}-01', 'month')
         if first.strftime('%Y-%m') != month:
             raise ValueError('month must use YYYY-MM format.')
+    if day and _parse_date(day, 'day').isoformat() != day:
+        raise ValueError('day must use YYYY-MM-DD format.')
+    if day and month and not day.startswith(month):
+        raise ValueError('The selected day is not in the selected month.')
+    if icv and icv not in ICV_BANDS:
+        raise ValueError('The selected ICV score range does not exist.')
     if po_status and po_status not in dict(PurchaseOrder.STATUS_CHOICES):
         raise ValueError('The selected purchase order status does not exist.')
     supplier_name = None
@@ -253,22 +262,23 @@ def _parse_focus(params):
             raise ValueError('The selected supplier does not exist.') from exc
         if supplier_name is None:
             raise ValueError('The selected supplier does not exist.')
-    return {'month': month or None, 'supplier': supplier or None, 'supplier_name': supplier_name, 'po_status': po_status or None}
+    return {'month': month or None, 'day': day or None, 'icv': icv or None, 'supplier': supplier or None, 'supplier_name': supplier_name, 'po_status': po_status or None}
 
 
 def _apply_focus(scoped, focus, *, without=None):
     """Narrow every document queryset; a chart skips its own selection.
 
-    A month uses each document's own date, exactly like the reporting period.
+    A month or a day uses each document's own date, exactly like the reporting period.
     A purchase order status describes orders, so requisitions are unchanged.
     """
     result = dict(scoped)
-    month, supplier, po_status = (
-        None if key == without else focus[key] for key in ('month', 'supplier', 'po_status')
+    month, supplier, po_status, icv = (
+        None if key == without else focus[key] for key in ('month', 'supplier', 'po_status', 'icv')
     )
-    if month:
-        first = date.fromisoformat(f'{month}-01')
-        last = first.replace(day=monthrange(first.year, first.month)[1])
+    day = None if without == 'month' else focus['day']
+    if day or month:
+        first = date.fromisoformat(day or f'{month}-01')
+        last = first if day else first.replace(day=monthrange(first.year, first.month)[1])
         result['requisitions'] = result['requisitions'].filter(created_at__gte=_day_start(first), created_at__lte=_day_end(last))
         result['orders'] = result['orders'].filter(po_date__range=(first, last))
         result['receipts'] = result['receipts'].filter(receipt_date__range=(first, last))
@@ -278,6 +288,10 @@ def _apply_focus(scoped, focus, *, without=None):
     if supplier:
         result['requisitions'] = result['requisitions'].filter(vendor_id=supplier)
         order_filter['vendor_id'] = supplier
+    if icv:
+        score = {f'vendor__{key}': value for key, value in ICV_BANDS[icv].items()}
+        result['requisitions'] = result['requisitions'].filter(vendor__isnull=False, **score)
+        order_filter.update(score)
     if po_status:
         order_filter['status'] = po_status
     if order_filter:
@@ -598,6 +612,41 @@ def _spend_trend(commitments, period_start, period_end, today):
     }
 
 
+def _issued_periods(commitments, trunc, key, style):
+    """Issued POs per PO date or year; periods without an order are left out."""
+    grouped, counts = defaultdict(list), defaultdict(int)
+    for row in commitments.annotate(bucket=trunc).values('bucket', 'currency').annotate(
+        amount=Sum('total_amount'), order_count=Count('id')
+    ).order_by('bucket', 'currency'):
+        bucket = row['bucket'].strftime(style)
+        grouped[bucket].append({'currency': row['currency'], 'amount': row['amount']})
+        counts[bucket] += row['order_count']
+    result, cumulative = [], Decimal('0')
+    for bucket in sorted(grouped):
+        amount = _to_aed(grouped[bucket])['amount']
+        # One missing rate withholds every later running total too.
+        cumulative = None if amount is None or cumulative is None else cumulative + _decimal(amount)
+        result.append({
+            key: bucket, 'amount': amount, 'order_count': counts[bucket],
+            'cumulative_amount': str(cumulative) if cumulative is not None else None,
+        })
+    return result
+
+
+def _current_day(focus, period_start, period_end, today):
+    """Today, kept inside the chosen period and month; a chosen day wins."""
+    if focus['day']:
+        return date.fromisoformat(focus['day'])
+    if period_end:
+        today = min(today, period_end)
+    if period_start:
+        today = max(today, period_start)
+    if focus['month']:
+        first = date.fromisoformat(f"{focus['month']}-01")
+        today = min(max(today, first), first.replace(day=monthrange(first.year, first.month)[1]))
+    return today
+
+
 def _order_status(pos):
     counts = dict(pos.values('status').annotate(count=Count('id')).values_list('status', 'count'))
     total = sum(counts.values())
@@ -835,6 +884,25 @@ def build_dashboard(user, params, access=None):
         ] if supplier_total['conversion_complete'] else [],
     }
 
+    # Days stay inside the reporting period. Years ignore it, so they can be compared.
+    all_time = _scope_querysets(user, {key: params.get(key) for key in params if key not in ('period_start', 'period_end')})
+    period_orders, all_orders = (
+        _commitments(_apply_focus(source, focus, without='month')['orders']) for source in (unfocused, all_time)
+    )
+    current = _current_day(focus, scoped['period_start'], scoped['period_end'], today)
+    issued_periods = {
+        # The day, month and year that the Daily, Monthly and Yearly choices show.
+        'current': {'day': current.isoformat(), 'month': current.strftime('%Y-%m'), 'year': current.strftime('%Y')},
+        'projects': {
+            'day': project_values(period_orders.filter(po_date=current)),
+            'month': project_values(period_orders.filter(po_date__year=current.year, po_date__month=current.month)),
+            'year': project_values(all_orders.filter(po_date__year=current.year)),
+        },
+        'days': _issued_periods(period_orders, F('po_date'), 'day', '%Y-%m-%d'),
+        'years': _issued_periods(all_orders, TruncYear('po_date'), 'year', '%Y'),
+        'date_basis': 'Purchase order date',
+    }
+
     project_links = {
         'requisitions_unlinked': prs.filter(enterprise_project__isnull=True).count(),
         'orders_unlinked': pos.filter(enterprise_project__isnull=True).count(),
@@ -877,9 +945,10 @@ def build_dashboard(user, params, access=None):
         'supplier_spend': supplier_spend,
         'supplier_spend_aed': supplier_spend_aed,
         'spend_trend': _spend_trend(
-            _commitments(_apply_focus(unfocused, focus, without='month')['orders']),
+            period_orders,
             scoped['period_start'], scoped['period_end'], today,
         ),
+        'issued_periods': issued_periods,
         'purchase_order_status': _order_status(_apply_focus(unfocused, focus, without='po_status')['orders']),
         'supplier_readiness': _supplier_readiness(suppliers, supplier_watch),
         'purchasing_flow': _purchasing_flow(sets, receipts),

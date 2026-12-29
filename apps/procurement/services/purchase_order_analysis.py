@@ -26,6 +26,14 @@ HOLIDAY_REGIONS = ('AE-AZ', 'AE', 'COMPANY')
 CYCLE_TARGET_DAYS = 10
 CYCLE_TARGET_PERCENT = 90
 UNLINKED = 'No project linked'
+# ICV score ranges, as filters on the supplier. Every score falls in exactly one range.
+ICV_BANDS = {
+    '75-100': {'icv_percentage__gte': 75},
+    '50-75': {'icv_percentage__gte': 50, 'icv_percentage__lt': 75},
+    '25-50': {'icv_percentage__gte': 25, 'icv_percentage__lt': 50},
+    '0-25': {'icv_percentage__lt': 25},
+    'none': {'icv_percentage__isnull': True},
+}
 
 
 def _money(value):
@@ -75,6 +83,11 @@ def _budget(order, shared):
     return amount if amount and amount > 0 else None
 
 
+def _aed_value(order):
+    rate = FINANCE_RULES['fx_to_aed'].get((order.currency or 'UNSPECIFIED').upper())
+    return Decimal(str(order.total_amount or 0)) * rate if rate is not None else None
+
+
 def _rows(orders):
     pr_ids = {order.pr_reference_id for order in orders if order.pr_reference_id}
     shared = set(
@@ -85,8 +98,7 @@ def _rows(orders):
     holidays = set(PublicHoliday.objects.filter(is_active=True, region__in=HOLIDAY_REGIONS).values_list('date', flat=True))
     rows = []
     for order in orders:
-        rate = FINANCE_RULES['fx_to_aed'].get((order.currency or 'UNSPECIFIED').upper())
-        value = Decimal(str(order.total_amount or 0)) * rate if rate is not None else None
+        value = _aed_value(order)
         budget = _budget(order, shared)
         saving = budget - value if budget is not None and value is not None else None
         issued = issue_date(order)
@@ -148,6 +160,13 @@ def _by_project(rows):
     ]
 
 
+def project_values(issued_orders):
+    """Issued PO value per project for any set of orders."""
+    orders = issued_orders.select_related(None).select_related('enterprise_project').only(
+        'currency', 'total_amount', 'enterprise_project__code', 'enterprise_project__name')
+    return _by_project([{'order': order, 'value': _aed_value(order)} for order in orders])
+
+
 def _by_month(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -161,25 +180,36 @@ def _by_month(rows):
     ]
 
 
+def _icv(vendor, today):
+    score, expiry = vendor.icv_percentage, vendor.icv_expiry_date
+    recorded = score is not None or vendor.icv_certificate or expiry
+    return {
+        'icv_percent': str(score) if score is not None else None,
+        'icv_expiry': expiry.isoformat() if expiry else None,
+        'icv_status': 'Not recorded' if not recorded else 'Expiry not recorded' if not expiry else 'Expired' if expiry < today else 'Valid',
+    }
+
+
+def _icv_summary(rows):
+    scores = [row['order'].vendor.icv_percentage for row in rows if row['order'].vendor.icv_percentage is not None]
+    return {'average': round(float(sum(scores) / len(scores)), 1) if scores else None, 'scored_orders': len(scores)}
+
+
 def _by_supplier(rows, today):
     groups = defaultdict(list)
     for row in rows:
         groups[row['order'].vendor].append(row)
     result = []
     for vendor, group in groups.items():
-        expiry = vendor.icv_expiry_date
-        recorded = vendor.icv_percentage is not None or vendor.icv_certificate or expiry
         result.append({
             'supplier': vendor.name, 'order_count': len(group), 'amount': _total(group),
-            'icv_percent': str(vendor.icv_percentage) if vendor.icv_percentage is not None else None,
-            'icv_expiry': expiry.isoformat() if expiry else None,
-            'icv_status': 'Not recorded' if not recorded else 'Expiry not recorded' if not expiry else 'Expired' if expiry < today else 'Valid',
+            **_icv(vendor, today),
         })
     result.sort(key=lambda row: (row['amount'] is None, -(row['amount'] or 0), row['supplier'].lower()))
     return [{**row, 'amount': _money(row['amount'])} for row in result]
 
 
-def _order_row(row):
+def _order_row(row, today):
     order = row['order']
     return {
         'id': str(order.pk), 'record': order.po_number, 'title': order.title,
@@ -189,7 +219,7 @@ def _order_row(row):
         'value': _money(row['value']), 'budget': _money(row['budget']), 'saving': _money(row['saving']),
         'requisition_approved_on': row['approved'].isoformat() if row['approved'] else None,
         'issued_on': row['issued'].isoformat() if row['issued'] else None,
-        'cycle_days': row['cycle'], 'within_target': row['within'],
+        'cycle_days': row['cycle'], 'within_target': row['within'], **_icv(order.vendor, today),
         'href': f'/procurement/orders/{order.pk}',
     }
 
@@ -205,8 +235,8 @@ def build_order_analysis(issued_orders, today, access=None):
     may_open = lambda kind: access is None or bool(access.get(kind))
     return {
         'order_count': len(rows), 'amount': _money(_total(rows)),
-        'savings': _savings(rows), 'compliance': _compliance(rows),
+        'savings': _savings(rows), 'compliance': _compliance(rows), 'icv': _icv_summary(rows),
         'projects': _by_project(rows), 'months': _by_month(rows),
-        'orders': [_order_row(row) for row in rows] if may_open('orders') else [],
+        'orders': [_order_row(row, today) for row in rows] if may_open('orders') else [],
         'suppliers': _by_supplier(rows, today) if may_open('suppliers') else [],
     }

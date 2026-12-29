@@ -8,6 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from apps.core.project_models import Project as EnterpriseProject
 from apps.procurement.models import PurchaseOrder, PurchaseRequisition, Receipt, Vendor
 from apps.procurement.services.governed_dashboard import RECORD_SETS, build_dashboard, build_records
 from apps.procurement.views import ProcurementGovernanceViewSet
@@ -59,7 +60,7 @@ class DashboardDrilldownTests(TestCase):
     def test_every_number_matches_its_own_list_under_every_focus(self):
         self.populate()
         for focus in ({}, {'month': '2026-02'}, {'supplier': str(self.a.pk)}, {'po_status': 'draft'},
-                      {'month': '2026-02', 'supplier': str(self.b.pk)}):
+                      {'month': '2026-02', 'supplier': str(self.b.pk)}, {'day': '2026-02-10'}, {'icv': '25-50'}, {'icv': 'none'}):
             report = build_dashboard(self.first, {**YEAR, **focus})
             flow, counts, cycle = report['purchasing_flow'], report['metrics']['counts'], report['metrics']['cycle_time']
             expected = {
@@ -138,6 +139,67 @@ class DashboardDrilldownTests(TestCase):
         report = build_dashboard(self.first, {})
         self.assertEqual({key: report['action_counts'][key] for key in ('all', 'overdue', 'drafts', 'deliveries')},
                          {'all': 2, 'overdue': 1, 'drafts': 1, 'deliveries': 1})
+
+    def test_issued_orders_by_day_and_year_and_supplier_icv_score(self):
+        self.populate()
+        Vendor.objects.filter(pk=self.a.pk).update(icv_percentage=Decimal('25'))
+        self.order('A-2025', self.a, '40', date(2025, 5, 1))
+
+        report = build_dashboard(self.first, YEAR)
+        days, years = report['issued_periods']['days'], report['issued_periods']['years']
+        self.assertEqual([(row['day'], row['order_count'], row['amount'], row['cumulative_amount']) for row in days], [
+            ('2026-01-10', 1, '100.00', '100.00'), ('2026-02-10', 1, '300.00', '400.00'), ('2026-02-12', 1, '600.00', '1000.00')])
+        self.assertEqual([(row['year'], row['order_count'], row['amount']) for row in years], [('2025', 1, '40.00'), ('2026', 3, '1000.00')])
+        self.assertEqual(report['order_analysis']['icv'], {'average': 25.0, 'scored_orders': 2})
+
+        # Every bar opens exactly the orders it counted, and choosing one keeps the others.
+        for row in days:
+            self.assertEqual(len(self.names('issued_orders', day=row['day'])), row['order_count'])
+        chosen = build_dashboard(self.first, {**YEAR, 'day': '2026-02-10'})
+        self.assertEqual((chosen['order_analysis']['order_count'], len(chosen['issued_periods']['days'])), (1, 3))
+
+        # A score on the edge belongs to one range only, and the ranges cover every order.
+        self.assertEqual(self.names('issued_orders', icv='25-50'), {'A-JAN', 'A-FEB'})
+        self.assertEqual(self.names('issued_orders', icv='0-25'), set())
+        self.assertEqual(self.names('issued_orders', icv='none'), {'B-FEB'})
+        self.assertEqual(self.names('requisitions', icv='none'), {'PR-CONVERTED'})
+        scored = build_dashboard(self.first, {**YEAR, 'icv': '25-50'})
+        self.assertEqual([row['order_count'] for row in scored['issued_periods']['years']], [1, 2])
+
+        for wrong in ({'day': '2026-02-31'}, {'day': '20260210'}, {'day': '2026-02-10', 'month': '2026-01'}, {'icv': '10-20'}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                build_dashboard(self.first, {**YEAR, **wrong})
+
+    def test_project_values_follow_the_current_day_month_and_year(self):
+        self.populate()
+        rin, rad = (EnterpriseProject.objects.create(code=code, name=code) for code in ('RIN', 'RAD'))
+        PurchaseOrder.objects.filter(po_number='A-JAN').update(enterprise_project=rin)
+        PurchaseOrder.objects.filter(po_number='A-FEB').update(enterprise_project=rad)
+
+        def periods(**params):
+            report = build_dashboard(self.first, {**YEAR, **params})['issued_periods']
+            return report['current'], {key: [(row['project'], row['amount'], row['percent']) for row in rows] for key, rows in report['projects'].items()}
+
+        current, projects = periods(day='2026-02-10')
+        self.assertEqual(current, {'day': '2026-02-10', 'month': '2026-02', 'year': '2026'})
+        self.assertEqual(projects['day'], [('RAD', '300.00', 100.0)])
+        self.assertEqual(projects['month'], [('No project linked', '600.00', 66.7), ('RAD', '300.00', 33.3)])
+        self.assertEqual(projects['year'], [('No project linked', '600.00', 60.0), ('RAD', '300.00', 30.0), ('RIN', '100.00', 10.0)])
+
+        # Without a chosen day, today is kept inside the chosen month and the period.
+        with patch('apps.procurement.services.governed_dashboard.timezone.localdate', return_value=date(2026, 3, 5)):
+            self.assertEqual(periods()[0]['day'], '2026-03-05')
+            self.assertEqual(periods(month='2026-02')[0]['day'], '2026-02-28')
+            self.assertEqual(periods(month='2026-04')[0]['day'], '2026-04-01')
+            self.assertEqual(periods(period_start='2025-01-01', period_end='2025-12-31')[0]['day'], '2025-12-31')
+
+    def test_a_missing_rate_withholds_the_running_total_from_then_on(self):
+        self.order('AED', self.a, '10', date(2026, 1, 1))
+        po = self.order('ZZZ', self.a, '10', date(2026, 1, 2))
+        PurchaseOrder.objects.filter(pk=po.pk).update(currency='ZZZ')
+        self.order('LATER', self.a, '10', date(2026, 1, 3))
+        days = build_dashboard(self.first, YEAR)['issued_periods']['days']
+        self.assertEqual([(row['amount'], row['cumulative_amount']) for row in days], [('10.00', '10.00'), (None, None), ('10.00', None)])
 
     def call(self, name, allowed, **params):
         request = APIRequestFactory().get('/', params)
