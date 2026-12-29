@@ -250,6 +250,8 @@ _CLIENT_DUTY = re.compile(r'^(?:the\s+)?(?:company|client|employer|purchaser|own
 
 def reconcile_analysis(requirements, analysis, sections, client=''):
     """Bring the selected analysis's source roles and targets into the version, not its decisions."""
+    from proposal_engine.method_match import client_names
+
     from .tailored_authoring import annual_staff_statement, clarification_controls
 
     annual = clarification_controls(requirements).get('annual_staff')
@@ -257,12 +259,13 @@ def reconcile_analysis(requirements, analysis, sections, client=''):
     by_id = {r['id']: r for r in analysis.get('matrix') or [] if r.get('id')}
     targets = {str(s['number']): s['key'] for s in sections if s.get('number')}
     client = ' '.join(str(client or '').split())
-    actor = re.compile(rf'(?:^|,\s+|\d+\)\s+)(?:the\s+)?{re.escape(client)}\s+(?:end user\s+)?'
-                       r'(?:shall|will|must)\b', re.I) if client else None
+    names = client_names(client)
+    actor = re.compile(r'(?:^|,\s+|\d+\)\s+)(?:the\s+)?(?:' + '|'.join(re.escape(name) for name in names) +
+                       r')\s+(?:end user\s+)?(?:shall|will|must)\b', re.I) if names else None
     conditional_clauses = set()
     for requirement in requirements:
         text = requirement['requirement_text']
-        if actor and actor.search(text) and not _SCOPE.search(text):
+        if ((actor and actor.search(text)) or _CLIENT_DUTY.match(text)) and not _SCOPE.search(text):
             requirement['client_responsibility'] = True
         item = by_id.get(requirement['id'])
         if not item or (item.get('source'), item.get('page')) != (
@@ -328,6 +331,8 @@ def _review_group(requirement, row):
         return 'Check quantities, timing, formats or exclusions'
     if row['response_status'] == 'answered':
         return 'Draft responses awaiting verification'
+    if row['response_status'] == 'partial':
+        return 'Partly addressed: approach incomplete'
     if re.search(r'\b(?:following|below|as follows)\s*[:.]?$|:\s*$', text, re.I):
         return 'Check source and applicability'
     if re.search(r'\b(?:contract rates?|at (?:the )?contractor[’\']s expense|without escalation)\b', text, re.I):
@@ -369,10 +374,11 @@ def update_matrix(content, traceability, previous=(), *, responses=None):
                          'possible_coverage': previous_row.get('possible_coverage')}
             else:
                 match = responses.get(rid, {})
-            matched = match.get('status') == 'answered'
+            status = match.get('status') if match.get('status') in ('answered', 'partial') else 'needs_checking'
             row = matrix[-1]
-            row.update(response_status='answered' if matched else 'needs_checking',
-                       response_label='Draft match' if matched else 'Needs checking',
+            row.update(response_status=status,
+                       response_label={'answered': 'Draft match', 'partial': 'Partly addressed'}.get(status,
+                                                                                                   'Needs checking'),
                        response_excerpt=match.get('response') or '',
                        possible_coverage=match.get('possible_coverage'),
                        constraint_review=bool(match.get('constraint_review')))
@@ -411,7 +417,8 @@ def update_matrix(content, traceability, previous=(), *, responses=None):
     coverage['addressed'] = coverage['substantively_addressed']
     if tailored:
         matched = sum(row['response_status'] == 'answered' for row in matrix)
-        coverage.update(answered=matched, needs_checking=len(matrix) - matched,
+        partial = sum(row['response_status'] == 'partial' for row in matrix)
+        coverage.update(answered=matched, partial=partial, needs_checking=len(matrix) - matched - partial,
                         confirmed_gaps=sum(row['disposition'] == 'confirmed_gap' for row in matrix),
                         review_groups=dict(Counter(row['review_group'] for row in matrix)),
                         unmatched_groups=dict(Counter(row['review_group'] for row in matrix

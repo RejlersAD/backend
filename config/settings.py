@@ -1197,6 +1197,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'core.sync_ai_catalogue',
         'schedule': crontab(hour=2, minute=0),
     },
+    'hr-joining-watch-daily': {
+        'task': 'hr_core.joining_watch_reminder',
+        'schedule': crontab(hour=4, minute=0),  # 08:00 in the UAE (schedules run in UTC)
+        'options': {'expires': 6 * 60 * 60},
+    },
     'hr-process-overdue-workflows': {
         'task': 'hr_core.process_overdue_workflows',
         'schedule': crontab(minute='*/15'),

@@ -39,6 +39,8 @@ ANALYSIS_LEASE_SECONDS = 3900   # above the analysis task's time limit (tasks.an
 MAX_ATTEMPTS = 3
 OUTPUT_FOLDER = 'proposal'
 GENERATED_OUTPUT_NAME = re.compile(r'^.+ Technical Proposal\.pdf$')
+KOM_MINUTES_FOLDER = 'internal'
+KOM_MINUTES_NAME = re.compile(r'^.+-KOM-(?:Minutes-Rev\d+\.pdf|Presentation-Rev\d+\.pptx)$')
 DISPATCH_RETRY_SECONDS = 30
 
 
@@ -48,7 +50,11 @@ def is_generated_output(folder_key, name, upload=None):
 
     With `upload`, the Technical Proposal folder is ignored too (DEC-TP-001): its documents are
     company templates that every build writes the proposal into, never tender evidence.
+    Issued bid kick-off minutes and presentations (internal folder) are internal records, not tender
+    evidence either.
     """
+    if folder_key == KOM_MINUTES_FOLDER and KOM_MINUTES_NAME.match(str(name or '')):
+        return True
     if folder_key != OUTPUT_FOLDER:
         return False
     if GENERATED_OUTPUT_NAME.match(str(name or '')):
@@ -269,6 +275,41 @@ def planning_excerpt(quote, actor):
             'location': 'Bid preparation', 'text': ' '.join(facts), 'categories': ['submission', 'technical'],
             'duration_months': f'{duration:f}' if duration else None,
             'requirement': False, 'primary': True, 'name': project.name}, None
+
+
+KOM_CATEGORIES = {
+    'technical_qualification': ['qualification', 'technical'],
+    'commercial_qualification': ['qualification', 'commercial'],
+    'scope_assumption': ['technical', 'qualification'],
+    'schedule': ['submission', 'technical'],
+    'win_theme': ['technical'],
+}
+
+
+def kom_excerpts(quote):
+    """Approved bid kick-off decisions as citable company facts: (excerpts, meta, finding code).
+
+    Only the latest approved KOM revision is read; a draft is never used. The build already
+    enforces access to the proposal and its opportunity.
+    """
+    from .kom import QUALIFICATION_TABLE, kick_off_state, proposal_decisions
+
+    approved, draft = kick_off_state(quote.deal)
+    if approved is None:
+        return [], None, 'KOM_NOT_APPROVED' if draft else 'KOM_NOT_HELD'
+    source = f'Bid kick-off meeting Rev {approved.revision}'
+    excerpts = []
+    for number, decision in enumerate(proposal_decisions(approved), 1):
+        category = decision['category']
+        excerpts.append({
+            'id': f'KOM-{number}', 'kind': 'kom', 'source': source, 'location': f'Decision {number}',
+            'text': decision['text'], 'categories': list(KOM_CATEGORIES.get(category, [])),
+            'requirement': False, 'primary': True, 'name': source, 'kom_category': category,
+            'kom_table': QUALIFICATION_TABLE.get(category, ''), 'reference': decision.get('reference') or '',
+            'justification': decision.get('justification') or ''})
+    meta = {'id': str(approved.pk), 'revision': approved.revision, 'decisions_used': len(excerpts),
+            'draft_pending': draft}
+    return excerpts, meta, 'KOM_DECISIONS_USED' if excerpts else 'KOM_NO_DECISIONS'
 
 
 def _tender(quote, actor, selection, included=None, standard=True):
@@ -502,6 +543,11 @@ def request_build(actor, quote_id, *, section_key='', reason='', author='', corr
         active = ProposalBuildJob.objects.filter(quote=quote, status__in=('queued', 'running')).first()
         if active:
             return _serialize_job(active), False
+        if quote.deal_id and not quote.technical_proposal_versions.exists():
+            # A technical proposal only for requests that ask for one (request_routing.py);
+            # a proposal already started keeps working.
+            from .request_routing import require_technical_proposal
+            require_technical_proposal(quote.deal)
         selection, report, _ = _selection(quote, actor)
         summary = {'author': author} if author == 'deterministic' else {}
         if tailored_engine_enabled():
@@ -1098,6 +1144,8 @@ def run_build_job(job_id):
         review = _attach_for_review(quote, actor, job, deliverable)
         if review:
             content['build_findings'].append(review)
+        if (job.summary or {}).get('mode') != EDIT_MODE:
+            _push_planning_draft(quote, actor, content)
         scope = content.pop('_tender_scope', None)
         version = _record_version(quote, actor, job, content, scope=scope)
     except AIProviderUnavailable as error:
@@ -1613,9 +1661,11 @@ REFERENCE_DIR = Path(__file__).resolve().parents[2] / 'private' / 'proposal-refe
 
 
 def _reference_texts(quote):
-    """The originality references (RADAI_PROPOSAL_RULES §12, §14): the approved sample and old
-    proposals kept privately on the server (never committed, never a source), and the latest
-    version of every other proposal in RADAI. Comparison only."""
+    """The originality references (RADAI_PROPOSAL_RULES §12, §14): the approved sample and real old
+    Rejlers proposals kept privately on the server (never committed, never a source). Comparison only.
+    Proposals RADAI generated itself are not references: they share the company's own method wording
+    by design, so comparing with them reports the method, not copied text (generic wording is found by
+    the language check instead)."""
     from proposal_engine.readers import file_text
 
     references = []
@@ -1629,16 +1679,6 @@ def _reference_texts(quote):
             except Exception:   # an unreadable reference is skipped, never fatal to a build
                 continue
         references.append((path.stem, cache.read_text(encoding='utf-8')))
-    latest = {}
-    for row in QuoteTechnicalProposalVersion.objects.exclude(quote=quote).order_by('quote_id', '-version').only(
-            'quote_id', 'version', 'content'):
-        latest.setdefault(row.quote_id, row)
-    from proposal_engine.rules_check import block_texts
-
-    for row in latest.values():
-        text = '\n'.join(t for s in (row.content or {}).get('sections') or [] for b in s.get('blocks') or []
-                         for t in block_texts(b))
-        references.append((f"old proposal {(row.content or {}).get('title') or row.quote_id}", text))
     return references
 
 
@@ -1679,9 +1719,13 @@ def _rules_check(quote, content, pdf_path, docx_path=None):
                           + [str(value or '') for value in facts.values()]
                           + [str(content.get('opportunity_title') or '')]
                           + [f"{p.get('code') or ''} {p.get('title') or ''}" for p in packages if isinstance(p, dict)])
+        from .tailored_authoring import METHODS
+
+        method_text = ' '.join(path.read_text(encoding='utf-8') for path in sorted(METHODS.glob('*.json')))
         result = rules_check.run(content, cfg, pdf_path, docx_path=docx_path, page_map=page_map, template_fonts=fonts, margins_pt=margins,
                                  references=_reference_texts(quote), tender_text=tender,
-                                 other_clients=other_client_names(facts, cfg), findings=content.get('build_findings') or [])
+                                 other_clients=other_client_names(facts, cfg), findings=content.get('build_findings') or [],
+                                 method_text=method_text, client=facts.get('client') or '')
     except Exception as error:   # the check never stops a draft; its failure is shown
         logger.exception('Rules check failed')
         result = {'label': rules_check.LABEL, 'passed': False,
@@ -1831,10 +1875,13 @@ def _generate(quote, actor, job, report, selection):
         import copy
         cfg = copy.deepcopy(cfg)
         cfg['author']['mode'] = 'deterministic'   # no AI for this build
+    letter_scope_text = None   # tailored AI mode: the AI writer's letter paragraph (below), kept for re-renders
     if tailored:
-        from .tailored_authoring import new_state, tailored_letter
+        from .tailored_authoring import new_state
         tailored_analysis = analysis_job.summary['analysis']
-        cfg['letter']['paragraphs'] = tailored_letter(tailored_analysis, cfg.get('company'), cfg.get('sections'))
+        # The approved Rejlers letter wording (company configuration) with this tender's paragraph.
+        approved_letter = list(cfg['letter']['paragraphs'])
+        _tailored_letter_texts(cfg, tailored_analysis, approved_letter, quote.client.company_name)
         tailored_state = new_state()   # one upload request per document; library placements
     requirements, audit = catalogue(requirements, precedence['superseded'], cfg, package_register(pool),
                                     is_primary_requirement)
@@ -1863,6 +1910,7 @@ def _generate(quote, actor, job, report, selection):
             provenance['tender_title'] = {'value': facts['tender_title'],
                                           'source': title.get('source') or 'Tender documents (verified tender analysis title)',
                                           'location': title.get('location') or ''}
+        _governing_duration(tailored_analysis, facts, provenance)
     if (correction or {}).get('display_reference'):
         # The bid team's printed bid number (cover, letters, headers, file names); the RADAI
         # opportunity code stays the internal identifier.
@@ -2029,6 +2077,19 @@ def _generate(quote, actor, job, report, selection):
         from .tailored_ai_writer import context_for
 
         ai_context = context_for(requirements, pool, facts, cfg, tailored_analysis, facts['_provider_stop'])
+        if 'letter' not in edited_pages:   # a reviewer's own letter text is kept as it is
+            from .tailored_ai_writer import ai_letter_paragraph
+            from .tailored_authoring import letter_scope
+
+            draft = letter_scope(tailored_analysis, cfg.get('sections'), quote.client.company_name)
+            letter_scope_text, letter_status = ai_letter_paragraph(ai_context, draft, facts['tender_title'],
+                                                                   cfg.get('sections'))
+            ai_parts += 1
+            ai_failed += letter_status == 'provider_failed'
+            if letter_status != 'ai':
+                ai_fallback.append('Covering letter')
+            _tailored_letter_texts(cfg, tailored_analysis, approved_letter, quote.client.company_name,
+                                   letter_scope_text)
     planning, planning_issue = planning_excerpt(quote, actor)
     if planning:
         from proposal_engine.quality import duration_months
@@ -2046,6 +2107,18 @@ def _generate(quote, actor, job, report, selection):
             'No Planning project is connected to this opportunity; connect or create one under Preparation › '
             'Planning workspace so the work schedule uses its duration and dates.') if planning_issue == 'PLANNING_NOT_CONNECTED'
             else 'The connected Planning project could not be read with your access; the schedule uses the tender only.'))
+    # Approved bid kick-off decisions are company facts for drafting and the Qualification Statement.
+    kom_pool, kom_meta, kom_code = kom_excerpts(quote)
+    pool.extend(kom_pool)
+    findings.append(finding('WARN' if kom_code == 'KOM_NOT_APPROVED' else 'INFO', kom_code, {
+        'KOM_DECISIONS_USED': f"Bid kick-off meeting Rev {(kom_meta or {}).get('revision')}: "
+                              f"{len(kom_pool)} approved decision(s) used.",
+        'KOM_NO_DECISIONS': f"Bid kick-off meeting Rev {(kom_meta or {}).get('revision')} has no decisions for "
+                            'the proposal.',
+        'KOM_NOT_APPROVED': 'The bid kick-off meeting is still a draft; its decisions are not used until it is '
+                            'approved.',
+        'KOM_NOT_HELD': 'No bid kick-off meeting is recorded for this opportunity.',
+    }[kom_code]))
     latest_sections = {s['key']: s for s in (latest.content.get('sections') or [])} if same_template else {}
     for section in cfg['sections']:
         if section['kind'] not in ('authored', 'evidence', 'not_applicable'):
@@ -2401,6 +2474,9 @@ def _generate(quote, actor, job, report, selection):
                        'facts': provenance, 'labels': labels,
                        'author_mode': 'ai' if ai_context is not None else cfg['author'].get('mode', 'ai'),
                        'ai_usage': ai_usage,
+                       **({'letter_scope': letter_scope_text} if letter_scope_text else {}),
+                       **({'kick_off': kom_meta} if kom_meta else {}),
+                       **({'planning_draft': _planning_draft(tailored_analysis, facts)} if tailored else {}),
                        **({'ai_writer': {'parts': ai_parts, 'failed_parts': ai_failed, 'no_ai_sections': ai_fallback,
                                          'stopped': stop.message if stop.tripped else ''}}
                           if ai_context is not None else {}),
@@ -2497,17 +2573,93 @@ def _tailored_render_setup(quote, cfg, facts, content):
     text and the tailored facts (addressee, revision, reference label). Returns the config."""
     import copy
 
-    from .tailored_authoring import tailored_facts, tailored_letter
+    from .tailored_authoring import tailored_facts
     from .tender_analysis import current_analysis
 
     job = current_analysis(quote, content.get('source_snapshot'), content.get('selected_source_keys') or [],
                            job_id=content['build_meta'].get('analysis_job'))
     analysis = (job.summary.get('analysis') or {}) if job else {}
     cfg = copy.deepcopy(cfg)
-    cfg['letter']['paragraphs'] = tailored_letter(analysis, cfg.get('company'), cfg.get('sections'))
+    # The build's own letter paragraph (AI mode) is kept; otherwise the no-AI one is written again.
+    _tailored_letter_texts(cfg, analysis, list(cfg['letter']['paragraphs']), quote.client.company_name,
+                           content['build_meta'].get('letter_scope'))
     facts.update(tailored_facts(quote, analysis, facts))
     facts['_tailored'] = True
     return cfg
+
+
+def _governing_duration(analysis, facts, provenance):
+    """The contract period the tender analysis confirmed ("3 Years Contract for ..."), with its file and
+    page, when the completion-period wording found none. A recorded conflict is kept for the reviewer."""
+    from proposal_engine.quality import duration_months
+
+    period = provenance.get('completion_period') or {}
+    governing = (analysis.get('governing') or {}).get('duration') or {}
+    if (period.get('value') or period.get('conflict') or 'duration' in (analysis.get('needs_confirmation') or [])
+            or not duration_months(governing.get('value'))):
+        return
+    facts['completion_period'] = governing['value']
+    provenance['completion_period'] = {
+        **period, 'value': governing['value'], 'source': governing.get('source') or 'Tender documents',
+        'location': f"page {governing['page']}" if governing.get('page') else '',
+        'authority': 'Tender analysis (governing duration)', 'excerpt': str(governing.get('excerpt') or '')[:300]}
+
+
+def _planning_draft(analysis, facts):
+    """The work schedule for Planning, from the same method and tender values as the Schedule section."""
+    from .tailored_authoring import method_for, planning_draft, tender_values
+
+    return planning_draft(method_for(analysis), tender_values(analysis, facts), analysis)
+
+
+PLANNING_DRAFT_SKIPPED = {
+    'not_connected': 'no Planning project is connected to this opportunity',
+    'not_permitted': 'your access does not allow changes to the connected Planning project',
+    'connection_conflict': 'the Planning connection needs review (the opportunity client changed)',
+    'planner_schedule': 'a planner has already started the schedule there; it is not changed',
+    'removed_in_planning': 'a planner removed this same draft in Planning',
+    'failed': 'the draft could not be saved; try generating again',
+}
+
+
+def _push_planning_draft(quote, actor, content):
+    """Put the proposal schedule into the connected Planning project; a failure never fails the build."""
+    from .planning_setup import push_proposal_schedule
+    from .technical_proposal_authoring import finding
+
+    meta = content.get('build_meta') or {}
+    if not meta.get('planning_draft'):
+        return
+    try:
+        result = push_proposal_schedule(quote, actor, meta['planning_draft'], proposal_version=content.get('revision'))
+    except Exception:
+        logger.exception('Planning draft for quote %s was not pushed', quote.pk)
+        result = {'status': 'skipped', 'reason': 'failed'}
+    meta['planning_draft_result'] = result
+    status = result['status']
+    if status == 'created':
+        content['build_findings'].append(finding('INFO', 'PLANNING_DRAFT_CREATED', (
+            f"Draft schedule version {result['schedule_version']} created in the connected Planning project from "
+            f"this proposal's work schedule, for the planner to review.")))
+    elif status == 'saved_not_calculated':
+        content['build_findings'].append(finding('WARN', 'PLANNING_DRAFT_NOT_CALCULATED', (
+            f"Draft schedule saved in Planning but not calculated: no duration for "
+            f"{', '.join(result['missing_durations'])}.")))
+    elif status == 'skipped' and result.get('reason') in PLANNING_DRAFT_SKIPPED:
+        if result['reason'] != 'not_connected':   # the build already warns when nothing is connected
+            content['build_findings'].append(finding('WARN', 'PLANNING_DRAFT_SKIPPED', (
+                f"Planning schedule not updated: {PLANNING_DRAFT_SKIPPED[result['reason']]}.")))
+
+
+def _tailored_letter_texts(cfg, analysis, approved, client, scope=None):
+    """The tailored covering letter in the configuration: the approved Rejlers wording with this
+    tender's paragraph, plus its compact form for a tall letter heading (proposal_engine.authored
+    chooses when it renders, from the real addressee and subject)."""
+    from .tailored_authoring import tailored_letter
+
+    for key, compact in (('paragraphs', False), ('compact_paragraphs', True)):
+        cfg['letter'][key] = tailored_letter(analysis, cfg.get('company'), cfg.get('sections'), approved, client,
+                                             scope=scope, compact=compact)
 
 
 def signing_placed(content):

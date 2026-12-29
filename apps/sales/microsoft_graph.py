@@ -714,6 +714,56 @@ class SalesMicrosoftGraphService:
         result.pop('_sender_address', None)
         return result
 
+    def get_message_mime(self, message_id, *, limit=32 * 1024 * 1024):
+        """Download one message as its original MIME (.eml) bytes; read-only, bounded.
+
+        Used to file the original email and its attachments under an opportunity.
+        """
+        url = self._mailbox_messages_url()
+        if (
+            not isinstance(message_id, str) or len(message_id) > 512
+            or not re.fullmatch(r'[A-Za-z0-9_+=/-]+', message_id)
+        ):
+            raise SalesMailboxReadError('Select a valid email.', 400)
+        try:
+            token = self.token()
+        except SalesGraphConfigurationError:
+            raise SalesMailboxReadError('Outlook mailbox access is not configured.', 503) from None
+        except (requests.RequestException, RuntimeError, ValueError, TypeError, AttributeError):
+            raise SalesMailboxReadError('Microsoft mailbox access is temporarily unavailable.', 503) from None
+        try:
+            response = requests.get(
+                f'{url}/{quote(message_id, safe="")}/$value',
+                headers={'Authorization': f'Bearer {token}', 'Prefer': 'IdType="ImmutableId"'},
+                timeout=self.timeout, allow_redirects=False, stream=True,
+            )
+        except requests.RequestException:
+            raise SalesMailboxReadError('Microsoft mailbox access is temporarily unavailable.', 503) from None
+        try:
+            if response.status_code == 404:
+                raise SalesMailboxReadError('The email or mailbox is no longer available.', 404)
+            if response.status_code in {429, 503, 504}:
+                raise SalesMailboxReadError('Microsoft mailbox access is temporarily unavailable. Try again later.', 503)
+            if response.status_code in {401, 403}:
+                raise SalesMailboxReadError('Microsoft did not allow access to this mailbox.')
+            if response.status_code != 200:
+                raise SalesMailboxReadError('The email could not be loaded from Microsoft.')
+            chunks, total = [], 0
+            try:
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    total += len(chunk)
+                    if total > limit:
+                        raise SalesMailboxReadError('The email is larger than the 32 MiB limit.', 413, code='too_large')
+                    chunks.append(chunk)
+            except requests.RequestException:
+                raise SalesMailboxReadError('Microsoft mailbox access is temporarily unavailable.', 503) from None
+        finally:
+            response.close()
+        content = b''.join(chunks)
+        if not content:
+            raise SalesMailboxReadError('Microsoft returned an empty email.')
+        return content
+
     def get_message(self, message_id, *, allow_ai=False, ai_scope_key='', review_context=None):
         """Read and analyze locally; legacy allow_ai cannot enable paid extraction."""
         url = self._mailbox_messages_url()

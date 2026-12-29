@@ -130,7 +130,28 @@ def content_check(content):
             unaccounted.append(f"{rid}: {str(requirement.get('requirement_text') or '')[:120]}")
     detail = (f'{len(requirements)} requirements: {answered} answered, {flagged} flagged for people, '
               f'{not_applicable} confirmed not applicable' + (f', {len(unaccounted)} unaccounted' if unaccounted else ''))
+    scope = scope_coverage(content)
+    if scope['total']:
+        detail += (f"; mandatory contractor scope: {scope['answered']} addressed, {scope['partial']} partly, "
+                   f"{scope['needs_checking']} unanswered of {scope['total']}")
     return _check(not unaccounted, detail, unaccounted)
+
+
+def scope_coverage(content):
+    """{'total', 'answered', 'partial', 'needs_checking'} of the tender's mandatory scope duties of the
+    contractor (not the client's), by the substance of their responses."""
+    matrix = {row.get('requirement_id'): row for row in content.get('compliance_matrix') or []}
+    counts = {'total': 0, 'answered': 0, 'partial': 0, 'needs_checking': 0}
+    for requirement in content.get('requirement_matrix') or []:
+        row = matrix.get(requirement['id']) or {}
+        if (requirement.get('source_role') != 'scope' or requirement.get('applicability') != 'mandatory'
+                or requirement.get('candidate_outcome', 'validated') != 'validated'
+                or requirement.get('client_responsibility') or row.get('review_group') == 'Client responsibilities'):
+            continue
+        counts['total'] += 1
+        status = row.get('response_status')
+        counts[status if status in ('answered', 'partial') else 'needs_checking'] += 1
+    return counts
 
 
 def facts_check(content, findings):
@@ -145,8 +166,37 @@ def facts_check(content, findings):
     return _check(not items, f'{len(facts)} facts with sources' + (f'; {len(items)} problem(s)' if items else ''), items)
 
 
-def language_check(paragraphs, tender_text, other_clients=None):
-    """No repetition, filler, other client's name or wrong-scope words in drafted text."""
+GENERIC_MIN_WORDS = 12
+_STEM_WORD = re.compile(r'[a-z][a-z\-]{3,}')
+
+
+def _stems(text):
+    from .response_check import STOP, stem
+
+    return {stem(word.replace('-', '')) for word in _STEM_WORD.findall(str(text or '').casefold()) if word not in STOP}
+
+
+def generic_sentences(paragraphs, tender_text, method_text, client=''):
+    """[(label, sentence)]: drafted sentences that would fit any tender (§5): no number, not the client's
+    name, and no word of this tender that the company's generic method wording does not also use."""
+    specific = _stems(tender_text) - _stems(method_text)
+    names = [name for name in re.findall(r'[A-Za-z][\w&-]{2,}', str(client or '')) if len(name) > 2]
+    out = []
+    for label, text in paragraphs:
+        for sentence in re.split(r'(?<=[.!?])\s+', text):
+            if len(_words(sentence)) < GENERIC_MIN_WORDS or re.search(r'\d', sentence):
+                continue
+            if any(re.search(rf'(?<!\w){re.escape(name)}(?!\w)', sentence, re.I) for name in names):
+                continue
+            if not (_stems(sentence) & specific):
+                out.append((label, sentence))
+    return out
+
+
+def language_check(paragraphs, tender_text, other_clients=None, method_text='', client=''):
+    """No repetition, filler, other client's name or wrong-scope words in drafted text. Sentences that
+    would fit any tender are listed for rewriting (review only: they do not fail the check, since the
+    approved company method is generic by design until a tender's values fill it)."""
     items = []
     seen = defaultdict(set)
     for label, text in paragraphs:
@@ -166,8 +216,15 @@ def language_check(paragraphs, tender_text, other_clients=None):
         where = next(label for label, text in paragraphs if _term(term).search(text))
         items.append(f'{where}: "{term}" is not in this tender\'s scope')
     items = list(dict.fromkeys(items))
-    return _check(not items, f'{len(paragraphs)} drafted texts read' + (f'; {len(items)} problem(s)' if items else ''),
-                  items)
+    detail = f'{len(paragraphs)} drafted texts read' + (f'; {len(items)} problem(s)' if items else '')
+    generic = generic_sentences(paragraphs, tender_text, method_text, client) if method_text else []
+    shown = list(items)
+    if generic:
+        detail += f'; {len(generic)} sentence(s) would fit any tender (make them specific)'
+        shown += [f'{label}: would fit any tender: "{sentence[:90]}…"' for label, sentence in generic[:10]]
+    result = _check(not items, detail, shown)
+    result['generic_sentences'] = len(generic)
+    return result
 
 
 def _term(term):
@@ -208,14 +265,14 @@ def originality_check(paragraphs, references, threshold=0.5, tender_text=''):
 
 
 def run(content, config, pdf_path, *, docx_path=None, page_map=None, template_fonts=(), margins_pt=None, references=(),
-        tender_text='', other_clients=None, findings=()):
+        tender_text='', other_clients=None, findings=(), method_text='', client=''):
     paragraphs = drafted_paragraphs(content, config)
     checks = {
         'layout': rendered_check(layout_check(pdf_path, page_map, template_fonts, margins_pt), pdf_path, docx_path,
                                  content),
         'content': content_check(content),
         'facts': facts_check(content, findings),
-        'language': language_check(paragraphs, tender_text, other_clients),
+        'language': language_check(paragraphs, tender_text, other_clients, method_text, client),
         'originality': originality_check(paragraphs, references, tender_text=tender_text),
     }
     return {'label': LABEL, 'passed': all(check['pass'] for check in checks.values()), 'checks': checks}

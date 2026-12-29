@@ -14,6 +14,7 @@ from .workspace_models import (OpportunityDocument, OpportunityFolder, Opportuni
 from .classification_models import OpportunityDocumentClassification, OpportunityDocumentClassificationRun, OpportunityDocumentClassificationCommand  # noqa: F401
 from .proposal_review_models import ProposalReviewDocument, ProposalReviewComment, ProposalReviewCommand  # noqa: F401
 from .bid_preparation_models import BidPreparation, QuotePreparationRevision, BidPreparationCommand  # noqa: F401
+from .kom_models import BidKickOffMeeting  # noqa: F401
 from .letter_models import SalesLetterTemplate, SalesLetter  # noqa: F401
 from .analysis_models import OpportunityAnalysis, OpportunityAnalysisSource, OpportunityAnalysisChunk  # noqa: F401
 from .evidence_models import SalesEmailIntakeAttachment  # noqa: F401
@@ -89,8 +90,13 @@ OPPORTUNITY_TYPE_CHOICES = [
     ('techno_commercial', 'Techno Commerical'),
     ('other', 'Others'),
     ('tender', 'Tender'),
+    ('rft', 'RFT (Request for Tender)'),
+    ('rfp', 'RFP (Request for Proposal)'),
+    ('itt', 'ITT (Invitation to Tender)'),
     ('rfq', 'RFQ'),
     ('eoi', 'EOI'),
+    ('rfi', 'RFI (Request for Information)'),
+    ('pqq', 'PQQ (Prequalification)'),
     ('direct_enquiry', 'Direct enquiry'),
 ]
 
@@ -469,9 +475,21 @@ class Deal(TimeStampedModel, SoftDeleteModel):
         'core.Project', on_delete=models.PROTECT, null=True, blank=True,
         related_name='source_sales_opportunity',
     )
+    # A project created from this opportunity before award (Create Project → Start from opportunity).
+    # Set only by the server; the governed award conversion adopts it as `converted_project`.
+    pre_award_project = models.OneToOneField(
+        'core.Project', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='pre_award_opportunity',
+    )
     converted_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True,
         related_name='sales_opportunities_converted',
+    )
+    # Re-tender link, set only at registration: the same client's earlier tender
+    # (lost / no-bid / cancelled) that this new VF re-tenders.
+    previous_opportunity = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='retenders',
     )
     converted_at = models.DateTimeField(null=True, blank=True)
     handover_data = models.JSONField(default=dict, blank=True)

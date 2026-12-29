@@ -50,7 +50,7 @@ def materialize_generation(generation, *, requested_by=None):
         return existing, latest_run, []
 
     engine = (generation.intelligence or {}).get('schedule_engine') or {}
-    if engine.get('policy') == 'document_driven' and not engine.get('ready_for_calculation'):
+    if engine.get('policy') in ('document_driven', 'proposal_draft') and not engine.get('ready_for_calculation'):
         # Keep an incomplete evidence snapshot available for review. Missing
         # durations are not zero/one-day tasks and no default calendar is valid.
         return None, None, generation.validation or [{
@@ -59,6 +59,8 @@ def materialize_generation(generation, *, requested_by=None):
 
     project = generation.project
     package = engine.get('policy') == 'planning_package'
+    # Where each duration came from (proposed by the proposal, or stated by the tender) stays on the activity.
+    labelled = package or engine.get('policy') == 'proposal_draft'
     package_calendar = engine.get('calendar') or {}
     overrides = project.calendar_overrides or {}
     if package and package_calendar.get('id'):
@@ -201,7 +203,7 @@ def materialize_generation(generation, *, requested_by=None):
                 **({key: item.get(key) for key in (
                     'source_entity_id', 'source_fact_ids', 'analysis_run_id', 'evidence_policy', 'proposal_status',
                     'duration_source', 'duration_unit', 'duration_basis', 'discipline_basis', 'source_group',
-                )} if package else {}),
+                )} if labelled else {}),
             },
         )
         activities_by_external_id[external_id] = activity

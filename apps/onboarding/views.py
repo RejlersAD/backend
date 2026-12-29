@@ -497,7 +497,7 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
                 access_count=Count('access_records', distinct=True),
                 checklist_count=Count('checklist_items', distinct=True),
                 checklist_completed_count=Count('checklist_items', filter=Q(checklist_items__completed=True), distinct=True)
-            )
+            ).order_by('-created_at', '-pk')  # counting drops the default order; without one, pages can skip records
         else:
             # Prefetch related for detail view
             queryset = queryset.prefetch_related(
@@ -1196,7 +1196,7 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                 access_count=Count('access_records', distinct=True),
                 checklist_count=Count('checklist_items', distinct=True),
                 checklist_completed_count=Count('checklist_items', filter=Q(checklist_items__completed=True), distinct=True)
-            )
+            ).order_by('-created_at', '-pk')  # counting drops the default order; without one, pages can skip records
         else:
             # Prefetch related for detail view
             queryset = queryset.prefetch_related(
@@ -1908,7 +1908,9 @@ class ChecklistViewSet(viewsets.ModelViewSet):
         if offboarding_id:
             queryset = queryset.filter(offboarding_record_id=offboarding_id)
         
-        return queryset.select_related('completed_by', 'onboarding_record', 'offboarding_record')
+        queryset = queryset.select_related('completed_by', 'onboarding_record', 'offboarding_record')
+        # Many cases share the same tasks and dates: the id keeps every page complete.
+        return queryset.order_by('due_date', '-priority', 'task_name', 'pk') if self.action == 'list' else queryset
 
     def _assert_manage_permission(self, item, stage=None):
         if item.onboarding_record_id:

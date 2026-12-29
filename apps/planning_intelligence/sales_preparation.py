@@ -43,6 +43,13 @@ def _organization(deal):
     return next(iter(values), None)
 
 
+def opportunity_project_ids(deal):
+    """The enterprise projects that belong to the opportunity: the converted one, and the project created
+    from it before award (Sales-owned, server-set links; never a project's editable fields)."""
+    return [value for value in dict.fromkeys((deal.converted_project_id, getattr(deal, 'pre_award_project_id', None)))
+            if value]
+
+
 def eligible_projects(actor, deal):
     _sales_access(actor, deal)
     queryset = accessible_projects(actor)
@@ -60,8 +67,8 @@ def eligible_projects(actor, deal):
             enterprise_project__owner__rbac_profile__is_deleted=False)
     )
     project_scope = Q(enterprise_project__isnull=True)
-    if deal.converted_project_id:
-        project_scope |= Q(enterprise_project_id=deal.converted_project_id)
+    for linked in opportunity_project_ids(deal):   # its converted, or pre-award, enterprise project
+        project_scope |= Q(enterprise_project_id=linked)
     queryset = queryset.filter(project_scope).filter(
         Q(enterprise_project__client__isnull=True) | Q(enterprise_project__client_id=deal.client_id)
     )
@@ -317,5 +324,5 @@ def bound_sales_origin(project, actor):
 def validate_bound_enterprise_project(project, target):
     from apps.sales.models import BidPreparation
     binding = BidPreparation.objects.filter(planning_project=project).select_related('opportunity').first()
-    if binding and (not target or binding.opportunity.converted_project_id != target.pk):
-        raise ValidationError('This Go workspace can only connect to its opportunity’s converted project.')
+    if binding and (not target or target.pk not in opportunity_project_ids(binding.opportunity)):
+        raise ValidationError('This Go workspace can only connect to its opportunity’s project.')

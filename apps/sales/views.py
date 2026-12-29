@@ -167,11 +167,14 @@ class SalesMailboxConnectionViewSet(viewsets.ModelViewSet):
         connection = self.get_object()
         if request.query_params:
             return Response({'detail': 'The opportunity request is invalid.'}, status=400)
+        from .email_opportunity_matching import EmailMatchesOpportunity, email_match_response
         try:
             opportunity, created = convert_mailbox_message(
                 connection=connection, connection_queryset=self.get_queryset,
                 user=request.user, data=request.data,
             )
+        except EmailMatchesOpportunity as conflict:
+            return email_match_response(conflict, request.user)
         except SalesMailboxReadError as exc:
             return Response({'detail': str(exc)}, status=exc.status_code)
         except (APIException, Http404):
@@ -705,7 +708,51 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                                            request.query_params.get('page', 1)),
                         headers={'Cache-Control': 'no-store, private'})
 
-    business_approval_actions = {'bid_decision', 'approve_award', 'reject_award'}
+    @action(detail=True, methods=['get', 'post'], url_path='kick-off')
+    def kick_off(self, request, pk=None):
+        """Internal bid kick-off meeting: GET the projection; POST starts the draft (or a new revision)."""
+        from .kom import projection, start_draft
+        result = (projection(pk, request.user) if request.method == 'GET' else
+                  start_draft(pk, request.user, request.data))
+        return Response(result, headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['patch'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})')
+    def kick_off_update(self, request, pk=None, kom_id=None):
+        from .kom import update_draft
+        return Response(update_draft(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/refresh-agenda')
+    def kick_off_refresh(self, request, pk=None, kom_id=None):
+        from .kom import refresh_agenda
+        return Response(refresh_agenda(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/approve')
+    def kick_off_approve(self, request, pk=None, kom_id=None):
+        from .kom import approve
+        return Response(approve(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['post'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/presentation')
+    def kick_off_presentation(self, request, pk=None, kom_id=None):
+        from .kom import create_presentation
+        return Response(create_presentation(pk, kom_id, request.user, request.data),
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=True, methods=['get'], url_path=r'kick-off/(?P<kom_id>[0-9a-fA-F-]{36})/presentation-preview')
+    def kick_off_presentation_preview(self, request, pk=None, kom_id=None):
+        """The filed KOM PowerPoint as a PDF, shown before download (nothing is filed)."""
+        from django.http import HttpResponse
+        from .kom import presentation_preview
+        pdf, name = presentation_preview(pk, kom_id, request.user)
+        response = HttpResponse(pdf, content_type='application/pdf')
+        response['Content-Disposition'] = f'inline; filename="{name}"'
+        response['Cache-Control'] = 'no-store, private'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+    business_approval_actions = {'bid_decision', 'approve_award', 'reject_award', 'kick_off_approve'}
     """
     ViewSet for Deal/Opportunity Management
     
@@ -984,12 +1031,17 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
     @transaction.atomic
     def create(self, request, *args, **kwargs):
         from .manual_registration import RegistrationConflict, registration_fingerprint
+        from .opportunity_duplicates import MAX_OVERRIDE_REASON, OpportunityMayExist, serialize_matches
 
         data = request.data.copy()
         request_id = None
         if 'registration_request_id' in data:
             request_id = str(serializers.UUIDField().run_validation(data.pop('registration_request_id')))
+        override_reason = serializers.CharField(
+            allow_blank=True, required=False, max_length=MAX_OVERRIDE_REASON,
+        ).run_validation(data.pop('duplicate_override_reason', '') or '')
         serializer = self.get_serializer(data=data)
+        serializer.context['duplicate_check'] = {'override_reason': override_reason}
         serializer.is_valid(raise_exception=True)
         fingerprint = registration_fingerprint(serializer.validated_data)
         if request_id:
@@ -1007,13 +1059,24 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                 if previous.data.get('registration_fingerprint') != fingerprint:
                     raise RegistrationConflict()
                 return Response(DealDetailSerializer(opportunity, context=self.get_serializer_context()).data)
-        opportunity = serializer.save()
+        try:
+            opportunity = serializer.save()
+        except OpportunityMayExist as conflict:
+            # The registration savepoint rolled back: no VF number is consumed.
+            visible = self.get_queryset().filter(
+                pk__in=[deal.pk for _, deal in conflict.matches],
+            ).values_list('pk', flat=True)
+            return Response({
+                'detail': conflict.detail, 'code': conflict.default_code,
+                'matches': serialize_matches(conflict.matches, visible),
+            }, status=status.HTTP_409_CONFLICT)
         _audit(
             opportunity, request.user, 'opportunity_created',
             to_stage=opportunity.stage,
             data={
                 'opportunity_source': opportunity.opportunity_source,
                 **({'registration_request_id': request_id, 'registration_fingerprint': fingerprint} if request_id else {}),
+                **getattr(opportunity, 'registration_audit', {}),
             },
         )
         return Response(
@@ -1037,11 +1100,39 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                          'Use the governed lifecycle command endpoint for the current stage.'
             })
 
-        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        from .request_routing import keep_stored_routing, preparation_workflow
+        previous_type = instance.opportunity_type
+        # request_routing is owned by the request-type action; an edit cannot change or drop it.
+        data = keep_stored_routing(instance, request.data)
+        serializer = self.get_serializer(instance, data=data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
+        if instance.opportunity_type != previous_type:
+            # The request type decides the preparation workflow: every change is audited.
+            OpportunityAuditEvent.objects.create(
+                opportunity=instance, actor=request.user, event_type='request_type_changed',
+                data={'from': previous_type, 'to': instance.opportunity_type, 'method': 'edit',
+                      'workflow': preparation_workflow(instance)},
+            )
         instance._prefetched_objects_cache = {}
         return Response(DealDetailSerializer(instance, context=self.get_serializer_context()).data)
+
+    @action(detail=True, methods=['post'], url_path='request-type')
+    def request_type(self, request, pk=None):
+        """Confirm or correct the client request type (also EOI -> RFT on the same VF)."""
+        from .request_routing import change_request_type
+        if not module_action_allowed(request.user, 'sales_opportunities', 'update'):
+            raise PermissionDenied('You do not have access to change this opportunity.')
+        with transaction.atomic():
+            deal = Deal.objects.select_for_update(no_key=True).get(pk=self.get_object().pk)
+            if deal.stage in {'lost', 'no_bid', 'cancelled', 'converted'}:
+                raise ValidationError({'opportunity_type': 'A closed opportunity cannot change its request type.'})
+            technical = request.data.get('technical_required')
+            if technical is not None and not isinstance(technical, bool):
+                raise ValidationError({'technical_required': 'Use true or false.'})
+            change_request_type(deal, request.user, opportunity_type=str(request.data.get('opportunity_type') or ''),
+                                technical_required=technical, reason=request.data.get('reason', ''))
+        return Response(DealDetailSerializer(deal, context=self.get_serializer_context()).data)
 
     @action(detail=False, methods=['get'], url_path='registration-options')
     def registration_options(self, request):
@@ -1060,6 +1151,39 @@ class DealViewSet(TeamCollaborationMixin, viewsets.ModelViewSet):
                 for value, label in Deal._meta.get_field('opportunity_type').choices
             ],
         })
+
+    @action(detail=False, methods=['get'], url_path='possible-duplicates')
+    def possible_duplicates(self, request):
+        """Live warning for the Register Opportunity dialog (the server re-checks on save)."""
+        from .email_permissions import visible_email_clients
+        from .opportunity_duplicates import find_possible_duplicates, serialize_matches
+
+        if not all(module_action_allowed(request.user, 'sales_opportunities', verb) for verb in ('read', 'create')):
+            raise PermissionDenied('You do not have access to register opportunities.')
+        params = request.query_params
+        client = None
+        if params.get('client'):
+            try:
+                client_id = serializers.UUIDField().run_validation(params['client'])
+            except ValidationError:
+                raise ValidationError({'client': 'Choose a client within your Sales access.'}) from None
+            client = visible_email_clients(request.user).filter(pk=client_id).first()
+            if client is None:
+                raise ValidationError({'client': 'Choose a client within your Sales access.'})
+        matches = find_possible_duplicates(
+            client=client, client_reference=params.get('client_reference', '')[:120],
+            deal_name=params.get('deal_name', '')[:300],
+        )
+        visible = self.get_queryset().filter(pk__in=[deal.pk for _, deal in matches]).values_list('pk', flat=True)
+        return Response({'matches': serialize_matches(matches, visible)},
+                        headers={'Cache-Control': 'no-store, private'})
+
+    @action(detail=False, methods=['get'], url_path='project-candidates')
+    def project_candidates(self, request):
+        """Opportunities from the proposal stage onward without a project: Create Project → Start from opportunity."""
+        from .project_link import project_candidates
+
+        return Response(project_candidates(request.user, request.query_params.get('search', '')))
 
     @action(detail=False, methods=['post'], url_path='export')
     def export(self, request):

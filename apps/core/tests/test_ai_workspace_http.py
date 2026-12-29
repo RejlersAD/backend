@@ -849,6 +849,64 @@ class ModelChoiceAndFallbackTests(TestCase):
         self.assertEqual([call.kwargs['provider'] for call in model.call_args_list], ['gemini', 'claude', 'openai'])
         self.assertFalse(AIWorkspaceMessage.objects.exists())
 
+    def fail_with(self, **result):
+        reply = {'answer': '', 'provider': 'claude', 'model': 'claude-opus-5-5',
+                 'token_usage': {'input_tokens': 6000, 'output_tokens': 16000, 'cost_usd': '0.344'}, **result}
+        only_claude = [{'provider': 'anthropic', 'model_id': 'claude-opus-5-5', 'label': 'Opus 5.5'}]
+        with patch_chat_models(only_claude), \
+                patch('apps.core.ai_workspace_views.conversation_models', return_value=(only_claude, only_claude, False)), \
+                patch('apps.pid_checker_v2.services.radai_chat.answer_question', return_value=reply), \
+                self.assertLogs('apps.core.ai_workspace_views', 'WARNING') as logs:
+            sent = self.client.post(self.url, {'question': 'Private question', 'provider': 'anthropic',
+                                               'model': 'claude-opus-5-5'}, format='json')
+        self.assertEqual(sent.status_code, 502)
+        self.assertFalse(AIWorkspaceMessage.objects.exists())
+        return str(sent.data['detail']), ' '.join(logs.output)
+
+    @override_settings(RADAI_PROVIDER_COOLDOWN=True)
+    def test_answer_limit_is_named_logged_and_charged(self):
+        from apps.core.ai_workspace_views import model_cooldown
+        detail, logs = self.fail_with(stopped='answer_limit')
+        self.assertIn('Claude: reached its answer limit', detail)
+        self.assertIn('ask for less at once', detail)
+        self.assertNotIn('busy', detail)
+        self.assertIn('reason=answer_limit', logs)
+        self.assertNotIn('Private question', logs)
+        used = AIUsageLog.objects.get()  # kept although the message itself was not saved
+        self.assertEqual((used.tokens_input, used.tokens_output, used.success, used.error_code, str(used.cost_usd)),
+                         (6000, 16000, False, 'answer_limit', '0.344000'))
+        self.assertIsNone(model_cooldown('anthropic', 'claude-opus-5-5'))  # the model works: do not skip it
+
+    def test_declined_and_empty_answers_are_named(self):
+        self.assertIn('declined to answer', self.fail_with(stopped='refused')[0])
+        self.assertIn('empty answer', self.fail_with()[0])
+
+    def test_provider_errors_have_their_own_reason(self):
+        from types import SimpleNamespace
+        from apps.core.ai_workspace_views import failure_reason, unavailable_detail
+        self.assertEqual(failure_reason(type('APITimeoutError', (Exception,), {})()), 'timeout')
+        for code, reason in ((404, 'model_missing'), (400, 'rejected'), (529, 'unavailable')):
+            self.assertEqual(failure_reason(SimpleNamespace(status_code=code)), reason)
+        busy = unavailable_detail([{'provider': 'anthropic', 'reason': 'unavailable'}])
+        self.assertTrue(busy.endswith('(Claude: busy or not answering). Your message is kept in the box: send it again in a few minutes.'))
+        self.assertIn('An administrator', unavailable_detail([{'provider': 'anthropic', 'reason': 'limit'}]))
+
+    def test_thinking_claude_models_get_room_to_answer(self):
+        from types import SimpleNamespace
+        from apps.pid_checker_v2.services import radai_chat
+        for model in ('claude-opus-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'):
+            self.assertEqual(radai_chat.claude_limits(model)[0], radai_chat.CLAUDE_THINKING_MAX_OUTPUT_TOKENS, model)
+        for model in ('claude-sonnet-4-6', 'claude-opus-4-5-20251101', 'claude-3-5-sonnet-20241022', 'claude-haiku-4-5'):
+            self.assertEqual(radai_chat.claude_limits(model)[0], radai_chat.MAX_ANSWER_TOKENS, model)
+        reply = SimpleNamespace(model='claude-opus-5-5', stop_reason='max_tokens', content=[SimpleNamespace(type='thinking')],
+                                usage=SimpleNamespace(input_tokens=3, output_tokens=16000))
+        with patch('anthropic.Anthropic') as client:
+            client.return_value.messages.create.return_value = reply
+            result = radai_chat.answer_question(question='Hi', context={}, provider='claude', api_key='synthetic',
+                                                model='claude-opus-5-5')
+        self.assertEqual(client.return_value.messages.create.call_args.kwargs['max_tokens'], 16000)
+        self.assertEqual((result['answer'], result['stopped']), ('', 'answer_limit'))
+
 
 @override_settings(CACHES=PRIVATE_CACHE, GROQ_API_KEY='groq-test-key', GROQ_FREE_MODELS='llama-free-test',
                    OPENROUTER_API_KEY='', GEMINI_FREE_API_KEY='')
@@ -1000,6 +1058,82 @@ class ProjectModelsAndUsageTests(TestCase):
         # Fallback stays inside the project's list.
         self.assertEqual([(call.kwargs['provider'], call.kwargs['model']) for call in model.call_args_list],
                          [('openai', 'gpt-5'), ('claude', 'claude-opus-4-5')])
+
+    SAVED = [{'provider': 'anthropic', 'model_id': model} for model in
+             ('claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-opus-5-6')]
+
+    def models(self, path=''):
+        return self.client.get(f'/api/v1/ai-workspaces/models/{path}?project={self.project.pk}').data
+
+    def approve(self, *model_ids):
+        policy = patch('apps.enterprise.enforcement.active_policy', return_value={'allowed_chat_models': list(model_ids)})
+        policy.start()
+        self.addCleanup(policy.stop)
+
+    def test_every_saved_model_is_offered_without_an_approved_list(self):
+        self.choose(self.SAVED, default='claude-opus-5-6')
+        listed = self.models()
+        self.assertEqual([row['model_id'] for row in listed['models']],
+                         ['claude-opus-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'auto'])
+        self.assertEqual(listed['blocked_models'], [])
+
+    def test_saved_models_outside_the_approved_list_are_reported_with_the_reason(self):
+        self.choose(self.SAVED, default='claude-opus-5-6')
+        self.approve('claude-sonnet-5-5')
+        listed = self.models()
+        self.assertEqual([row['model_id'] for row in listed['models']], ['claude-sonnet-5-5'])
+        self.assertEqual([(row['model_id'], row['reason'], row['is_default']) for row in listed['blocked_models']],
+                         [('claude-sonnet-5-6', 'policy', False), ('claude-opus-5-6', 'policy', True)])
+        with patch('apps.core.ai_model_catalog.latest_chat_models', return_value=[
+                {**row, 'label': row['model_id'], 'configured': False} for row in self.SAVED]):
+            catalog = self.models('catalog/')
+        self.assertEqual([row['approved'] for row in catalog['models']], [True, False, False])
+        self.assertEqual(len(catalog['blocked_models']), 2)
+        # Choosing a blocked model is refused with the reason, never answered by another model.
+        conversation = self.client.post(f'{self.base}conversations/', {}, format='json').data['id']
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question') as model:
+            refused = self.client.post(f'{self.base}conversations/{conversation}/send/', {
+                'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-opus-5-6'}, format='json')
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn('not approved by your organization', str(refused.data['model']))
+        model.assert_not_called()
+
+    def test_saved_model_of_a_provider_that_is_off_is_reported(self):
+        self.choose([*self.SAVED, {'provider': 'openai', 'model_id': 'gpt-5.5'}])
+        with patch_chat_models([row for row in self.MODELS if row['provider'] == 'anthropic']):
+            blocked = self.models()['blocked_models']
+        self.assertEqual([(row['model_id'], row['reason']) for row in blocked], [('gpt-5.5', 'provider')])
+
+    @override_settings(RADAI_PROVIDER_COOLDOWN=True)
+    def test_busy_model_replaced_by_another_of_the_same_provider_is_reported(self):
+        from django.core.cache import cache
+        from apps.core.ai_workspace_views import _model_cooldown_key
+        self.choose(self.SAVED, default='claude-opus-5-6')
+        key = _model_cooldown_key('anthropic', 'claude-opus-5-6')
+        cache.set(key, {'reason': 'unavailable', 'until': 0}, 60)
+        self.addCleanup(cache.delete, key)
+        conversation = self.client.post(f'{self.base}conversations/', {}, format='json').data['id']
+        with patch('apps.pid_checker_v2.services.radai_chat.answer_question', side_effect=lambda **kw: {
+                'answer': 'ok', 'provider': 'claude', 'model': kw['model'], 'token_usage': {}}):
+            sent = self.client.post(f'{self.base}conversations/{conversation}/send/', {
+                'question': 'Hi', 'provider': 'anthropic', 'model': 'claude-opus-5-6'}, format='json')
+        self.assertEqual(sent.status_code, 200, sent.data)
+        saved = sent.data['conversation']['messages'][-1]
+        self.assertEqual(saved['model'], 'claude-sonnet-5-5')
+        self.assertEqual(saved['token_usage']['fallback_from'][0]['model'], 'claude-opus-5-6')
+
+    def test_answer_keeps_the_model_the_provider_reports(self):
+        from types import SimpleNamespace
+        from apps.pid_checker_v2.services.radai_chat import answer_question
+        reply = SimpleNamespace(model='claude-opus-5-6', stop_reason='end_turn',
+                                content=[SimpleNamespace(type='text', text='ok')],
+                                usage=SimpleNamespace(input_tokens=3, output_tokens=1))
+        with patch('anthropic.Anthropic') as client:
+            client.return_value.messages.create.return_value = reply
+            result = answer_question(question='Hi', context={}, provider='claude', api_key='synthetic',
+                                     model='claude-opus-5-6')
+        self.assertEqual(client.return_value.messages.create.call_args.kwargs['model'], 'claude-opus-5-6')
+        self.assertEqual(result['token_usage']['provider_model'], 'claude-opus-5-6')
 
     def test_choice_is_validated_and_can_be_cleared(self):
         self.assertEqual(self.choose([{'provider': 'mistral', 'model_id': 'large'}]).status_code, 400)

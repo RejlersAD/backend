@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -661,12 +662,44 @@ def cover_logos(config, facts, path):
         document.save(path)
 
 
-def _letter_paragraphs(config, facts):
+def _validity_sentence(facts):
+    """The offer validity the tender states; a tailored proposal without one gets an open field for a
+    person to fill in (RADAI_PROPOSAL_RULES §7), never a vague sentence."""
     validity = facts.get('validity_days')
-    validity_sentence = (f'Our offer is valid for {validity} days from the Technical Bid Submission date.' if validity
-                         else 'Our offer is valid for the period required by the tender.')
+    if validity:
+        return f'Our offer is valid for {validity} days from the Technical Bid Submission date.'
+    if facts.get('_tailored'):
+        return 'Our offer is valid for [Insert offer validity period] from the Technical Bid Submission date.'
+    return 'Our offer is valid for the period required by the tender.'
+
+
+TALL_HEADING_LINES = 7   # addressee + subject lines from which the letter page has one line less
+_ADDRESS_CHARS, _SUBJECT_CHARS = 60, 50   # characters per line of the template's "To:" and "Subject:" cells
+
+
+def tall_heading(facts):
+    """True when the letter heading (the addressee under "To:" and the subject in capitals) takes so
+    many lines that the full letter body and signature no longer fit on the letter page."""
+    address = str(facts.get('addressee') or '')
+    if not address or address.startswith('['):   # no named addressee: the template's contact fields
+        address = '\n'.join(str(facts.get(key) or '') for key in ('contact_person', 'contact_details', 'contact_email'))
+    lines = sum(max(1, -(-len(line) // _ADDRESS_CHARS)) for line in address.split('\n') if line.strip())
+    lines += max(1, -(-len(str(facts.get('tender_title') or '')) // _SUBJECT_CHARS))
+    return lines >= TALL_HEADING_LINES
+
+
+def _letter_texts(config, facts):
+    """The letter's paragraphs: the compact form (one line shorter tender paragraph) under a tall heading."""
+    letter = config['letter']
+    if facts.get('_tailored') and letter.get('compact_paragraphs') and tall_heading(facts):
+        return letter['compact_paragraphs']
+    return letter['paragraphs']
+
+
+def _letter_paragraphs(config, facts):
+    validity_sentence = _validity_sentence(facts)
     return [text.format(tender_title=facts['tender_title'], validity_sentence=validity_sentence)
-            for text in config['letter']['paragraphs']]
+            for text in _letter_texts(config, facts)]
 
 
 def _keep_signature_together(document):
@@ -676,7 +709,10 @@ def _keep_signature_together(document):
                   if re.match(r'\s*(?:yours (?:sincerely|faithfully)|sincerely yours)\b', paragraph.text, re.I)), None)
     if start is None:
         return
-    block = paragraphs[start:]
+    # The last body paragraph (and the empty line under it) goes with the closing: the signature is
+    # never printed on a page of its own.
+    body = next((index for index in range(start - 1, -1, -1) if paragraphs[index].text.strip()), start)
+    block = paragraphs[body:]
     last = max((index for index, paragraph in enumerate(block) if paragraph.text.strip()), default=0)
     for paragraph in block[:last + 1]:
         paragraph.paragraph_format.keep_together = True
@@ -722,6 +758,20 @@ def _letter_line_breaks(document):
             new.append(text)
             anchor.addnext(new)
             anchor = new
+
+
+def _trailing_breaks(document):
+    """Line breaks left at the end of a header table cell by template fields filled with nothing
+    (the addressee's own lines replace "Details" and "Email") print no empty lines."""
+    for paragraph in (p for table in document.tables for row in table.rows for cell in row.cells
+                      for p in cell.paragraphs):
+        nodes = [node for node in paragraph._p.iter() if node.tag in (qn('w:t'), qn('w:br'))]
+        while nodes and (nodes[-1].tag == qn('w:br') or not (nodes[-1].text or '').strip()):
+            node = nodes.pop()
+            if node.tag == qn('w:br'):
+                node.getparent().remove(node)
+            elif node.text:
+                break   # spaces only: kept as written
 
 
 def _signing_fields(document, config, pictures=False):
@@ -880,6 +930,7 @@ def template_letter_blocks(config, facts):
         except RichBlockError:
             return None
     _style_spacing(document, blocks)
+    _drop_foreign_styles(blocks, config['templates'].get('letter'), config['templates'].get('body'))
     while blocks and blocks[-1]['type'] == 'paragraph' and not blocks[-1]['text'].strip():
         blocks.pop()
     return blocks
@@ -947,6 +998,52 @@ def _style_spacing(document, blocks):
     fix(blocks)
 
 
+@lru_cache(maxsize=8)
+def _style_chains(path):
+    """{style id: the formatting of the style and every style it is based on}, as text."""
+    from docx import Document
+    from lxml import etree
+
+    by_id = {style.get(qn('w:styleId')): style for style in Document(path).styles.element.findall(qn('w:style'))}
+
+    def chain(style_id):
+        out, seen = [], set()
+        while style_id in by_id and style_id not in seen:
+            seen.add(style_id)
+            style = by_id[style_id]
+            out += [re.sub(r'\s+xmlns:\w+="[^"]+"', '', etree.tostring(node, encoding='unicode'))
+                    for node in (style.find(qn('w:pPr')), style.find(qn('w:rPr'))) if node is not None]
+            based = style.find(qn('w:basedOn'))
+            style_id = based.get(qn('w:val')) if based is not None else None
+        return '|'.join(out)
+
+    return {style_id: chain(style_id) for style_id in by_id}
+
+
+def _drop_foreign_styles(blocks, letter_template, body_template):
+    """A letter paragraph style that means something else in the proposal document is not referenced
+    once its spacing and indents are written into the paragraph (_style_spacing). The letter's
+    "Normal Indent" is based on the letter's own "Normal"; in the proposal it took the body
+    template's "Normal", which loosened those lines and pushed the signature off the letter page."""
+    if not (letter_template and body_template and Path(letter_template).exists() and Path(body_template).exists()):
+        return
+    letter, body = _style_chains(str(letter_template)), _style_chains(str(body_template))
+
+    def fix(items):
+        for block in items:
+            if block['type'] == 'table':
+                for row in block['rich']['rows']:
+                    for cell in row['cells']:
+                        fix(cell['blocks'])
+                continue
+            ppr = block['rich'].get('ppr') or ''
+            match = re.search(r'<w:pStyle w:val="([^"]+)"\s*/>', ppr)
+            if match and letter.get(match[1]) != body.get(match[1]):
+                block['rich']['ppr'] = ppr.replace(match[0], '')
+
+    fix(blocks)
+
+
 def client_profile(facts, config=None):
     """The settings of the client the tender (or the CRM) names, from the configuration's
     `clients` list; {} for a client without settings. Client differences are settings, never code."""
@@ -976,7 +1073,11 @@ def letter_document(config, facts, path):
         greeting = facts.get('salutation')
         if tailored and paragraphs and not paragraphs[0].startswith('Dear Sir'):
             greeting = paragraphs[0]   # the tender's named contact
-        if config.get('letter', {}).get('layout') == 'recipient_block_v2' or tailored:
+        if tailored and len(paragraphs) > 1:
+            # the template carries its own greeting and closing lines; the body starts on the
+            # template's first body line (no empty line under the greeting)
+            paragraphs = paragraphs[1:-1]
+        elif config.get('letter', {}).get('layout') == 'recipient_block_v2':
             # the template carries its own greeting and closing lines
             paragraphs[0] = paragraphs[-1] = ''
         fields = {**facts, **{key: company.get(key, '') for key in ('name', 'signatory', 'contact_email', 'telephone', 'fax')},
@@ -1003,6 +1104,7 @@ def letter_document(config, facts, path):
         _set_greeting(document, greeting)
         if tailored:
             _letter_line_breaks(document)
+            _trailing_breaks(document)
             # The signing places print as fixed boxes, filled (switch ON) or empty (OFF): one layout.
             pictures = 'signature_image' in facts or 'stamp_image' in facts
             _single_blank_lines(document, pictures)
@@ -1254,9 +1356,7 @@ def cover_blocks(facts):
 def letter_blocks(config, facts):
     """The covering letter as editable blocks, matching `letter_document`."""
     company = config['company']
-    validity = facts.get('validity_days')
-    validity_sentence = (f'Our offer is valid for {validity} days from the Technical Bid Submission date.' if validity
-                         else 'Our offer is valid for the period required by the tender.')
+    validity_sentence = _validity_sentence(facts)
     rows = [['From:', f"{company['signatory']}, {company['name']}"], ['Email:', company['contact_email']],
             # A tailored build names the addressee from the tender (contact, client name, address).
             ['Telephone:', company['telephone']], ['To:', facts.get('addressee') or facts['client']],
@@ -1267,7 +1367,7 @@ def letter_blocks(config, facts):
                'cell_runs': {f'{index}:0': [{'text': row[0], 'bold': True}] for index, row in enumerate(rows)}}]
     blocks += [{'type': 'paragraph', 'text': text.format(tender_title=facts['tender_title'],
                                                          validity_sentence=validity_sentence)}
-               for text in config['letter']['paragraphs']]
+               for text in _letter_texts(config, facts)]
     signatory = [company['signatory']] + list(company['signatory_title'])
     blocks += [{'type': 'paragraph', 'text': line, 'align': 'left',
                 **({'runs': [{'text': line, 'bold': True}]} if index == 0 else {})} for index, line in enumerate(signatory)]

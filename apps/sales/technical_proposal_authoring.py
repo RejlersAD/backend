@@ -416,14 +416,19 @@ def _provider_failure(result):
     return str(result.get('error_code') or '').startswith('provider_') or result.get('status') in ('unavailable', 'disabled')
 
 
-def _call(payload, schema, instructions, stop=None):
+def _call(payload, schema, instructions, stop=None, analyze=None,
+          concise='Be concise: at most 250 words and at most 3 open points.'):
+    """One AI request with the build's retry and stop rules. `analyze`: the provider entry point (the
+    technical-proposal writer by default); `concise`: the instruction added to the one shorter retry."""
     from .email_ai_provider import analyze_technical_proposal_sources
+
+    analyze = analyze or analyze_technical_proposal_sources
 
     def stopped():
         return stop is not None and stop.tripped
 
     def send(text):
-        result = analyze_technical_proposal_sources(payload, schema, instructions=text, output_token_limit=3500)
+        result = analyze(payload, schema, instructions=text, output_token_limit=3500)
         if stop is not None:
             stop.note(result)   # every request, retries included, is AI usage evidence
         return result
@@ -441,7 +446,7 @@ def _call(payload, schema, instructions, stop=None):
             if not stopped():
                 result = send(instructions)
         if result.get('error_code') == 'provider_incomplete' and not stopped():  # output hit the cap: one shorter retry
-            result = send(f'{instructions}\nBe concise: at most 250 words and at most 3 open points.')
+            result = send(f'{instructions}\n{concise}')
         if result.get('error_code') in BLOCKED_PROVIDER_ERRORS and stop is not None:
             stop.trip(result['error_code'])
         return result

@@ -9,7 +9,9 @@ When a generation records a new tender scope on an opportunity with a Go decisio
    Planning's own parser. Later scopes add only files not copied before.
 
 Planning's Analyze/Generate (WBS, activities, deliverables, schedule) stays with the planner: it
-needs the project's AI connection, which an administrator enables.
+needs the project's AI connection, which an administrator enables. Until a planner starts a schedule,
+each proposal build (and this setup, for the build that recorded the scope) adds the proposal's work
+schedule as a draft version (`push_proposal_schedule`): never a master schedule or a baseline.
 
 At submission, `record_bid_plan_snapshot` stores the connected plan's current schedule version as
 an immutable Sales-side BL0-BID record. It is not a Planning baseline.
@@ -67,7 +69,7 @@ def tender_duration_months(scope):
 @transaction.atomic
 def reconcile_unused_planning_basis(row, scope):
     """Correct an automatically created workspace before any dependent planning records exist."""
-    from apps.planning_intelligence.models import PlanningProject, ScheduleVersion
+    from apps.planning_intelligence.models import PlanningProject
     from apps.planning_intelligence.intelligence_models import ScheduleBasis
 
     from .bid_preparation import AUTOMATIC_ORIGINS
@@ -80,8 +82,7 @@ def reconcile_unused_planning_basis(row, scope):
         return
     if ((row.source_basis or {}).get('origin') not in AUTOMATIC_ORIGINS
             or project.planned_end_date or project.master_schedule_version_id
-            or project.generations.filter(is_deleted=False).exists()
-            or ScheduleVersion.objects.filter(schedule__project=project, is_deleted=False).exists()
+            or _planner_schedule_exists(project)   # a proposal draft does not fix the duration
             or ScheduleBasis.objects.filter(project=project, is_deleted=False).exists()
             or QuoteBidPlanSnapshot.objects.filter(planning_project_id=project.pk).exists()):
         raise ValidationError({'duration_months': 'The connected plan requires a new schedule revision on the governing tender duration.'})
@@ -192,7 +193,8 @@ def run_setup(job_id):
         summary = {'planning_project_id': str(project.pk), 'planning_project_name': project.name,
                    'created': created, 'next_step': 'Run Analyze and Generate in the Planning project.'}
         copied, skipped = _copy_files(job, actor, deal, project, scope)
-        return _finish(job, 'succeeded', **summary, copied_count=copied, skipped=skipped)
+        return _finish(job, 'succeeded', **summary, copied_count=copied, skipped=skipped,
+                       proposal_schedule=_push_latest_proposal_schedule(quote, actor))
     except (PermissionDenied, NotFound) as error:
         return _finish(job, 'skipped', 'not_permitted', message=_detail(error))
     except PreparationConflict as error:
@@ -303,6 +305,109 @@ def _parse(file_id):
             parse_uploaded_planning_file(file_id)
         except Exception as error:
             logger.warning('Planning parse of copied tender file %s failed: %s', file_id, type(error).__name__)
+
+
+# --- proposal draft schedule -----------------------------------------------------------------
+
+PROPOSAL_DRAFT = 'proposal_draft'
+
+
+def _proposal_generations(project):
+    return project.generations.filter(is_deleted=False, intelligence__schedule_engine__policy=PROPOSAL_DRAFT)
+
+
+def _planner_schedule_exists(project):
+    """True when anyone other than the proposal build has started the schedule: a generation that is
+    not a proposal draft, or a schedule version not made from one."""
+    from apps.planning_intelligence.models import ScheduleVersion
+
+    drafts = _proposal_generations(project)
+    if project.generations.filter(is_deleted=False).exclude(pk__in=drafts).exists():
+        return True
+    return (ScheduleVersion.objects.filter(schedule__project=project, schedule__is_deleted=False, is_deleted=False)
+            .exclude(source_generation__in=drafts).exists())
+
+
+def _push_latest_proposal_schedule(quote, actor):
+    """The project is created after the build that recorded the scope: give it that build's schedule now."""
+    from .models import QuoteTechnicalProposalVersion
+
+    latest = QuoteTechnicalProposalVersion.objects.filter(quote=quote).order_by('-version').first()
+    draft = ((latest.content or {}).get('build_meta') or {}).get('planning_draft') if latest else None
+    if not draft:
+        return {'status': 'skipped', 'reason': 'no_draft'}
+    try:
+        return push_proposal_schedule(quote, actor, draft, proposal_version=latest.version)
+    except Exception:
+        logger.exception('Proposal schedule push after Planning setup failed for quote %s', quote.pk)
+        return {'status': 'skipped', 'reason': 'failed'}
+
+
+def push_proposal_schedule(quote, actor, draft, *, proposal_version=None):
+    """Put the proposal's work schedule into the connected Planning project as a draft version.
+
+    Returns {'status': created | unchanged | saved_not_calculated | skipped, ...}. Never changes a
+    schedule a planner started, never sets the master schedule or a baseline, never raises."""
+    from apps.planning_intelligence.config import DEFAULT_CALENDAR
+    from apps.planning_intelligence.models import PlanningGeneration, PlanningProject
+    from apps.planning_intelligence.services.schedule_materializer import materialize_generation
+    from django.db.models import Max
+
+    from .bid_preparation import PreparationConflict, _connection
+    from .tailored_authoring import planning_activities
+
+    if not draft:
+        return {'status': 'skipped', 'reason': 'no_draft'}
+    try:
+        row, project = _connection(quote.deal, actor, write=True)
+    except (PermissionDenied, NotFound):
+        return {'status': 'skipped', 'reason': 'not_permitted'}
+    except PreparationConflict:
+        return {'status': 'skipped', 'reason': 'connection_conflict'}
+    if not row or project is None:
+        return {'status': 'skipped', 'reason': 'not_connected'}
+    per_week = int((project.calendar_overrides or {}).get('working_days_per_week')
+                   or DEFAULT_CALENDAR['working_days_per_week'])
+    activities, missing = planning_activities(draft, per_week)
+    payload = {'wbs': draft['wbs'], 'activities': activities}
+    fingerprint = hashlib.sha256(json.dumps({'policy': PROPOSAL_DRAFT, **payload}, sort_keys=True,
+                                            default=str).encode()).hexdigest()
+    try:
+        with transaction.atomic():
+            project = PlanningProject.objects.select_for_update().get(pk=project.pk)
+            existing = project.generations.filter(input_fingerprint=fingerprint).first()
+            if existing is not None and existing.is_deleted:   # the planner removed this same draft
+                return {'status': 'skipped', 'reason': 'removed_in_planning', 'planning_project_id': str(project.pk)}
+            if existing is not None:
+                return {'status': 'unchanged', 'planning_project_id': str(project.pk),
+                        'generation_version': existing.version}
+            if _planner_schedule_exists(project):
+                return {'status': 'skipped', 'reason': 'planner_schedule', 'planning_project_id': str(project.pk)}
+            label = f"Draft from Technical Proposal{f' v{proposal_version}' if proposal_version else ''}"
+            generation = PlanningGeneration.objects.create(
+                project=project, generated_by=actor, input_fingerprint=fingerprint, change_summary=label[:255],
+                version=(project.generations.aggregate(value=Max('version'))['value'] or 0) + 1,
+                intelligence={'schedule_engine': {
+                    'policy': PROPOSAL_DRAFT, 'engine_version': draft.get('version'),
+                    'ready_for_calculation': not missing, 'missing_information': missing,
+                    'contract_duration': draft.get('contract_duration') or '',
+                    'date_authority': 'relational_cpm', 'quote_id': str(quote.pk),
+                    'proposal_version': proposal_version}},
+                wbs=payload['wbs'], activities=activities,
+                milestones=[item for item in activities if item.get('is_milestone')],
+                validation=[{'code': 'source_information_not_specified', 'severity': 'warning',
+                             'message': f"No duration for: {', '.join(missing)}."}] if missing else [],
+                narrative='Proposed work schedule from the Technical Proposal, for the planner to review. '
+                          'Step durations are proposed estimates; nothing is approved or baselined.')
+            version, _run, _issues = materialize_generation(generation, requested_by=actor)
+    except Exception:
+        logger.exception('Proposal schedule push to Planning failed for quote %s', quote.pk)
+        return {'status': 'skipped', 'reason': 'failed'}
+    if version is None:
+        return {'status': 'saved_not_calculated', 'planning_project_id': str(project.pk),
+                'generation_version': generation.version, 'missing_durations': missing}
+    return {'status': 'created', 'planning_project_id': str(project.pk), 'generation_version': generation.version,
+            'schedule_version': version.version}
 
 
 # --- BL0-BID ----------------------------------------------------------------------------------

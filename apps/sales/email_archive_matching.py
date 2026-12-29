@@ -1,9 +1,11 @@
-"""Human-confirmed exact matching for the opt-in local archive pilot."""
+"""Email-to-opportunity matching for the review screen and human-confirmed links.
+
+``exact_matches``/``require_pilot`` remain for the opt-in local archive pilot.
+"""
 import re
 
 from django.conf import settings
 from django.db import transaction
-from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound
 
@@ -62,8 +64,22 @@ def exact_matches(intake, request):
     return matches, context
 
 
+def email_matches(intake, request):
+    """Candidates for any saved email (certain and possible), for the review screen."""
+    from .email_opportunity_matching import facts_from_intake, match_email, serialize_candidates
+    require_email_opportunity_access(request.user)
+    context = {'email_ai_skip': True}
+    snapshot = analyze_saved_email(intake, request=request, context=context)
+    result = match_email(facts_from_intake(intake, snapshot))
+    visible = visible_email_opportunities(request.user).filter(
+        pk__in=[candidate.deal.pk for candidate in result['matches']],
+    ).values_list('pk', flat=True)
+    return serialize_candidates(result, visible)
+
+
 def link_reviewed_match(intake, request):
-    require_pilot(intake)
+    """A person links a saved email to one listed candidate (certain or possible)."""
+    from .email_opportunity_matching import facts_from_intake, link_intake, match_email
     require_email_opportunity_access(request.user)
     target_id = serializers.UUIDField().run_validation(request.data.get('opportunity'))
     from .email_classification_review import classification_review_evidence, require_classification_review
@@ -96,26 +112,22 @@ def link_reviewed_match(intake, request):
                 for model in (Client, Deal):
                     cursor.execute(
                         f'LOCK TABLE {connection.ops.quote_name(model._meta.db_table)} IN SHARE ROW EXCLUSIVE MODE')
-        matches, context = exact_matches(locked, request)
-        if len(matches) != 1 or matches[0].pk != target_id:
-            raise EmailReviewConflict('No unique exact client/reference match remains. Review this email manually.')
+        context = {'email_ai_skip': True}
+        detected = analyze_saved_email(locked, request=request, context=context)
+        result = match_email(facts_from_intake(locked, detected))
+        candidate = next((row for row in result['matches'] if row.deal.pk == target_id), None)
+        if candidate is None:
+            raise EmailReviewConflict('This opportunity is no longer a match for the email. Review the email again.')
+        if not visible_email_opportunities(request.user).filter(pk=target_id).exists():
+            raise NotFound('The opportunity is unavailable.')
         if not request.data.get('source_token'):
             raise serializers.ValidationError({'source_token': 'Reload the email before linking.'})
         snapshot = read_saved_email_review(
             request.data['source_token'], locked, request.user,
             context['_saved_email_source_hashes'][str(locked.pk)],
         )
-        opportunity = matches[0]
-        require_access(request.user, opportunity, 'create', 'update')
-        OpportunityAuditEvent.objects.create(
-            opportunity=opportunity, actor=request.user, event_type='opportunity_linked_from_email',
-            data={'source_email_intake_id': str(locked.pk), 'source_message_id': locked.source_message_id,
-                  'reviewed_classification': classification_review_evidence(classification, request.user),
-                  'reviewed_email_analysis': snapshot, 'match_method': 'reviewed_exact_client_reference'},
+        require_access(request.user, candidate.deal, 'create', 'update')
+        return link_intake(
+            locked, candidate, actor=request.user, method='reviewed_match',
+            classification=classification_review_evidence(classification, request.user), snapshot=snapshot,
         )
-        locked.opportunity = opportunity
-        locked.status = 'converted'
-        locked.reviewed_by = request.user
-        locked.reviewed_at = timezone.now()
-        locked.save(update_fields=['opportunity', 'status', 'reviewed_by', 'reviewed_at', 'updated_at'])
-        return locked

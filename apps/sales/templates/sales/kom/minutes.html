@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>{{ deal.deal_code }} Bid Kick-Off Meeting Minutes Rev {{ revision }}</title>
+    <style>
+      @page {
+        size: A4;
+        margin: 14mm 18mm 24mm 18mm;
+        @bottom-center { content: element(footer); width: 174mm; }
+        @bottom-right {
+          content: counter(page) " (" counter(pages) ")";
+          font-family: "Liberation Sans", Arial, Helvetica, sans-serif;
+          font-size: 7pt;
+          color: #26354e;
+          white-space: nowrap;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        font-family: "Liberation Sans", Arial, Helvetica, sans-serif;
+        font-size: 9pt;
+        line-height: 1.25;
+        color: #111;
+        margin: 0;
+      }
+      .footer {
+        position: running(footer);
+        border-top: 1px solid #b7b7b7;
+        padding-top: 2mm;
+        font-size: 7pt;
+        line-height: 1.15;
+      }
+      .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 14px; }
+      .header .label { font-weight: bold; }
+      .logo { height: 20px; width: auto; max-width: 100px; }
+      h1 { font-size: 13pt; margin: 0 0 10px 0; }
+      h2 {
+        font-size: 10pt;
+        margin: 14px 0 6px 0;
+        padding-bottom: 2px;
+        border-bottom: 1px solid #26354e;
+        break-after: avoid;
+        page-break-after: avoid;
+      }
+      h3 { font-size: 9pt; margin: 10px 0 4px 0; break-after: avoid; page-break-after: avoid; }
+      table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+      .meta td { padding: 2px 0; vertical-align: top; }
+      .meta td.key { width: 42mm; font-weight: bold; }
+      .grid th, .grid td {
+        border: 1px solid #9aa3b2;
+        padding: 3px 4px;
+        vertical-align: top;
+        text-align: left;
+        overflow-wrap: anywhere;
+      }
+      .grid th { background: #eef1f6; font-weight: bold; }
+      .grid tr { break-inside: avoid; page-break-inside: avoid; }
+      ul { margin: 2px 0 6px 0; padding-left: 14px; }
+      li { margin: 0 0 2px 0; }
+      .source { color: #555; font-size: 7.5pt; }
+      .muted { color: #555; font-style: italic; }
+      .notes { white-space: pre-wrap; margin: 4px 0 0 0; }
+      .item { break-inside: avoid-page; }
+    </style>
+  </head>
+  <body>
+    <div class="footer">
+      {{ letterhead.footer_company }}<br />
+      {{ letterhead.footer_address }}<br />
+      {{ letterhead.footer_contact }}
+    </div>
+    <div class="header">
+      <div>
+        <div><span class="label">Internal</span> &middot; Bid Kick-Off Meeting Minutes</div>
+        <div>{{ deal.deal_code }} &middot; Rev {{ revision }}</div>
+      </div>
+      <div>{% if logo_uri %}<img src="{{ logo_uri }}" class="logo" alt="REJLERS" />{% endif %}</div>
+    </div>
+
+    <h1>{{ deal.deal_name }}</h1>
+    <table class="meta">
+      <tr><td class="key">Client</td><td>{{ client|default:"-" }}</td></tr>
+      <tr><td class="key">Client reference</td><td>{{ deal.client_reference|default:"-" }}</td></tr>
+      <tr><td class="key">Meeting date</td><td>{{ meeting_at|default:"-" }}</td></tr>
+      <tr><td class="key">Location</td><td>{{ location|default:"-" }}</td></tr>
+      <tr><td class="key">Submission due</td><td>{{ deal.submission_due_date|date:"d M Y"|default:"-" }}</td></tr>
+      <tr><td class="key">Prepared by</td><td>{{ prepared_by|default:"-" }}</td></tr>
+      <tr><td class="key">Approved by</td><td>{{ approved_by }} &middot; {{ approved_at }}</td></tr>
+    </table>
+
+    <h2>Attendees</h2>
+    <table class="grid">
+      <colgroup><col style="width: 8%" /><col style="width: 46%" /><col style="width: 46%" /></colgroup>
+      <thead><tr><th>No.</th><th>Name</th><th>Role</th></tr></thead>
+      <tbody>
+      {% for person in attendees %}
+      <tr><td>{{ forloop.counter }}.</td><td>{{ person.name }}</td><td>{{ person.role|default:"-" }}</td></tr>
+      {% empty %}
+      <tr><td>-</td><td colspan="2">Not recorded</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <h2>Agenda and discussion</h2>
+    {% for item in agenda %}
+    <div class="item">
+      <h3>{{ forloop.counter }}. {{ item.title }}</h3>
+      {% if item.facts %}
+      <ul>
+        {% for fact in item.facts %}
+        <li>{{ fact.text }}{% if fact.source_file %} <span class="source">({{ fact.source_file }}{% if fact.source_page %}, {{ fact.source_page }}{% endif %})</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% elif item.empty %}
+      <div class="muted">{{ item.empty }}</div>
+      {% elif not item.notes %}
+      <div class="muted">See the decisions and actions below.</div>
+      {% endif %}
+      {% if item.notes %}<div class="notes"><strong>Discussion:</strong> {{ item.notes }}</div>{% endif %}
+    </div>
+    {% endfor %}
+
+    <h2>Decisions</h2>
+    {% if decisions %}
+    <table class="grid">
+      <colgroup>
+        <col style="width: 6%" /><col style="width: 18%" /><col style="width: 40%" />
+        <col style="width: 16%" /><col style="width: 20%" />
+      </colgroup>
+      <thead><tr><th>No.</th><th>Category</th><th>Decision</th><th>Reference</th><th>Justification</th></tr></thead>
+      <tbody>
+      {% for decision in decisions %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ decision.category_label }}{% if decision.agenda_title %}<br /><span class="source">{{ decision.agenda_title }}</span>{% endif %}</td>
+        <td>{{ decision.text }}</td>
+        <td>{{ decision.reference|default:"-" }}</td>
+        <td>{{ decision.justification|default:"-" }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="muted">No decisions were recorded.</div>
+    {% endif %}
+
+    <h2>Bid preparation actions</h2>
+    {% if actions %}
+    <table class="grid">
+      <colgroup>
+        <col style="width: 6%" /><col style="width: 50%" /><col style="width: 20%" />
+        <col style="width: 13%" /><col style="width: 11%" />
+      </colgroup>
+      <thead><tr><th>No.</th><th>Action</th><th>Owner</th><th>Due</th><th>Status</th></tr></thead>
+      <tbody>
+      {% for action in actions %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ action.task }}{% if action.agenda_title %}<br /><span class="source">{{ action.agenda_title }}</span>{% endif %}</td>
+        <td>{{ action.owner|default:"To assign" }}</td>
+        <td>{{ action.due|default:"To agree" }}</td>
+        <td>{% if action.status == "done" %}Done{% else %}Open{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="muted">No actions were recorded.</div>
+    {% endif %}
+
+    <h2>Clarification questions</h2>
+    {% if clarifications %}
+    <table class="grid">
+      <colgroup><col style="width: 6%" /><col style="width: 64%" /><col style="width: 30%" /></colgroup>
+      <thead><tr><th>No.</th><th>Question</th><th>Source</th></tr></thead>
+      <tbody>
+      {% for question in clarifications %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ question.question }}</td>
+        <td>{% if question.source_file %}{{ question.source_file }}{% if question.source_page %}, {{ question.source_page }}{% endif %}{% else %}Bid team{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="muted">No clarification questions were recorded.</div>
+    {% endif %}
+
+    {% if compliance %}
+    <h2>Compliance summary</h2>
+    <table class="grid">
+      <colgroup><col style="width: 70%" /><col style="width: 30%" /></colgroup>
+      <thead><tr><th>Compliance status (bid team)</th><th>Requirements</th></tr></thead>
+      <tbody>
+      {% for row in compliance %}<tr><td>{{ row.label }}</td><td>{{ row.count }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    {% if compliance_items %}
+    <h3>Requirements with a status set by the bid team</h3>
+    <table class="grid">
+      <colgroup>
+        <col style="width: 6%" /><col style="width: 48%" /><col style="width: 16%" /><col style="width: 30%" />
+      </colgroup>
+      <thead><tr><th>No.</th><th>Requirement</th><th>Status</th><th>Note / source</th></tr></thead>
+      <tbody>
+      {% for entry in compliance_items %}
+      <tr>
+        <td>{{ forloop.counter }}.</td>
+        <td>{{ entry.text }}</td>
+        <td>{{ entry.compliance }}</td>
+        <td>{{ entry.note|default:"-" }}<br /><span class="source">{{ entry.source_file }}{% if entry.source_page %}, {{ entry.source_page }}{% endif %}</span></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% endif %}
+  </body>
+</html>

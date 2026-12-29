@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 WORD = re.compile(r'[^\W_]+')
@@ -101,9 +102,30 @@ def measure(pdf_path, headings=()):
     return result
 
 
+TEMPLATES = Path(__file__).resolve().parent / 'templates'
+
+
+@lru_cache(maxsize=1)
+def template_grids():
+    """The column grids of the approved company templates' own tables (the letter's address table, ...):
+    a table printed as the template draws it is the approved layout, not a defect (§2, §14)."""
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    grids = set()
+    for path in sorted(TEMPLATES.rglob('*.docx')):
+        try:
+            body = Document(str(path)).element.body
+        except Exception:   # an unreadable template is reported by the build, not here
+            continue
+        for table in body.iter(qn('w:tbl')):
+            grids.add(tuple(int(col.get(qn('w:w')) or 0) for col in table.findall(f"{qn('w:tblGrid')}/{qn('w:gridCol')}")))
+    return frozenset(grids)
+
+
 def table_problems(document):
     """Tables of the Word file that cannot print cleanly: wider than their page, or a column too narrow
-    for a word in it."""
+    for a word in it. A table with the grid of an approved template table is the template's layout."""
     from docx.oxml.ns import qn
 
     from .table_layout import longest_word
@@ -127,7 +149,8 @@ def table_problems(document):
                 continue   # a page frame (contents, divider), not a table of text
             number += 1
             grid = [int(col.get(qn('w:w')) or 0) for col in element.findall(f"{qn('w:tblGrid')}/{qn('w:gridCol')}")]
-            waiting.append((number, element, sum(grid)))
+            if tuple(grid) not in template_grids():
+                waiting.append((number, element, sum(grid)))
             for row in element.findall(qn('w:tr')):
                 column, narrow = 0, None
                 for cell in row.findall(qn('w:tc')):
@@ -148,16 +171,25 @@ def table_problems(document):
 
 
 def _wanted(blocks):
+    """The words the section should print: its stored text without the drafting notes, file names and
+    approval marks the printer leaves out on purpose (client_content), so they are not "missing"."""
+    from .client_content import _without_drafting_notes
+
     texts = []
     for block in blocks or []:
-        if block.get('type') in ('upload', 'figure', 'placeholder'):
+        if block.get('type') in ('upload', 'figure', 'placeholder') or block.get('internal_only'):
             continue
         texts.append(block.get('text'))
         texts += [item for item in block.get('items') or []]
         if block.get('header') is not False or block.get('cell_layout'):
             texts += list(block.get('columns') or [])
-        texts += [cell for row in block.get('rows') or [] for cell in row]
-    return Counter(word for text in texts for word in words(FIELD.sub(' ', str(text or ''))))
+        previous = set()
+        for row in block.get('rows') or []:
+            # A merged cell read back from a template table repeats in the next row; it prints once.
+            texts += [cell for cell in row if not (str(cell).strip() and str(cell) in previous)]
+            previous = {str(cell) for cell in row if str(cell).strip()}
+    printed = (_without_drafting_notes(str(text or ''))[0] for text in texts)
+    return Counter(word for text in printed for word in words(FIELD.sub(' ', text)))
 
 
 def missing_text(pdf_path, sections):

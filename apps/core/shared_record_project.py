@@ -61,7 +61,8 @@ class ProjectClientAdapter:
         validate_project_client(row, client)
         # An existing Sales relationship is stronger evidence than a name match.
         from apps.sales.models import Deal, ProjectHandover
-        existing_clients = set(Deal.objects.filter(converted_project=row).values_list('client_id', flat=True))
+        existing_clients = set(Deal.objects.filter(Q(converted_project=row) | Q(pre_award_project=row))
+                               .values_list('client_id', flat=True))
         existing_clients.update(ProjectHandover.objects.filter(project=row).values_list('opportunity__client_id', flat=True))
         if existing_clients and existing_clients != {client.pk}:
             raise ValidationError({'client_id': 'This client conflicts with the recorded Sales handover.'})

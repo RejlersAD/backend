@@ -16,6 +16,9 @@ SERVICE_MODULES = [
     # DEC-TP-003: manage the approved company documents every Technical Proposal reuses.
     ('sales_company_evidence', 'Company Evidence Library', 'sales',
      'Upload, approve and retire company documents reused by every technical proposal'),
+    # Confidential commercial limits, kept apart from the evidence library service.
+    ('sales_commercial_criteria', 'Commercial Criteria', 'sales',
+     'Create, review, approve and retire the approved commercial limits used in opportunity analysis'),
 ]
 
 SERVICE_PARENTS = {code: parent for code, _, parent, _ in SERVICE_MODULES}
@@ -49,6 +52,7 @@ VIEW_SERVICE_MODULES = {
     'SalesMailboxConnectionViewSet': 'sales_email_intake',
     'SalesEmailIntakeViewSet': 'sales_email_intake',
     'CompanyEvidenceViewSet': 'sales_company_evidence',
+    'CommercialCriterionViewSet': 'sales_commercial_criteria',
 }
 
 

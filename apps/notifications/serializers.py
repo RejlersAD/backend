@@ -6,7 +6,9 @@ Provides REST API serialization for notifications, preferences, and categories
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from .models import Notification, NotificationCategory, NotificationPreference, NotificationLog
+from .approval_notices import awaits_decision
 from .delivery import approval_assignment_issue, notification_action_url
+from .inbox_clearing import SCOPES
 
 User = get_user_model()
 
@@ -41,6 +43,8 @@ class NotificationActionSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
         data['action_url'] = notification_action_url(instance)
+        # Saved data only: approval_notices closes a notice when its request is finished.
+        data['awaiting_decision'] = awaits_decision(instance)
         # Inbox pages must remain a bounded read. Live approval validation can
         # traverse several workflow tables per row, so the list endpoint skips
         # it; detail and delivery paths still validate before an action is used.
@@ -51,6 +55,7 @@ class NotificationActionSerializer(serializers.ModelSerializer):
             metadata = data.get('metadata')
             data['metadata'] = {**(metadata if isinstance(metadata, dict) else {}), 'requires_action': False, 'approval_obsolete': True}
             data['action_label'] = 'View Request'
+            data['awaiting_decision'] = False
         return data
 
 
@@ -157,6 +162,16 @@ class MarkAsReadSerializer(serializers.Serializer):
         required=False,
         help_text="List of notification IDs to mark as read. If empty, marks all as read."
     )
+
+
+class ClearInboxSerializer(serializers.Serializer):
+    """Which notices to clear, and the time of the preview the person confirmed."""
+    scope = serializers.ChoiceField(choices=SCOPES)
+    as_of = serializers.DateTimeField()
+
+
+class RestoreInboxSerializer(serializers.Serializer):
+    batch = serializers.UUIDField()
 
 
 class WebPushSubscriptionSerializer(serializers.Serializer):

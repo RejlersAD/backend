@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.core.mail import EmailMessage, get_connection
 from django.db import transaction
+from django.db.models.functions import Lower
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
@@ -139,6 +140,45 @@ class RecruitmentInvitationsView(HRFormsView):
         return Response({**summary(invitation), 'link': link, 'token': token}, status=201)
 
 
+class PreOnboardingQueueView(HRFormsView):
+    """Submitted pre-onboarding forms whose people are not employees yet, for the Onboarding page."""
+    permission_action = 'read'
+
+    def get(self, request):
+        from .recruitment import conversion_block
+        from .recruitment_status import ENDED, HIRED
+        forms = RecruitmentFormInvitation.objects.filter(kind='pre_onboarding')
+        rows, seen = [], set()
+        submitted = forms.filter(
+            state__in=('submitted', 'correction_requested', 'verified'), candidate__isnull=False,
+            candidate__employee__isnull=True,
+        ).exclude(candidate__status__in=(*HIRED, *ENDED, 'Offer Declined', 'Rejected')).select_related('candidate').prefetch_related(
+            'submissions', 'candidate__form_invitations').order_by('-updated_at', '-pk')
+        for invitation in submitted:
+            candidate = invitation.candidate
+            if candidate.pk in seen:
+                continue
+            seen.add(candidate.pk)
+            latest = max(invitation.submissions.all(), key=lambda item: item.version, default=None)
+            rows.append({'invitation': invitation.pk, 'state': invitation.state,
+                         'submitted_at': latest.created_at if latest else invitation.updated_at,
+                         'candidate': candidate.pk, 'reference': f'CAN-{candidate.pk:04d}', 'name': candidate.name,
+                         'email': candidate.email, 'position': candidate.position, 'department': candidate.department,
+                         'can_convert': not conversion_block(candidate)})
+        # A shared link never merges into an existing record, so tell HR when the person may already be registered.
+        wanted, others = {row['email'].casefold() for row in rows if row['email']}, {}
+        if wanted:
+            for pk, email in RecruitmentCandidate.objects.annotate(key=Lower('email')).filter(
+                    key__in=wanted).order_by('pk').values_list('pk', 'key'):
+                others.setdefault(email, []).append(pk)
+        for row in rows:
+            row['also_registered'] = [f'CAN-{pk:04d}' for pk in others.get(row['email'].casefold(), [])
+                                      if pk != row['candidate']]
+        started = forms.filter(state='draft', draft_revision__gt=0, revoked_at__isnull=True,
+                               expires_at__gt=timezone.now()).count()
+        return Response({'forms': rows, 'started': started})
+
+
 class RecruitmentInvitationCommandView(HRFormsView):
     permission_action = 'update'
 
@@ -228,7 +268,8 @@ class RecruitmentFormReviewView(HRFormsView):
         for item in invitation.submissions.order_by('-version').prefetch_related('attachments'):
             submissions.append({key: getattr(item, key) for key in ('id', 'version', 'data', 'declaration_text', 'schema_version', 'created_at')})
             submissions[-1]['attachments'] = [attachment_summary(file) for file in item.attachments.all()]
-        return Response({**summary(invitation), 'schema': schema_for(invitation.kind), 'submissions': submissions})
+        return Response({**summary(invitation), 'schema': schema_for(invitation.kind), 'submissions': submissions,
+                         'interview_outcome': invitation.candidate.interview_outcome if invitation.candidate_id else ''})
 
     @transaction.atomic
     def post(self, request, pk):
@@ -421,15 +462,17 @@ class CandidateFormSessionView(PublicFormView):
             invitation.recipient = email
             invitation.candidate = RecruitmentCandidate.objects.create(name=name, email=email,
                 mobile=mobile if len(mobile) <= 40 else '', nationality=nationality,
-                position=(data['candidate'].get('position_applied') or (invitation.opening.title if invitation.opening_id else '')) if invitation.kind == 'cv' else invitation.opening.title if invitation.opening_id else '', department=invitation.opening.department if invitation.opening_id else '', status='Applied',
+                position=(data['candidate'].get('position_applied') or (invitation.opening.title if invitation.opening_id else '')) if invitation.kind == 'cv' and not invitation.application_link.opening_id else invitation.opening.title if invitation.opening_id else '', department=invitation.opening.department if invitation.opening_id else '', status='Applied' if invitation.kind == 'cv' else 'Pending docs',
                 **(cv_projection(data) if invitation.kind == 'cv' else {}))
         invitation.draft = data
         invitation.draft_revision += 1
         if action == 'submit':
             if invitation.kind == 'cv' and invitation.candidate_id:
                 changed = []
+                # A link made for one position files the applicant there; their own wording stays in the form.
+                fixed = invitation.application_link_id and invitation.application_link.opening_id
                 for source, target in [('position_applied', 'position'), ('nationality', 'nationality')]:
-                    if data['candidate'].get(source):
+                    if data['candidate'].get(source) and not (fixed and target == 'position'):
                         setattr(invitation.candidate, target, data['candidate'][source])
                         changed.append(target)
                 if changed:
@@ -443,11 +486,13 @@ class CandidateFormSessionView(PublicFormView):
                 from .recruitment import advance_status
                 advance_status(invitation.candidate, 'Applied', request=request, reason='CV submitted')
             from apps.notifications.services import NotificationService
+            onboarding = invitation.kind == 'pre_onboarding'
             transaction.on_commit(lambda: NotificationService.create_notification(
                 recipient=invitation.owner, title='Candidate form submitted',
                 message=f'{invitation.get_kind_display()} is ready for HR review (CAN-{invitation.candidate_id:04d}).',
                 category='INFO', priority='NORMAL', force_in_app=True, send_email=False,
-                action_url='/hr/talent-acquisition', action_label='Review candidate forms',
+                action_url=f'/hr/onboarding?form={invitation.candidate_id}' if onboarding else '/hr/talent-acquisition',
+                action_label='Review pre-onboarding form' if onboarding else 'Review candidate forms',
                 metadata={'invitation_id': invitation.pk, 'candidate_id': invitation.candidate_id}))
         invitation.save(update_fields=['candidate', 'recipient', 'draft', 'draft_revision', 'state', 'updated_at'])
         return Response({'revision': invitation.draft_revision, 'state': invitation.state, 'version': invitation.submissions.count()})

@@ -67,6 +67,7 @@ ROUTE_MODULES = {
     'sales/forecasts/': 'sales_forecasts', 'sales/project-handovers/': 'sales_handovers',
     'sales/mailbox-connections/': 'sales_email_intake', 'sales/email-intakes/': 'sales_email_intake',
     'sales/company-evidence/': 'sales_company_evidence',
+    'sales/commercial-criteria/': 'sales_commercial_criteria',
     'sales/': 'sales_overview',
     'hr/self-service-workspace/': 'hr_self_service',
     'hr/service-requests/': 'hr_self_service',
@@ -198,6 +199,7 @@ UPDATE_OPERATIONS = {'update', 'partial_update', 'assign', 'unassign', 'reassign
                      'force_revert', 'fulfill', 'inject_token', 'investigate', 'link_radai_account',
                      'lock', 'move_stage', 'progress', 'rate_vendor', 'reassign_approver_action',
                      'reassign_reviewer_action', 'rebuild_generated_logic', 'piping_guidance', 'recalculate',
+                     'request_type',
                      'recheck', 'recheck_output', 'reconcile', 'reconcile_status', 'recompute',
                      'refresh', 'regenerate', 'repair_identity', 'reprocess', 'request_revision',
                      'resend_missing_approvals', 'reset_password', 'retry', 'return_for_correction',
@@ -373,7 +375,13 @@ def operation_action(request, view):
                            'workspace_file_classification': 'read' if method in ('GET', 'HEAD') else 'update',
                            'workspace_file_classification_retry': 'update',
                            'bid_preparation': 'read' if method == 'GET' else 'update',
-                           'bid_preparation_candidates': 'read'}
+                           'bid_preparation_candidates': 'read',
+                           # Bid kick-off meeting; approving it is a business approval (business_approval_actions).
+                           'kick_off': 'read' if method in ('GET', 'HEAD') else 'update',
+                           'kick_off_update': 'update', 'kick_off_refresh': 'update',
+                           'kick_off_presentation': 'update',
+                           # The PDF view of the filed deck: the same right as downloading it.
+                           'kick_off_presentation_preview': 'export'}
         if operation in storage_actions:
             return storage_actions[operation]
     if operation == 'review_assistant' and (view.__class__.__module__, view.__class__.__name__) in {

@@ -15,6 +15,7 @@ Design notes:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -43,9 +44,18 @@ GEMINI_REQUEST_TIMEOUT_MS = 45000
 MAX_CONTEXT_ROWS      = 200     # max extracted rows forwarded
 MAX_CONTEXT_CHARS     = 20000   # hard cap on the serialized context block
 MAX_DOC_EXCERPT_CHARS = 8000    # source-document text excerpt cap (within the total)
+MAX_ATTACHED_DOC_CHARS = 70000  # most document text a caller may ask for (document_chars)
 MAX_HISTORY_MESSAGES  = 20      # prior turns included for continuity
 MAX_ANSWER_TOKENS     = 1500    # generous but bounded replies
 CHAT_REQUEST_TIMEOUT_S = 90.0
+# Claude 5 models always think before they write, and that thinking counts against the output limit. With the
+# normal limit a demanding question could use it all up and return no text at all. This is a ceiling, not a
+# target: only the tokens actually used are billed.
+CLAUDE_THINKING_MAX_OUTPUT_TOKENS = 16000
+CLAUDE_THINKING_TIMEOUT_S = 200.0  # below the browser's own waiting limit (CHAT_STALL_LIMIT_MS)
+# Claude 3 and 4 models do not think unless asked; every newer one is treated as a thinking model.
+_CLAUDE_NO_DEFAULT_THINKING = re.compile(r'claude-(?:[34]\b|(?:opus|sonnet|haiku)-[34]\b)')
+_SHORT_ANSWER_MODELS = re.compile(r'claude-3|gpt-3|gpt-4(?:-|$)')
 # Cache-augmented generation (CAG): stable project context (folder index, project rules) is sent as the
 # end of the system prompt, identical from message to message, so providers can reuse it from cache:
 # Claude via explicit prompt caching, OpenAI and Gemini via their automatic prefix caching.
@@ -183,15 +193,18 @@ class ChatConfigurationError(ValueError):
     """Raised for missing/invalid BYOK provider or key."""
 
 
-def _serialize_context(context: dict) -> str:
-    """Serialize the page context to a compact JSON block, size-capped."""
+def _serialize_context(context: dict, document_chars: int | None = None) -> str:
+    """Serialize the page context to a compact JSON block, size-capped.
+
+    `document_chars` lets a caller give more document text than the default; the total cap grows by the same amount."""
+    document_limit = max(MAX_DOC_EXCERPT_CHARS, min(int(document_chars or 0), MAX_ATTACHED_DOC_CHARS))
     import json
     rows = (context or {}).get('rows') or []
     if isinstance(rows, list) and len(rows) > MAX_CONTEXT_ROWS:
         rows = rows[:MAX_CONTEXT_ROWS]
     # Source-document excerpt (uploaded PDF text) — lets the assistant answer
     # from the document itself, not only the extracted rows. Soft-capped.
-    doc_excerpt = str((context or {}).get('document_excerpt') or '')[:MAX_DOC_EXCERPT_CHARS]
+    doc_excerpt = str((context or {}).get('document_excerpt') or '')[:document_limit]
     slim = {
         'page':        (context or {}).get('page'),
         'project':     (context or {}).get('project'),
@@ -204,15 +217,17 @@ def _serialize_context(context: dict) -> str:
         'notes':       (context or {}).get('notes'),
     }
     text = json.dumps(slim, default=str, ensure_ascii=False)
-    if len(text) > MAX_CONTEXT_CHARS:
-        text = text[:MAX_CONTEXT_CHARS] + '\n… [context truncated]'
+    # Line breaks and quotes take two characters in JSON, so a long document gets a little extra room.
+    total_limit = MAX_CONTEXT_CHARS + int((document_limit - MAX_DOC_EXCERPT_CHARS) * 1.25)
+    if len(text) > total_limit:
+        text = text[:total_limit] + '\n… [context truncated]'
     return text
 
 
 def _build_messages(question: str, context: dict, history: list,
-                    project_instructions: dict | None = None) -> tuple[str, list]:
+                    project_instructions: dict | None = None, document_chars: int | None = None) -> tuple[str, list]:
     """Compose (user_content, anthropic/openai message list)."""
-    ctx = _serialize_context(context)
+    ctx = _serialize_context(context, document_chars)
     import json
     preferences = json.dumps(project_instructions or {}, ensure_ascii=False)
     user_content = (
@@ -231,6 +246,28 @@ def _build_messages(question: str, context: dict, history: list,
     return user_content, messages
 
 
+def claude_limits(model: str) -> tuple[int, float]:
+    """(output token limit, timeout in seconds) for a Claude model."""
+    if _CLAUDE_NO_DEFAULT_THINKING.match(model or ''):
+        return MAX_ANSWER_TOKENS, CHAT_REQUEST_TIMEOUT_S
+    return CLAUDE_THINKING_MAX_OUTPUT_TOKENS, CLAUDE_THINKING_TIMEOUT_S
+
+
+_STOPPED = {'max_tokens': 'answer_limit', 'length': 'answer_limit',
+            'refusal': 'refused', 'content_filter': 'refused', 'safety': 'refused',
+            'prohibited_content': 'refused', 'blocklist': 'refused', 'recitation': 'refused'}
+
+
+def _stopped(value) -> str:
+    """Why the provider stopped early: 'answer_limit', 'refused' or '' (finished normally or unknown)."""
+    return _STOPPED.get(str(getattr(value, 'name', value) or '').lower(), '')
+
+
+def _reported_model(value) -> str:
+    """The provider's own model ID from its response, or '' when it did not send a usable one."""
+    return value.strip()[:160] if isinstance(value, str) else ''
+
+
 def answer_question(
     *,
     question: str,
@@ -245,14 +282,20 @@ def answer_question(
     skill_prompt: str = '',
     on_delta=None,
     base_url: str | None = None,
+    extra_rules: str = '',
+    document_chars: int | None = None,
+    answer_tokens: int | None = None,
 ) -> dict:
     """Answer a question grounded in page context via BYOK Claude/OpenAI.
 
-    Returns {'answer', 'provider', 'model', 'token_usage', 'web_sources', 'web_searches'}.
+    Returns {'answer', 'provider', 'model', 'token_usage', 'web_sources', 'web_searches', 'stopped'}.
+    'stopped' says why a provider ended early ('answer_limit', 'refused'), so an empty answer can be explained.
     `web_search` adds Anthropic's server-side web search tool (Claude only; the caller enforces policy).
     Raises ChatConfigurationError for missing provider/key.
     `on_delta(text)`, when given, receives answer text as the provider streams it
     (Claude, OpenAI, Gemini and Ollama); the return value is the same complete result either way.
+    `extra_rules` is added to the system prompt; `document_chars` allows a longer document excerpt;
+    `answer_tokens` raises the answer length limit on models that support it.
     `base_url` points the OpenAI engine at an OpenAI-compatible service (Groq, OpenRouter) with its own key.
     """
     from apps.core.ai_consumer_clients import lazy_provider_client, provider_api_key
@@ -275,8 +318,10 @@ def answer_question(
     if provider == 'ollama' and not model:
         raise ChatConfigurationError('Choose an enabled local Ollama model.')
     resolved_model = model or CHAT_MODELS[provider]
-    _, messages = _build_messages(question, context, history or [], project_instructions)
-    system_prompt = _system_prompt(context, general_chat=general_chat) + (skill_prompt or '')
+    _, messages = _build_messages(question, context, history or [], project_instructions, document_chars)
+    system_prompt = _system_prompt(context, general_chat=general_chat) + (extra_rules or '') + (skill_prompt or '')
+    # Models before 2024 refuse a limit above 4,096, so they keep the normal one.
+    longer = 0 if _SHORT_ANSWER_MODELS.match(resolved_model) else int(answer_tokens or 0)
 
     from .token_accounting import UsageMeter, read_cache_usage, read_claude_usage, read_gemini_usage, read_openai_usage
     meter = UsageMeter(feature='radai_chat')
@@ -284,6 +329,7 @@ def answer_question(
     cached_t = cache_written_t = 0  # CAG: prompt tokens served from the provider's cache
     gemini_cache = None             # explicit Gemini context cache: 'created', 'hit', 'refused' or 'expired'
     web_sources, web_searches = [], 0
+    reported_model = stopped = ''
     if web_search and provider != 'claude':
         raise ChatConfigurationError('Web search needs a Claude model.')
 
@@ -324,6 +370,8 @@ def answer_question(
         answer = str((result.get('message') or {}).get('content') or '').strip()
         in_t = int(result.get('prompt_eval_count') or 0)
         out_t = int(result.get('eval_count') or 0)
+        reported_model = _reported_model(result.get('model'))
+        stopped = _stopped(result.get('done_reason'))
     elif provider == 'openai':
         import openai
         if byok_key:
@@ -336,13 +384,14 @@ def answer_question(
         request = {'model': resolved_model, 'messages': [{'role': 'system', 'content': system_prompt}] + messages}
         # Reasoning models (o-series, GPT-5) take max_completion_tokens instead of max_tokens.
         limit_field = 'max_completion_tokens' if resolved_model.startswith(('o1', 'o3', 'o4', 'gpt-5')) else 'max_tokens'
-        request[limit_field] = MAX_ANSWER_TOKENS
+        request[limit_field] = max(MAX_ANSWER_TOKENS, longer)
         if on_delta:
             parts, final = [], None
             for chunk in client.chat.completions.create(stream=True, stream_options={'include_usage': True}, **request):
                 if getattr(chunk, 'usage', None):
                     final = chunk
                 for choice in getattr(chunk, 'choices', None) or []:
+                    stopped = _stopped(getattr(choice, 'finish_reason', None)) or stopped
                     piece = getattr(getattr(choice, 'delta', None), 'content', None) or ''
                     if piece:
                         parts.append(piece)
@@ -350,11 +399,14 @@ def answer_question(
             answer = ''.join(parts).strip()
             in_t, out_t = read_openai_usage(final)
             cached_t, cache_written_t = read_cache_usage(final)
+            reported_model = _reported_model(getattr(final, 'model', ''))
         else:
             resp = client.chat.completions.create(**request)
             answer = (resp.choices[0].message.content or '').strip()
             in_t, out_t = read_openai_usage(resp)
             cached_t, cache_written_t = read_cache_usage(resp)
+            reported_model = _reported_model(getattr(resp, 'model', ''))
+            stopped = _stopped(getattr(resp.choices[0], 'finish_reason', None))
     elif provider == 'gemini':
         from google import genai
         from google.genai import types
@@ -367,9 +419,9 @@ def answer_question(
         contents = [types.Content(role='model' if turn['role'] == 'assistant' else 'user',
                                   parts=[types.Part(text=turn['content'])]) for turn in messages]
         plain = types.GenerateContentConfig(system_instruction=system_prompt,
-                                            max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS)
+                                            max_output_tokens=max(GEMINI_MAX_OUTPUT_TOKENS, longer))
         cache_name, gemini_cache = _gemini_cache(client, types, resolved_model, system_prompt, context)
-        config = (types.GenerateContentConfig(cached_content=cache_name, max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS)
+        config = (types.GenerateContentConfig(cached_content=cache_name, max_output_tokens=max(GEMINI_MAX_OUTPUT_TOKENS, longer))
                   if cache_name else plain)
 
         def generate(config):
@@ -396,16 +448,21 @@ def answer_question(
             answer, final = generate(plain)
         in_t, out_t = read_gemini_usage(final)
         cached_t, cache_written_t = read_cache_usage(final)
+        reported_model = _reported_model(getattr(final, 'model_version', ''))
+        for candidate in getattr(final, 'candidates', None) or []:
+            stopped = _stopped(getattr(candidate, 'finish_reason', None)) or stopped
     else:
         import anthropic
+        output_limit, timeout_s = claude_limits(resolved_model)
+        output_limit = max(output_limit, longer)
         if byok_key:
             # User's own key — direct client, registry bypassed by design.
-            client = anthropic.Anthropic(api_key=byok_key, timeout=CHAT_REQUEST_TIMEOUT_S)
+            client = anthropic.Anthropic(api_key=byok_key, timeout=timeout_s)
         else:
             client = lazy_provider_client('anthropic', anthropic.Anthropic,
                                           api_key=lambda: resolved_key,
-                                          timeout=CHAT_REQUEST_TIMEOUT_S)
-        request = {'model': resolved_model, 'max_tokens': MAX_ANSWER_TOKENS, 'system': system_prompt}
+                                          timeout=timeout_s)
+        request = {'model': resolved_model, 'max_tokens': output_limit, 'system': system_prompt}
         if web_search:
             request['system'] = system_prompt + WEB_SEARCH_INSTRUCTIONS
             request['tools'] = [{'type': web_search_tool_type(resolved_model), 'name': 'web_search', 'max_uses': WEB_SEARCH_MAX_USES}]
@@ -435,6 +492,8 @@ def answer_question(
             resp = create(continuation)
             in_t, out_t = read_claude_usage(resp)
             cached_t, cache_written_t = read_cache_usage(resp)
+        reported_model = _reported_model(getattr(resp, 'model', ''))
+        stopped = _stopped(getattr(resp, 'stop_reason', None))
         # Anthropic returns a list of content blocks; only text blocks are the answer.
         answer = ''.join(
             getattr(b, 'text', '') for b in getattr(resp, 'content', []) if getattr(b, 'type', 'text') == 'text'
@@ -447,6 +506,8 @@ def answer_question(
     cached, written = earlier_cached + cached_t, earlier_written + cache_written_t
     if cached or written:  # CAG: how much of the prompt the provider served from its cache
         usage_summary = {**usage_summary, 'cached_input_tokens': cached, 'cache_write_tokens': written}
+    if reported_model:  # the model ID the provider itself says answered (the 'model' below is the one requested)
+        usage_summary = {**usage_summary, 'provider_model': reported_model}
     if provider == 'gemini' and gemini_cache:
         usage_summary = {**usage_summary, 'gemini_cache': gemini_cache}
     return {
@@ -456,6 +517,7 @@ def answer_question(
         'token_usage': usage_summary,
         'web_sources': web_sources,
         'web_searches': web_searches,
+        'stopped': stopped,
     }
 
 

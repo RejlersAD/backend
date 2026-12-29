@@ -150,6 +150,19 @@ class CareersSyncPublicLinksTests(TestCase):
         self.assertEqual(result.status_code, 400)
         self.assertFalse(RecruitmentFormInvitation.objects.exists())
 
+    def test_applicant_stays_with_the_position_of_the_link(self):
+        link, token = self.create_link(opening=self.opening.pk)
+        started = self.register(token)
+        self.public.credentials(HTTP_AUTHORIZATION=f"Bearer {started['session']}")
+        self.upload_photo()
+        data = self.cv_data()
+        data['candidate']['position_applied'] = 'My own wording'
+        submitted = self.public.post(self.session_url, {'action': 'submit', 'revision': 0, 'data': data}, format='json')
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        invitation = RecruitmentFormInvitation.objects.get(application_link_id=link['id'], candidate__isnull=False)
+        self.assertEqual(invitation.candidate.position, self.opening.title)
+        self.assertEqual(invitation.draft['candidate']['position_applied'], 'My own wording')
+
     def test_direct_cv_without_position_or_registration_submits_isolated_candidate(self):
         RecruitmentOpening.objects.all().delete()
         before = RecruitmentCandidate.objects.count()

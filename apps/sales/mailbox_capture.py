@@ -101,7 +101,7 @@ def store_captured_message(*, connection, user, message, expected_identity=None)
             source_tenant_id=current.tenant_id,
         ).exists():
             raise EmailCaptureConflict()
-        return SalesEmailIntake.objects.get_or_create(
+        intake, created = SalesEmailIntake.objects.get_or_create(
             mailbox_connection=current,
             source_message_id=message['id'],
             defaults={
@@ -111,6 +111,12 @@ def store_captured_message(*, connection, user, message, expected_identity=None)
                 'captured_by': current_user,
             },
         )
+        if created:
+            # After the saved source commits (sync runs inside its own lease
+            # transaction): link a certain match, else leave it for review.
+            from .email_opportunity_matching import auto_link_intake
+            transaction.on_commit(lambda: auto_link_intake(intake.pk))
+        return intake, created
 
 
 def capture_mailbox_message(*, connection, user, data):

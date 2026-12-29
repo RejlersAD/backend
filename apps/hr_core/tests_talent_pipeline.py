@@ -1,10 +1,12 @@
 """Man Power Request -> Open job handoff, the Open jobs detail, and automatic pipeline status moves."""
 import json
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.test import override_settings
 from django.utils import timezone
 
+from apps.core.models import Enquiry
 from apps.hr_core.models import HRAuditEvent, RecruitmentCandidate, RecruitmentFormInvitation, RecruitmentOpening
 from apps.hr_core.recruitment import advance_status
 
@@ -82,6 +84,134 @@ class ManPowerToOpenJobTests(HelpDeskTestCase):
         self.assertEqual([person['name'] for person in job['candidates']], ['Lina Example'])
         self.assertFalse(any(item['id'] == enquiry.pk
                              for item in self.api(self.admin).get(f'{OPENINGS}pending-requests/').data))
+
+
+@override_settings(ROOT_URLCONF='apps.hr_core.tests_help_desk')
+class WaitingForApprovalTests(ManPowerToOpenJobTests):
+    """The Waiting for approval list, followed through the real approval actions."""
+
+    def setUp(self):
+        super().setUp()
+        self.hr.is_staff = True  # HR approver who also has Talent Acquisition access
+        self.hr.save()
+
+    def waiting(self, enquiry, user=None):
+        rows = self.api(user or self.admin).get(f'{OPENINGS}pending-requests/').data
+        return next((row for row in rows if row['id'] == enquiry.pk), None)
+
+    def decide(self, enquiry, user, decision='approved'):
+        response = self.api(user).post(f'{GENERAL}{enquiry.pk}/requisition/', {'decision': decision}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def two_steps(self):
+        """Reporting Manager first, then HR."""
+        with patch('apps.core.enquiry_workflow._requester_manager', return_value=self.manager):
+            return self.manpower()
+
+    def test_request_is_listed_at_each_step_and_leaves_when_fully_approved(self):
+        enquiry = self.two_steps()
+        row = self.waiting(enquiry)
+        self.assertEqual((row['step'], row['steps'], row['waiting_on'], row['approver']),
+                         (1, 2, 'Reporting Manager', self.manager.get_full_name() or self.manager.username))
+        self.assertEqual((row['title'], row['department'], str(row['positions'])), ('Machine Learning Engineer', 'AI', '2'))
+        self.assertFalse(self.waiting(enquiry, self.hr)['can_approve'])  # not HR's turn yet
+        self.decide(enquiry, self.manager)
+        self.assertFalse(RecruitmentOpening.objects.filter(requisition=enquiry).exists())
+        row = self.waiting(enquiry, self.hr)
+        self.assertEqual((row['step'], row['waiting_on'], row['waiting_days'], row['can_approve']), (2, 'HR Approval', 0, True))
+        self.decide(enquiry, self.hr)
+        self.assertIsNone(self.waiting(enquiry))
+        opening = RecruitmentOpening.objects.get(requisition=enquiry)
+        self.assertEqual((opening.positions, opening.department, str(opening.target_join_date)), (2, 'AI', '2027-02-01'))
+
+    def test_request_leaves_when_refused_or_closed_and_no_position_opens(self):
+        refused, closed = self.two_steps(), self.two_steps()
+        self.decide(refused, self.manager, 'rejected')
+        closed.status = 'closed'
+        closed.save()
+        self.assertIsNone(self.waiting(refused))
+        self.assertIsNone(self.waiting(closed))
+        self.assertFalse(RecruitmentOpening.objects.exists())
+
+    def test_overdue_request_stays_with_its_real_waiting_time(self):
+        enquiry = self.two_steps()
+        Enquiry.objects.filter(pk=enquiry.pk).update(created_at=timezone.now() - timedelta(days=29), status='escalated')
+        self.assertEqual(self.waiting(enquiry)['waiting_days'], 29)
+        self.decide(enquiry, self.manager)
+        self.assertEqual(self.waiting(enquiry)['waiting_days'], 0)  # a new step starts counting again
+
+    def test_approver_who_left_is_flagged(self):
+        enquiry = self.two_steps()
+        self.assertFalse(self.waiting(enquiry)['approver_left'])
+        self.manager.is_active = False
+        self.manager.save()
+        self.assertTrue(self.waiting(enquiry)['approver_left'])
+        # At the HR step the rest of the HR team can still decide, so nothing is stuck.
+        self.at_hr_stage(enquiry, approver=self.manager)
+        row = self.waiting(enquiry, self.hr)
+        self.assertEqual((row['approver_left'], row['can_approve']), (False, True))
+
+    def replace(self, enquiry, approver, user=None, reason='Manager left'):
+        return self.api(user or self.hr).post(f'{OPENINGS}pending-requests/{enquiry.pk}/set-approver/',
+                                              {'approver': approver.pk, 'reason': reason}, format='json')
+
+    def stuck(self):
+        enquiry = self.two_steps()
+        self.manager.is_active = False
+        self.manager.save()
+        return enquiry
+
+    def test_stuck_step_goes_to_a_new_person_who_can_then_approve(self):
+        enquiry = self.stuck()
+        self.assertTrue(self.waiting(enquiry, self.hr)['can_change_approver'])
+        people = [row['id'] for row in self.api(self.hr).get(f'{OPENINGS}pending-requests/{enquiry.pk}/set-approver/').data]
+        self.assertIn(self.colleague.pk, people)
+        for person in (self.hr, self.employee, self.manager):  # self, the requester, the one who left
+            self.assertNotIn(person.pk, people)
+        response = self.replace(enquiry, self.colleague)
+        self.assertEqual(response.status_code, 200, response.data)
+        row = self.waiting(enquiry, self.hr)
+        self.assertEqual((row['step'], row['approver'], row['approver_left'], row['can_change_approver']),
+                         (1, 'John Test', False, False))
+        enquiry.refresh_from_db()
+        self.assertEqual((enquiry.assigned_to, enquiry.approval_status), (self.colleague, 'pending'))
+        change = enquiry.requisition_details['approval_stages'][0]['changes'][0]
+        self.assertEqual((change['from_name'], change['to_name'], change['by_name'], change['reason']),
+                         ('Ivan Test', 'John Test', 'Hana Test', 'Manager left'))
+        self.assertTrue(enquiry.activities.filter(action='requisition_approver_changed', actor=self.hr).exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.colleague, title__startswith='Approval required').exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.employee, title__startswith='New approver').exists())
+        # The new person decides step 1, HR step 2, and the position opens with the change in its history.
+        self.decide(enquiry, self.colleague)
+        self.decide(enquiry, self.hr)
+        job = next(item for item in self.api(self.admin).get(OPENINGS).data['results'] if item['requisition'] == enquiry.pk)
+        self.assertEqual(job['request_details']['approvals'][0]['changes'][0]['to_name'], 'John Test')
+
+    def test_change_of_approver_is_refused_when_it_should_be(self):
+        enquiry = self.two_steps()
+        self.assertEqual(self.replace(enquiry, self.colleague).status_code, 400)  # the approver is still here
+        self.manager.is_active = False
+        self.manager.save()
+        for person in (self.hr, self.employee, self.manager):
+            self.assertEqual(self.replace(enquiry, person).status_code, 400)
+        self.assertEqual(self.replace(enquiry, self.colleague, reason=' ').status_code, 400)
+        # Talent Acquisition access alone is not enough: only the HR team may change approvers.
+        self.head.is_staff = True  # a department head who holds the HR role
+        self.head.save()
+        self.assertFalse(self.waiting(enquiry, self.head)['can_change_approver'])
+        self.assertEqual(self.replace(enquiry, self.hr2, user=self.head).status_code, 403)
+        self.assertEqual(self.replace(enquiry, self.hr2, user=self.employee).status_code, 403)
+        before = Enquiry.objects.get(pk=enquiry.pk).requisition_details['approval_stages'][0]
+        self.assertEqual((before['approver_id'], 'changes' in before), (self.manager.pk, False))
+        self.at_hr_stage(enquiry, approver=self.manager)
+        self.assertEqual(self.replace(enquiry, self.colleague).status_code, 400)  # any HR member can decide this step
+
+    def test_only_hr_sees_the_list_and_everyone_on_it_can_open_the_request(self):
+        enquiry = self.two_steps()
+        self.assertEqual(self.api(self.manager).get(f'{OPENINGS}pending-requests/').status_code, 403)
+        for user in (self.admin, self.hr):
+            self.assertIsNotNone(self.waiting(enquiry, user))
+            self.assertEqual(self.api(user).get(f'{GENERAL}{enquiry.pk}/requisition/').status_code, 200)
 
 
 @override_settings(ROOT_URLCONF='apps.hr_core.tests_help_desk')

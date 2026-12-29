@@ -117,6 +117,7 @@ def _read_review_token(token, connection, user, message_id):
 def _reviewed_serializer(data, user, *, legacy_scope=False):
     if not isinstance(data, dict) or set(data) - {
         *REVIEW_FIELDS, 'new_client', 'message_id', 'source_token', 'classification_code', 'classification_confirmed',
+        'duplicate_override_reason',
     }:
         raise serializers.ValidationError({'detail': 'Only reviewed opportunity fields may be submitted.'})
     classification_code = require_classification_review(data)
@@ -237,6 +238,22 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
             client=client, reviewed_reference=serializer.validated_data.get('client_reference'),
             snapshot=analysis_snapshot,
         )
+        from .email_opportunity_matching import REPLY_PREFIX, EmailFacts, require_new_opportunity
+        from .models import SalesEmailIntake
+        captured = SalesEmailIntake.objects.filter(
+            mailbox_connection=locked, source_message_id=message['id'],
+        ).only('pk', 'conversation_id').first()
+        match_audit = require_new_opportunity(EmailFacts(
+            client_id=getattr(client, 'pk', None),
+            reference=serializer.validated_data.get('client_reference') or '',
+            names=tuple(name for name in (
+                serializer.validated_data.get('deal_name'), REPLY_PREFIX.sub('', message.get('subject') or ''),
+            ) if name),
+            conversation_id=(captured.conversation_id if captured else message.get('conversation_id')) or '',
+            mailbox_connection_id=locked.pk,
+            exclude_intake_id=captured.pk if captured else None,
+            source_portal=analysis_snapshot.get('source_portal') or '',
+        ), data.get('duplicate_override_reason'))
         source = {
             'source_mailbox_connection_id': str(connection.pk),
             'source_mailbox_address': connection.mailbox_address,
@@ -247,6 +264,14 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
         identity = tender_identity(analysis_snapshot)
         if identity:
             source['email_tender_identity'] = identity
+        # Request type from the requested deliverables; the reviewer's choice wins.
+        from .request_routing import detect_for_intake, detect_request, routing_record
+        detected = (detect_for_intake(captured, classification_code) if captured else detect_request(
+            subject=message.get('subject') or '', body=message.get('body_text') or '',
+            classification=classification_code))
+        reviewed_type = serializer.validated_data.get('opportunity_type') or ''
+        source_routing = routing_record(detected, reviewed_type)
+        type_fill = {} if reviewed_type or not detected['type'] else {'opportunity_type': detected['type']}
         resolved_owner = serializer.validated_data.get('owner') or user
         if not visible_opportunity_owners(user).filter(pk=resolved_owner.pk).exists():
             raise serializers.ValidationError({'owner': 'Choose an active owner from the Sales Department.'})
@@ -255,7 +280,8 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
             open_date=serializer.validated_data.get('open_date') or email_open_date(message.get('received_at')),
             client=client, opportunity_source='client_email',
             next_action='Qualify email-originated opportunity',
-            next_action_date=timezone.now().date(), custom_fields=source,
+            next_action_date=timezone.now().date(), custom_fields={**source, 'request_routing': source_routing},
+            **type_fill,
         )
         OpportunityAuditEvent.objects.create(
             opportunity=opportunity, actor=user,
@@ -267,6 +293,12 @@ def convert_mailbox_message(*, connection, connection_queryset, user, data):
                 'reviewed_classification': classification_review_evidence(classification_code, user),
                 'reviewed_email_analysis': analysis_snapshot,
                 'reviewed_customer_resolution': customer_resolution,
+                **match_audit,
             },
         )
+        from .email_filing import file_mailbox_message
+        connection_id, opportunity_id, actor_id = connection.pk, opportunity.pk, user.pk
+        trace = {key: source[key] for key in ('source_mailbox_address', 'sender_email', 'received_at')}
+        transaction.on_commit(lambda: file_mailbox_message(
+            connection_id, message['id'], opportunity_id, actor_id=actor_id, trace=trace))
         return opportunity, True

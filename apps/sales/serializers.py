@@ -346,7 +346,7 @@ class DealListSerializer(serializers.ModelSerializer):
             'owner_name', 'ai_win_probability', 'created_at', 'days_in_stage',
             'scope_type', 'location', 'client_reference', 'submission_due_date',
             'next_action_date', 'bid_decision', 'award_status', 'award_value',
-            'converted_project', 'stage_entered_at',
+            'converted_project', 'pre_award_project', 'stage_entered_at',
             'framework', 'framework_number', 'client_contact', 'disciplines',
             'estimated_hours', 'delivery_office', 'opportunity_source', 'service_categories',
             'next_action', 'risk_level',
@@ -404,9 +404,26 @@ class DealDetailSerializer(serializers.ModelSerializer):
     stage_history = serializers.SerializerMethodField()
     permitted_actions = serializers.SerializerMethodField()
     can_delete = serializers.SerializerMethodField()
+    previous_opportunity_code = serializers.CharField(source='previous_opportunity.deal_code', read_only=True, default='')
+    related_opportunities = serializers.SerializerMethodField()
+    request_routing = serializers.SerializerMethodField()
+
+    def get_request_routing(self, obj):
+        """Which preparation workflow this client request needs (request_routing.py)."""
+        from .request_routing import projection
+        return projection(obj)
 
     def get_can_delete(self, obj):
         return bool(self.context.get('sales_can_delete'))
+
+    def get_related_opportunities(self, obj):
+        """Same tender reference under another client (computed, not stored)."""
+        from .opportunity_duplicates import deals_with_reference
+        related = Deal.objects.exclude(client_id=obj.client_id).select_related('client')
+        return [
+            {'id': str(deal.pk), 'deal_code': deal.deal_code, 'client_name': deal.client.company_name}
+            for deal in deals_with_reference(obj.client_reference, related)[:10]
+        ]
 
     class Meta:
         model = Deal
@@ -496,6 +513,8 @@ class DealCreateSerializer(serializers.ModelSerializer):
             'award_submitted_at', 'award_approved_by', 'award_approved_at',
             'award_rejection_reason', 'converted_project', 'converted_by',
             'converted_at', 'actual_close_date',
+            # Set only by Create Project → Start from opportunity (project_link.link_new_project).
+            'pre_award_project',
         ]
 
     def _actor(self):
@@ -553,11 +572,29 @@ class DealCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'framework': 'The framework must belong to the selected client.',
             })
+        if 'previous_opportunity' in attrs:
+            previous = attrs['previous_opportunity']
+            if self.instance is not None:
+                if getattr(previous, 'pk', None) != self.instance.previous_opportunity_id:
+                    raise serializers.ValidationError({
+                        'previous_opportunity': 'The re-tender link is set at registration and cannot be changed.',
+                    })
+            elif previous is not None:
+                from .opportunity_duplicates import RETENDER_STAGES
+                if (previous.is_deleted or previous.client_id != getattr(client, 'pk', None)
+                        or previous.stage not in RETENDER_STAGES):
+                    raise serializers.ValidationError({
+                        'previous_opportunity': 'A re-tender must link a lost, no-bid or cancelled '
+                                                'opportunity of the same client.',
+                    })
         return attrs
-    
+
     def create(self, validated_data):
         from .opportunity_registration import create_registered_opportunity
-        return create_registered_opportunity(actor=self._actor(), validated_data=validated_data)
+        return create_registered_opportunity(
+            actor=self._actor(), validated_data=validated_data,
+            duplicate_check=self.context.get('duplicate_check'),
+        )
 
 
 # ==============================================================================
@@ -665,6 +702,8 @@ class ProjectHandoverSerializer(serializers.ModelSerializer):
     owner_name = serializers.CharField(source='owner.get_full_name', read_only=True)
     project_manager_name = serializers.CharField(source='project_manager.get_full_name', read_only=True)
     accepted_by_name = serializers.CharField(source='accepted_by.get_full_name', read_only=True)
+    # The project created before award; conversion adopts it, so no new project code is needed.
+    pre_award_project = serializers.ReadOnlyField(source='opportunity.pre_award_project_id')
 
     def validate_project_manager(self, value):
         from .workflow import require_project_manager

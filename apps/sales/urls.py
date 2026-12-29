@@ -17,7 +17,7 @@ from .analytics_views import (
 )
 from .intake_views import SalesEmailIntakeViewSet, sales_email_intake
 from .email_archive_files import sales_test_archive_files
-from .company_evidence_views import CompanyEvidenceViewSet
+from .company_evidence_views import CommercialCriterionViewSet, CompanyCapabilityViewSet, CompanyEvidenceViewSet
 
 # Create router and register viewsets
 router = DefaultRouter()
@@ -34,6 +34,8 @@ router.register(r'dashboard', SalesDashboardViewSet, basename='sales-dashboard')
 router.register(r'mailbox-connections', SalesMailboxConnectionViewSet, basename='sales-mailbox-connection')
 router.register(r'email-intakes', SalesEmailIntakeViewSet, basename='sales-email-intake-review')
 router.register(r'company-evidence', CompanyEvidenceViewSet, basename='sales-company-evidence')
+router.register(r'company-capabilities', CompanyCapabilityViewSet, basename='sales-company-capability')
+router.register(r'commercial-criteria', CommercialCriterionViewSet, basename='sales-commercial-criterion')
 
 # Analytics endpoints — powered by real platform data (no CRM tables needed)
 analytics_urlpatterns = [

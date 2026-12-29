@@ -173,6 +173,12 @@ def sales_email_intake(request):
             raise serializers.ValidationError({'original_eml': 'A bounded original email and receiving mailbox are required.'})
         from .evidence.attachment_store import ingest_original_eml_attachments
         ingest_original_eml_attachments(intake, mailbox, original_eml.read(32 * 1024 * 1024 + 1))
+    if created or original_eml is not None:
+        # A certain match (same thread, client + reference, identical document)
+        # links the email to its opportunity; anything else waits for review.
+        from .email_opportunity_matching import auto_link_intake
+        if auto_link_intake(intake.pk) is not None:
+            intake.refresh_from_db(fields=['status', 'opportunity'])
     return Response(
         {
             'accepted': True,
@@ -248,12 +254,8 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['get'], url_path='opportunity-matches')
     def opportunity_matches(self, request, pk=None):
-        from .email_archive_matching import exact_matches
-        matches, _ = exact_matches(self.get_object(), request)
-        return Response({
-            'state': 'unique_match' if len(matches) == 1 else 'requires_review',
-            'matches': [{'id': str(row.pk), 'code': row.deal_code, 'title': row.deal_name} for row in matches],
-        })
+        from .email_archive_matching import email_matches
+        return Response(email_matches(self.get_object(), request))
 
     @action(detail=True, methods=['post'], url_path='link-opportunity')
     def link_opportunity(self, request, pk=None):
@@ -346,6 +348,14 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='convert-to-opportunity')
     def convert_to_opportunity(self, request, pk=None):
+        from .email_opportunity_matching import EmailMatchesOpportunity, email_match_response
+        try:
+            return self._convert_to_opportunity(request)
+        except EmailMatchesOpportunity as conflict:
+            # The conversion transaction rolled back: no client or VF was created.
+            return email_match_response(conflict, request.user)
+
+    def _convert_to_opportunity(self, request):
         require_email_opportunity_access(request.user)
         permitted_intake = self.get_object()
         classification_code = require_classification_review(request.data)
@@ -437,6 +447,15 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
                 client=client, reviewed_reference=registration_data.get('client_reference'),
                 snapshot=analysis_snapshot,
             )
+            from .email_opportunity_matching import facts_from_intake, require_new_opportunity
+            match_audit = require_new_opportunity(
+                facts_from_intake(
+                    intake, analysis_snapshot, client_id=getattr(client, 'pk', None),
+                    reference=registration_data.get('client_reference') or '',
+                    project_name=registration_data.get('deal_name') or '',
+                ),
+                request.data.get('duplicate_override_reason'),
+            )
             payload = {
                 'client': client,
                 'opportunity_source': 'client_email',
@@ -453,6 +472,13 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
             identity = tender_identity(analysis_snapshot)
             if identity:
                 payload['custom_fields']['email_tender_identity'] = identity
+            # Request type from the requested deliverables; the reviewer's choice wins.
+            from .request_routing import detect_for_intake, routing_record
+            detected = detect_for_intake(intake, classification_code)
+            reviewed_type = opportunity_serializer.validated_data.get('opportunity_type') or ''
+            payload['custom_fields']['request_routing'] = routing_record(detected, reviewed_type)
+            if not reviewed_type and detected['type']:
+                payload['opportunity_type'] = detected['type']
             resolved_owner = opportunity_serializer.validated_data.get('owner') or request.user
             if not visible_opportunity_owners(request.user).filter(pk=resolved_owner.pk).exists():
                 raise serializers.ValidationError({'owner': 'Choose an active owner from the Sales Department.'})
@@ -477,6 +503,7 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
                     'reviewed_customer_resolution': customer_resolution,
                     'reviewed_payload_hash': fingerprint,
                     'reviewed_payload_hash_version': 3,
+                    **match_audit,
                 },
             )
 
@@ -491,6 +518,9 @@ class SalesEmailIntakeViewSet(viewsets.ReadOnlyModelViewSet):
                 'opportunity', 'status', 'reviewed_by', 'reviewed_at',
                 'resolution_note', 'updated_at',
             ])
+            from .email_filing import file_intake
+            intake_id, actor_id = intake.pk, request.user.pk
+            transaction.on_commit(lambda: file_intake(intake_id, actor_id=actor_id, method='created_from_email'))
 
         return Response({
             'intake': self.get_serializer(intake).data,

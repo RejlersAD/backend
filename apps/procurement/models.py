@@ -324,6 +324,10 @@ class PurchaseRequisition(TimeStampedModel):
         help_text='Indicates whether a Purchase Order is applicable for this requisition (Feedback: PO applicable Yes/No checkbox)'
     )
     po_number_reference = models.CharField(max_length=100, blank=True, help_text='Related PO number (e.g., RAD-PRJ-PUR-0014_JAN2025). Manual entry with conflict validation.')
+    pass_through = models.BooleanField(
+        default=False,
+        help_text='Pass Through (PT) requisition. Shown as a PT marker beside the PR number; the stored number is unchanged.'
+    )
     
     # === PURCHASE RECOMMENDATION SECTION (Field 15) - RENAMED from special_notes ===
     purchase_recommendation = models.TextField(blank=True, help_text='Purchase Recommendation (previously Special Notes)')

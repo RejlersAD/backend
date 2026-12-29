@@ -46,6 +46,27 @@ class ProjectViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     queryset = Project.objects.filter(is_deleted=False)
 
+    # What the "Set up the project folder" form in RADAI Intelligence sends.
+    FOLDER_SETUP_FIELDS = frozenset({'code', 'name', 'client_name', 'start_date', 'end_date', 'custom_fields'})
+
+    def module_grant_waived(self, request):
+        """Route guard hook: people with full RADAI Intelligence may create a project from its folder form, with
+        themselves as owner. Everything else in Project Control (budget, other owners, edits, deletion, cost and
+        planning records) still needs its own grants, and an explicit Project Control denial still wins."""
+        if self.action != 'create' or request.method != 'POST':
+            return False
+        from apps.file_replica.departments import FIELD
+        from apps.rbac.action_policy import module_action_allowed, record_workflow_not_denied
+        data = request.data
+        if not isinstance(data, dict) or set(data) - self.FOLDER_SETUP_FIELDS:
+            return False
+        custom = data.get('custom_fields')
+        if custom and (not isinstance(custom, dict) or set(custom) - {FIELD}):
+            return False
+        return (module_action_allowed(request.user, 'radai_intelligence', 'create')
+                and module_action_allowed(request.user, 'project_control', 'read')
+                and record_workflow_not_denied(request.user, 'project_control', 'create'))
+
     def get_serializer_class(self):
         if self.action == 'list':
             return ProjectListSerializer
@@ -102,11 +123,34 @@ class ProjectViewSet(viewsets.ModelViewSet):
         return self.get_paginated_response(data) if page is not None else Response(data)
 
     def perform_create(self, serializer):
-        """Set owner to current user if not specified"""
-        if 'owner' not in serializer.validated_data:
-            serializer.save(owner=self.request.user)
-        else:
-            serializer.save()
+        """Set owner to current user if not specified. Without a code the server assigns the next project
+        number. A project started from a Sales opportunity is linked to it (and to its Planning project)
+        in the same transaction."""
+        from django.db import transaction
+        from .project_codes import save_with_next_code
+
+        source = serializer.validated_data.pop('source_opportunity_id', None)
+        extra = {} if 'owner' in serializer.validated_data else {'owner': self.request.user}
+        with transaction.atomic():
+            if serializer.validated_data.get('code'):
+                project = serializer.save(**extra)
+            else:
+                project = save_with_next_code(lambda code: serializer.save(code=code, **extra))
+            if source is not None:
+                from apps.sales.project_link import link_new_project
+                link_new_project(project, source, self.request.user)
+                project.refresh_from_db()   # the response shows the client and link fields just set
+
+    @action(detail=False, methods=['get'], url_path='next-code')
+    def next_code(self, request):
+        """The project number Create Project suggests. The server assigns it again at save time."""
+        from rest_framework.exceptions import PermissionDenied
+        from apps.rbac.action_policy import module_action_allowed
+        from .project_codes import next_project_code
+
+        if not module_action_allowed(request.user, 'project_control', 'create'):
+            raise PermissionDenied('Project Control create access is required.')
+        return Response({'code': next_project_code()})
 
     def destroy(self, request, *args, **kwargs):
         from .project_deletion import PermanentProjectDeleteSerializer, delete_project

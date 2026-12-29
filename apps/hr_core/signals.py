@@ -152,3 +152,19 @@ def connect_domain_extension_signals():
 
 
 connect_domain_extension_signals()
+
+
+def connect_recruitment_signal():
+    """A hired candidate's recruitment status follows their onboarding case."""
+    from apps.onboarding.models import OnboardingRecord
+
+    def follow(sender, instance, raw=False, created=False, **kwargs):
+        if raw or created:
+            return
+        from .recruitment import follow_onboarding
+        follow_onboarding(instance)
+
+    post_save.connect(follow, sender=OnboardingRecord, dispatch_uid='hr_recruitment_follows_onboarding', weak=False)
+
+
+connect_recruitment_signal()
