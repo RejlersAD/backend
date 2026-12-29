@@ -9,6 +9,8 @@ from django.contrib.auth import get_user_model
 from django.apps import apps
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q, Value
+from django.db.models.functions import Concat
 from .models import Notification
 from .services import NotificationService, send_web_push_notification
 import logging
@@ -90,24 +92,42 @@ if is_app_installed('apps.qhse'):
                 logger.error(f"[AUTO-NOTIFY] QHSE spot check notification failed: {e}")
 
 
+    def _audit_recipient(auditor):
+        """The auditor is typed text: return the one active user it names, never a guess."""
+        text = ' '.join((auditor or '').split())
+        if not text:
+            return None
+        matches = list(User.objects.filter(is_active=True).annotate(
+            typed_name=Concat('first_name', Value(' '), 'last_name'),
+        ).filter(Q(email__iexact=text) | Q(username__iexact=text) | Q(typed_name__iexact=text))[:2])
+        return matches[0] if len(matches) == 1 else None
+
+    def _send_audit_notice(audit):
+        try:
+            recipient = _audit_recipient(audit.auditor)
+            if recipient is None:
+                logger.warning('[AUTO-NOTIFY] QHSE audit %s: auditor does not match exactly one active user', audit.pk)
+                return
+            project_no = audit.project.project_no
+            sent = NotificationService.create_notification(
+                recipient=recipient,
+                title=f"New Audit Assigned: {project_no}",
+                message=f"You have been assigned to audit {project_no}. Audit date: {audit.audit_date}",
+                category='QHSE',
+                priority='HIGH',
+                send_email=True,
+                action_url='/qhse/general/quality',
+            )
+            if sent is None:
+                logger.error('[AUTO-NOTIFY] QHSE audit %s: notification was not created', audit.pk)
+        except Exception as e:
+            logger.error(f"[AUTO-NOTIFY] QHSE audit notification failed: {e}")
+
     @receiver(post_save, sender='qhse.QHSEAudit')
     def notify_qhse_audit_events(sender, instance, created, **kwargs):
-        """Auto-notify on audit creation"""
+        """Tell the auditor once the new audit is saved; a failed notice never stops the save."""
         if created:
-            try:
-                if hasattr(instance, 'auditor') and instance.auditor:
-                    NotificationService.create_notification(
-                        recipient=instance.auditor,
-                        title=f"New Audit Assigned: {instance.project_no}",
-                        message=f"You have been assigned to audit {instance.project_no}. Audit date: {instance.audit_date}",
-                        category_name='QHSE',
-                        priority='HIGH',
-                        send_email=True,
-                        action_url=f'/qhse/audits/{instance.id}'
-                    )
-                    logger.info(f"[AUTO-NOTIFY] QHSE audit notification sent")
-            except Exception as e:
-                logger.error(f"[AUTO-NOTIFY] QHSE audit notification failed: {e}")
+            transaction.on_commit(lambda: _send_audit_notice(instance), robust=True)
     
     logger.info("[SIGNALS] ✅ QHSE signal handlers registered")
 else:
