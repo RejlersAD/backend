@@ -29,11 +29,12 @@ from apps.procurement.models import (
 from apps.procurement.services.purchase_order_approvals import _entry_matches_user, can_approve as can_approve_order
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService
 from apps.invoice_tracker.services.finance_engine import FINANCE_RULES
+from .purchase_order_analysis import build_order_analysis
 from .requisition_budget import price_or_budget
 from .requisition_status import canonicalize_pr_status
 
 
-DEFINITION_VERSION = '2026.3'
+DEFINITION_VERSION = '2026.4'
 REPORTING_CURRENCY = 'AED'
 VENDOR_REQUIRED_FIELDS = (
     ('tax_id', 'Tax information'),
@@ -52,6 +53,8 @@ TERMINOLOGY = {
     'received_value': 'Unavailable until receipt lines carry governed accepted quantity and unit-value data.',
     'paid_value': 'Paid amount on PO-linked Finance invoices recorded as Partially Paid or Paid, grouped by currency and payment date.',
     'realized_savings': 'Unavailable until Procurement and Finance approve a baseline-based savings register.',
+    'budget_savings': 'AED budget on the linked purchase requisition minus the gross value of its issued PO. Orders without an AED budget, or sharing one requisition with another order, are left out. This is not a Finance-approved realized saving.',
+    'pr_to_po_cycle': 'Working days (Monday to Friday, without public holidays) from requisition approval until the PO was first sent to the vendor, or was approved when no sending is recorded. The target is at least 90% within 10 days.',
     'overdue_requisition': 'Submitted or in-review requisition whose review deadline or required date is before today.',
     'overdue_delivery': 'Non-completed, non-cancelled purchase order whose expected delivery date is before today.',
     'pending_inspection': 'Goods receipt with Pending Inspection status.',
@@ -880,6 +883,7 @@ def build_dashboard(user, params, access=None):
         'purchase_order_status': _order_status(_apply_focus(unfocused, focus, without='po_status')['orders']),
         'supplier_readiness': _supplier_readiness(suppliers, supplier_watch),
         'purchasing_flow': _purchasing_flow(sets, receipts),
+        'order_analysis': build_order_analysis(commitments, today, access),
         'recent_decisions': _recent_decisions(prs, pos),
         'supplier_watch': supplier_watch[:20],
         'data_quality': {
