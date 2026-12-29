@@ -101,7 +101,7 @@ def search_targets(user, kind, search='', project=None):
     else:
         fields, order = ('employee_code', 'employee_number', 'first_name', 'last_name'), ('first_name', 'last_name', 'pk')
     if search:
-        check = Q()
+        condition = Q()
         for field in fields:
             condition |= Q(**{f'{field}__icontains': search})
         queryset = queryset.filter(condition)

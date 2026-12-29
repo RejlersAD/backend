@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -539,9 +540,11 @@ def convert_to_project(opportunity_id, actor, *, project_code, project_name=None
         )
         project = create(project_code) if project_code else save_with_next_code(create)
     ProjectMember.objects.get_or_create(project=project, user=owner, defaults={'role': 'project_manager'})
+    # An adopted pre-award project may already hold an awarded estimate; keep it and add the next version.
+    latest = Estimate.objects.filter(project=project, kind='awarded').aggregate(value=Max('version'))['value'] or 0
     Estimate.objects.create(
         project=project,
-        version=1,
+        version=latest + 1,
         kind='awarded',
         source='manual',
         status='approved',

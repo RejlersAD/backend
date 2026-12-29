@@ -1970,7 +1970,10 @@ class ChecklistViewSet(viewsets.ModelViewSet):
             if item.onboarding_record_id:
                 complete_onboarding_if_ready(item.onboarding_record)
             elif item.offboarding_record_id:
-                complete_offboarding_if_ready(item.offboarding_record)
+                if complete_offboarding_if_ready(item.offboarding_record):
+                    # Same effect as "mark completed": the login closes and the HR record shows Exited.
+                    from .separation import close_separated_account
+                    close_separated_account(item.offboarding_record, actor=self.request.user, request=self.request)
         elif completed is False:
             serializer.save(completed_by=None, completed_date=None)
         else:

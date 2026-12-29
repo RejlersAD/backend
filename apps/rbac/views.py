@@ -4146,27 +4146,20 @@ class AccessRequestViewSet(viewsets.ModelViewSet):
                 {'detail': f'Request is already {req.status}.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        req.status      = AccessRequest.STATUS_APPROVED
-        req.reviewed_by = request.user
-        req.reviewed_at = timezone.now()
-        req.admin_note  = request.data.get('admin_note', '')
-        req.save()
+        from .access_grants import access_grant_problem, grant_view_access
+        problem = access_grant_problem(request.user, req.module)
+        if problem:
+            code, message = problem
+            return Response({'detail': message}, status=code)
 
-        # Grant access: ensure the user's viewer role has the module, then
-        # also assign the module directly to the user's viewer UserRole.
-        try:
-            from django.core.cache import cache
-            viewer_role = Role.objects.get(code='viewer')
-            RoleModule.objects.get_or_create(role=viewer_role, module=req.module)
-            # If the user already has the viewer role, the cache clear is enough
-            UserRole.objects.get_or_create(
-                user_profile=req.user_profile,
-                role=viewer_role,
-                defaults={'is_primary': False},
-            )
-            cache.delete(f'user_modules_{req.user_profile.id}')
-        except Exception:
-            pass  # Non-fatal — approval still recorded
+        # The decision and the access are saved together: a failed grant leaves the request pending.
+        with transaction.atomic():
+            req.status      = AccessRequest.STATUS_APPROVED
+            req.reviewed_by = request.user
+            req.reviewed_at = timezone.now()
+            req.admin_note  = request.data.get('admin_note', '')
+            req.save()
+            grant_view_access(req.user_profile, req.module, granted_by=request.user)
 
         create_audit_log(
             user=request.user,

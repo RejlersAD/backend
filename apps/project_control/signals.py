@@ -6,6 +6,7 @@ from apps.finance.models import Invoice, InvoiceMatchStatus, InvoicePurchaseOrde
 from apps.procurement.models import PurchaseOrder, Receipt
 
 from .services.commercial_events import projects_for_invoice, record_commercial_event, safe_after_commit
+from .services.cost_ledger import COMMITTED_PO_STATUSES, ensure_order_commitment
 
 
 @receiver(post_save, sender=PurchaseOrder, dispatch_uid='pc_commercial_po')
@@ -17,6 +18,8 @@ def purchase_order_event(sender, instance, **kwargs):
         source_type='purchase_order', source_id=instance.pk, source_reference=instance.po_number,
         amount=instance.total_amount, currency=instance.currency, event_at=instance.approved_at, actor=instance.approved_by,
     ))
+    if instance.enterprise_project_id and instance.status in COMMITTED_PO_STATUSES:
+        safe_after_commit(lambda: ensure_order_commitment(instance))
 
 
 @receiver(post_save, sender=Receipt, dispatch_uid='pc_commercial_receipt')
