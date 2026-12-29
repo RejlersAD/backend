@@ -250,7 +250,12 @@ PROVIDER_COOLDOWN_SECONDS = {'credit': 30 * 60, 'limit': 2 * 60, 'credentials': 
 MODEL_COOLDOWN_SECONDS = 5 * 60
 CREDIT_WORDS = ('credit balance', 'no credits', 'insufficient_quota', 'billing', 'credit_balance', 'purchase credits')
 UNAVAILABLE_LABELS = {'credit': 'Out of credit', 'limit': 'Busy (rate limit)', 'credentials': 'Key not accepted',
-                      'unavailable': 'Busy (high demand)'}
+                      'unavailable': 'Busy (high demand)', 'timeout': 'Too slow to answer',
+                      'rejected': 'Request rejected', 'model_missing': 'Model not available on this key'}
+# The provider works; only this question got no text. No reason to skip the model for the next question.
+QUESTION_REASONS = ('answer_limit', 'refused', 'empty')
+# Problems of one model rather than of its whole provider.
+MODEL_REASONS = ('unavailable', 'timeout', 'rejected', 'model_missing')
 
 
 def _model_cooldown_key(provider, model_id):
@@ -283,15 +288,17 @@ def note_provider_failure(candidate, exc):
     if not cooldown_enabled() or candidate.get('free') or candidate.get('provider') in (None, 'auto', 'free', 'ollama'):
         return
     reason = failure_reason(exc)
+    if reason in QUESTION_REASONS:
+        return
     if getattr(exc, 'out_of_credit', False) or any(word in str(exc).lower() for word in CREDIT_WORDS):
         reason = 'credit'
     # Remembered for a day (cleared by the next successful answer) so status panels can show the last problem.
     cache.set(f'radai:provider-last-error:{candidate["provider"]}',
               {'reason': reason, 'model': candidate.get('model_id', ''), 'at': int(time.time())}, 24 * 3600)
-    if reason == 'unavailable' and candidate.get('model_id'):
+    if reason in MODEL_REASONS and candidate.get('model_id'):
         until = int(time.time()) + MODEL_COOLDOWN_SECONDS
         cache.set(_model_cooldown_key(candidate['provider'], candidate['model_id']),
-                  {'reason': 'unavailable', 'until': until}, MODEL_COOLDOWN_SECONDS)
+                  {'reason': reason, 'until': until}, MODEL_COOLDOWN_SECONDS)
         return
     seconds = PROVIDER_COOLDOWN_SECONDS.get(reason)
     if seconds:
@@ -331,8 +338,10 @@ def backup_gemini_candidates(candidates, web_search=False):
 
 
 def failure_reason(exc):
-    """Short, key-free reason a provider could not answer: limit, credentials, not_configured or unavailable."""
+    """Short, key-free reason a provider could not answer (the keys of REASON_TEXT)."""
     from apps.pid_checker_v2.services.radai_chat import ChatConfigurationError
+    if isinstance(exc, NoAnswer):
+        return exc.reason
     if isinstance(exc, (AICredentialUnavailable, ChatConfigurationError)):
         return 'not_configured'
     status = getattr(exc, 'status_code', None)
@@ -343,7 +352,23 @@ def failure_reason(exc):
         return 'limit'
     if status in (401, 403) or code in ('authentication_failed', 'permission_denied'):
         return 'credentials'
+    if code == 'provider_timeout' or 'timeout' in type(exc).__name__.lower():
+        return 'timeout'
+    if status == 404 or code == 'model_unavailable':
+        return 'model_missing'
+    if status in (400, 413, 422) or code == 'request_rejected':
+        return 'rejected'
     return 'unavailable'
+
+
+def log_chat_failure(candidate, exc, workspace=None):
+    """One line per model that could not answer: what happened, never the question, provider text or keys."""
+    usage = getattr(exc, 'usage', None) or {}
+    logger.warning('RADAI chat: %s %s gave no answer: reason=%s type=%s status=%s provider_request=%s '
+                   'output_tokens=%s ai_project=%s',
+                   candidate.get('provider'), candidate.get('model_id'), failure_reason(exc), type(exc).__name__,
+                   None if isinstance(exc, NoAnswer) else getattr(exc, 'status_code', None),
+                   getattr(exc, 'request_id', None), usage.get('output_tokens'), getattr(workspace, 'pk', None))
 
 
 class AIWorkspaceModelsView(APIView):
@@ -1463,6 +1488,36 @@ class AIWorkspaceConversationShareView(APIView):
 
 @sensitive_variables('api_key')
 def send_conversation(request, row, workspace=None, on_delta=None):
+    """Answer one message. Tokens spent by models that gave no text are recorded even when nothing is saved."""
+    unanswered = []
+    try:
+        return _send_conversation(request, row, workspace, on_delta, unanswered)
+    finally:  # after the message's own transaction, which a failed answer rolls back
+        record_unanswered(request.user, workspace, unanswered)
+
+
+def record_unanswered(user, workspace, calls):
+    """Charge provider calls that used tokens but returned no answer; never blocks the reply."""
+    from apps.ai_budget import hooks as ai_budget
+    for call in calls:
+        candidate, usage = call['candidate'], call['usage']
+        try:
+            with transaction.atomic():
+                ai_budget.record(project=workspace.enterprise_project if workspace and workspace.enterprise_project_id else None,
+                                 user=user, provider=call['provider'], model=candidate['model_id'], usage=usage,
+                                 source='radai-chat', workspace_id=workspace.pk if workspace else None,
+                                 request_id=call['request_id'], dedicated=call['dedicated'])
+                AIUsageLog.objects.create(
+                    user=user, provider={'gemini': 'google', 'ollama': 'local'}.get(candidate['provider'], call['provider']),
+                    model_name=candidate['model_id'], application='radai-intelligence', feature='knowledge-chat',
+                    request_id=call['request_id'], provenance='server',
+                    tokens_input=int(usage.get('input_tokens') or 0), tokens_output=int(usage.get('output_tokens') or 0),
+                    cost_usd=usage.get('cost_usd') or '0', success=False, error_code=call['reason'])
+        except Exception:  # noqa: BLE001 - bookkeeping must not replace the real outcome
+            logger.exception('RADAI chat: usage of an unanswered call was not recorded')
+
+
+def _send_conversation(request, row, workspace, on_delta, unanswered):
     question = text_field(request.data, 'question', 8000)
     if not question:
         raise ValidationError({'question': 'Question is required.'})
@@ -1662,11 +1717,20 @@ def send_conversation(request, row, workspace=None, on_delta=None):
                         web_search=use_web, skill_prompt=skill_prompt(skill) if skill else '',
                         on_delta=forward if on_delta else None)
                     if not result.get('answer'):
-                        raise ChatUnavailable()
+                        usage = result.get('token_usage') or {}
+                        empty = NoAnswer(result.get('stopped') or 'empty', usage)
+                        if not candidate.get('free') and (usage.get('input_tokens') or usage.get('output_tokens')):
+                            unanswered.append({'candidate': candidate, 'usage': usage, 'reason': empty.reason,
+                                               'provider': result.get('provider') or candidate['provider'],
+                                               'request_id': str(request_id),
+                                               'dedicated': candidate['provider'] in dedicated})
+                        raise empty
                     break
                 except Exception as exc:
                     # Once text has reached the reader, another model can't take over mid-answer.
-                    note_free_failure(candidate, failure_reason(exc))
+                    log_chat_failure(candidate, exc, workspace)
+                    if failure_reason(exc) not in QUESTION_REASONS:
+                        note_free_failure(candidate, failure_reason(exc))
                     if candidate['provider'] not in dedicated:  # a project key's problem is not the platform's
                         note_provider_failure(candidate, exc)
                     if streamed:
@@ -1841,10 +1905,21 @@ class ChatUnavailable(APIException):
     default_detail = 'The assistant is unavailable. The message was not saved.'
 
 
+class NoAnswer(ChatUnavailable):
+    """The provider replied, but without any text: answer limit reached, declined, or simply empty."""
+    def __init__(self, reason, usage=None):
+        super().__init__()
+        self.reason, self.usage = reason, usage or {}
+
+
 PROVIDER_NAMES = {'anthropic': 'Claude', 'openai': 'OpenAI', 'gemini': 'Gemini', 'groq': 'Groq', 'openrouter': 'OpenRouter',
                   'gemini-free': 'Gemini free tier', 'ollama': 'Local model'}
-REASON_TEXT = {'limit': 'out of credit or over its usage limit', 'credentials': 'its API key was rejected',
-               'not_configured': 'no working API key is set up', 'unavailable': 'busy or not answering'}
+REASON_TEXT = {'limit': 'out of credit or over its usage limit', 'credit': 'out of credit', 'credentials': 'its API key was rejected',
+               'not_configured': 'no working API key is set up', 'unavailable': 'busy or not answering',
+               'timeout': 'took too long to answer', 'rejected': 'did not accept the request',
+               'model_missing': 'this model is not available on its API key',
+               'answer_limit': 'reached its answer limit before it could write the answer',
+               'refused': 'declined to answer this question', 'empty': 'returned an empty answer'}
 
 
 def unavailable_detail(failures):
@@ -1852,13 +1927,22 @@ def unavailable_detail(failures):
     seen = {}
     for row in failures:
         name = PROVIDER_NAMES.get(row.get('provider'), str(row.get('provider') or 'AI').title())
-        seen.setdefault(name, REASON_TEXT.get(row.get('reason'), 'not answering'))
+        seen.setdefault(name, row.get('reason'))
     if not seen:
         return ChatUnavailable.default_detail
-    reasons = '; '.join(f'{name}: {why}' for name, why in seen.items())
+    reasons = '; '.join(f"{name}: {REASON_TEXT.get(why, 'not answering')}" for name, why in seen.items())
+    found = set(seen.values())
+    if 'answer_limit' in found:
+        step = 'ask for less at once (for example one discipline at a time) or choose another model.'
+    elif found & {'refused', 'rejected'}:
+        step = 'reword it or choose another model.'
+    elif 'model_missing' in found:
+        step = 'choose another model.'
+    else:
+        step = 'send it again in a few minutes.'
     fix = (' An administrator can add credit or check the keys in AI Keys & Budgets.'
-           if any(why != REASON_TEXT['unavailable'] for why in seen.values()) else ' Try again in a few minutes.')
-    return f'No AI model could answer ({reasons}). Your message is kept in the box: send it again in a moment.{fix}'
+           if found & {'limit', 'credit', 'credentials', 'not_configured', 'model_missing'} else '')
+    return f'No AI model could answer ({reasons}). Your message is kept in the box: {step}{fix}'
 
 
 ATTACHMENT_ALLOWED = {'.pdf', '.docx', '.xlsx', '.csv', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
