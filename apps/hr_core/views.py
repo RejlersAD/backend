@@ -174,6 +174,7 @@ class EmployeeMasterViewSet(viewsets.ModelViewSet):
             'department',
             'designation',
             'employment_status',
+            'payroll_enabled',
             'join_date',
             'exit_date',
             'created_at',
@@ -190,6 +191,8 @@ class EmployeeMasterViewSet(viewsets.ModelViewSet):
                 row.pop('user__rbac_profile__is_mfa_enabled', False)
             )
             row['status'] = access_status or row['employment_status']
+            # Same rule as Active Employees on the Payroll page. `status` is the login's status.
+            row['on_payroll'] = row.pop('payroll_enabled')
             row['is_active'] = (
                 user_is_active
                 if user_is_active is not None

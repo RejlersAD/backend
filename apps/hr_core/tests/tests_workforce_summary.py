@@ -66,6 +66,8 @@ class WorkforceSummaryAPITests(TestCase):
         self.assertEqual(row['department'], 'Engineering')
         self.assertEqual(row['join_date'], date(2026, 1, 1))
         self.assertEqual(row['exit_date'], date(2026, 12, 31))
+        self.assertIs(row['on_payroll'], False)
+        self.assertNotIn('payroll_enabled', row)
         self.assertNotIn('bank_account_number', row)
         self.assertNotIn('current_base_salary', row)
 
@@ -76,3 +78,24 @@ class WorkforceSummaryAPITests(TestCase):
         response = self.client.get('/api/v1/hr/employees/workforce-summary/')
 
         self.assertEqual(response.status_code, 403)
+
+    def test_on_payroll_matches_the_payroll_page_not_the_login(self):
+        from apps.payroll_engine.models import PayrollEmployee
+
+        # Has a working login, but payroll is not switched on.
+        UserProfile.objects.create(user=self.employee_user, organization=self.organization, status='active')
+        # Paid, but has no login.
+        EmployeeMaster.objects.create(
+            employee_number='EMP-PAID', employee_code='PAID', emp_code='PAID', email='paid@example.com',
+            first_name='Paid', last_name='Person', department='Engineering', designation='Engineer',
+            join_date=date(2026, 1, 1), payroll_enabled=True,
+        )
+        admin = User.objects.create_superuser(username='summary.admin', email='summary.admin@example.com', password=None)
+        self.client.force_authenticate(admin)
+
+        response = self.client.get('/api/v1/hr/employees/workforce-summary/')
+
+        self.assertEqual(response.status_code, 200, response.data)
+        on_payroll = [row['employee_number'] for row in response.data['results'] if row['on_payroll']]
+        self.assertEqual(on_payroll, ['EMP-PAID'])
+        self.assertEqual(len(on_payroll), PayrollEmployee.objects.filter(is_active=True).count())
