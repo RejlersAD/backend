@@ -193,6 +193,28 @@ class DashboardDrilldownTests(TestCase):
             self.assertEqual(periods(month='2026-04')[0]['day'], '2026-04-01')
             self.assertEqual(periods(period_start='2025-01-01', period_end='2025-12-31')[0]['day'], '2025-12-31')
 
+    def test_supplier_and_service_values_use_the_same_orders_as_projects(self):
+        self.populate()
+        for number, text in (('A-JAN', 'Laser  scan'), ('A-FEB', 'laser scan\n'), ('B-FEB', '  ')):
+            PurchaseOrder.objects.filter(po_number=number).update(pr_reference=self.requisition(f'PR-{number}', 'converted', product_service=text))
+        report = build_dashboard(self.first, YEAR)
+
+        def rows(source, name):
+            return [(row[name], row['order_count'], row['amount'], row['percent']) for row in source]
+        self.assertEqual(rows(report['order_analysis']['suppliers'], 'supplier'), [('Beta', 1, '600.00', 60.0), ('Alpha', 2, '400.00', 40.0)])
+        self.assertEqual(rows(report['order_analysis']['services'], 'service'), [('No product or service recorded', 1, '600.00', 60.0), ('laser scan', 2, '400.00', 40.0)])
+        chosen = build_dashboard(self.first, {**YEAR, 'day': '2026-02-10'})['issued_periods']
+        self.assertEqual([(row['supplier'], row['amount']) for row in chosen['suppliers']['day']], [('Alpha', '300.00')])
+        self.assertEqual([row['amount'] for row in chosen['services']['month']], ['600.00', '300.00'])
+
+        # The filter behind a supplier row gives that row's figures.
+        alpha = build_dashboard(self.first, {**YEAR, 'supplier': report['order_analysis']['suppliers'][1]['supplier_id']})
+        self.assertEqual(alpha['order_analysis']['amount'], '400.00')
+
+        closed = build_dashboard(self.first, YEAR, {'requisitions': False, 'orders': False, 'suppliers': False})
+        for source in (closed['order_analysis'], *({kind: closed['issued_periods'][kind][grain] for kind in ('suppliers', 'services')} for grain in ('day', 'month', 'year'))):
+            self.assertEqual((source['suppliers'], source['services']), ([], []))
+
     def test_a_missing_rate_withholds_the_running_total_from_then_on(self):
         self.order('AED', self.a, '10', date(2026, 1, 1))
         po = self.order('ZZZ', self.a, '10', date(2026, 1, 2))

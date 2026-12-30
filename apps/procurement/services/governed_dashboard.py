@@ -29,12 +29,12 @@ from apps.procurement.models import (
 from apps.procurement.services.purchase_order_approvals import _entry_matches_user, can_approve as can_approve_order
 from apps.procurement.services.requisition_workflow import RequisitionWorkflowService
 from apps.invoice_tracker.services.finance_engine import FINANCE_RULES
-from .purchase_order_analysis import ICV_BANDS, build_order_analysis, project_values
+from .purchase_order_analysis import ICV_BANDS, build_order_analysis, issued_values
 from .requisition_budget import price_or_budget
 from .requisition_status import canonicalize_pr_status
 
 
-DEFINITION_VERSION = '2026.5'
+DEFINITION_VERSION = '2026.6'
 REPORTING_CURRENCY = 'AED'
 VENDOR_REQUIRED_FIELDS = (
     ('tax_id', 'Tax information'),
@@ -56,6 +56,7 @@ TERMINOLOGY = {
     'budget_savings': 'AED budget on the linked purchase requisition minus the gross value of its issued PO. Orders without an AED budget, or sharing one requisition with another order, are left out. This is not a Finance-approved realized saving.',
     'pr_to_po_cycle': 'Working days (Monday to Friday, without public holidays) from requisition approval until the PO was first sent to the vendor, or was approved when no sending is recorded. The target is at least 90% within 10 days.',
     'icv_score': 'In-Country Value percentage recorded for the supplier in Vendors. The average counts each issued PO whose supplier has a score, with equal weight. An expired certificate keeps its recorded score.',
+    'po_value_by_service': 'Issued PO value grouped by the Product/Service text of the linked purchase requisition. Texts that differ only in capitals or spacing count as one; other differences stay separate.',
     'overdue_requisition': 'Submitted or in-review requisition whose review deadline or required date is before today.',
     'overdue_delivery': 'Non-completed, non-cancelled purchase order whose expected delivery date is before today.',
     'pending_inspection': 'Goods receipt with Pending Inspection status.',
@@ -890,13 +891,17 @@ def build_dashboard(user, params, access=None):
         _commitments(_apply_focus(source, focus, without='month')['orders']) for source in (unfocused, all_time)
     )
     current = _current_day(focus, scoped['period_start'], scoped['period_end'], today)
+    period_values = {
+        'day': issued_values(period_orders.filter(po_date=current), access),
+        'month': issued_values(period_orders.filter(po_date__year=current.year, po_date__month=current.month), access),
+        'year': issued_values(all_orders.filter(po_date__year=current.year), access),
+    }
     issued_periods = {
         # The day, month and year that the Daily, Monthly and Yearly choices show.
         'current': {'day': current.isoformat(), 'month': current.strftime('%Y-%m'), 'year': current.strftime('%Y')},
-        'projects': {
-            'day': project_values(period_orders.filter(po_date=current)),
-            'month': project_values(period_orders.filter(po_date__year=current.year, po_date__month=current.month)),
-            'year': project_values(all_orders.filter(po_date__year=current.year)),
+        **{
+            kind: {grain: values[kind] for grain, values in period_values.items()}
+            for kind in ('projects', 'suppliers', 'services')
         },
         'days': _issued_periods(period_orders, F('po_date'), 'day', '%Y-%m-%d'),
         'years': _issued_periods(all_orders, TruncYear('po_date'), 'year', '%Y'),

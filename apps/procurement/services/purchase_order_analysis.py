@@ -26,6 +26,7 @@ HOLIDAY_REGIONS = ('AE-AZ', 'AE', 'COMPANY')
 CYCLE_TARGET_DAYS = 10
 CYCLE_TARGET_PERCENT = 90
 UNLINKED = 'No project linked'
+NO_SERVICE = 'No product or service recorded'
 # ICV score ranges, as filters on the supplier. Every score falls in exactly one range.
 ICV_BANDS = {
     '75-100': {'icv_percentage__gte': 75},
@@ -141,30 +142,63 @@ def _total(rows):
     return None if None in values else sum(values, Decimal('0'))
 
 
-def _by_project(rows):
+def _grouped(rows, fields, identify):
+    """Value per group, largest first, with each group's share of the total."""
     groups = defaultdict(list)
     for row in rows:
-        project = row['order'].enterprise_project
-        groups[(str(project.pk), project.code, project.name) if project else (None, UNLINKED, None)].append(row)
+        groups[identify(row['order'])].append(row)
     total = _total(rows)
     result = [
-        {
-            'project_id': key, 'project': code, 'name': name, 'order_count': len(group), 'amount': _total(group),
-        }
-        for (key, code, name), group in groups.items()
+        {**dict(zip(fields, key)), 'order_count': len(group), 'amount': _total(group)}
+        for key, group in groups.items()
     ]
-    result.sort(key=lambda row: (row['amount'] is None, -(row['amount'] or 0), row['project']))
+    result.sort(key=lambda row: (row['amount'] is None, -(row['amount'] or 0), row[fields[1]].lower()))
     return [
         {**row, 'amount': _money(row['amount']), 'percent': _percent(row['amount'], total) if total and row['amount'] is not None else None}
         for row in result
     ]
 
 
-def project_values(issued_orders):
-    """Issued PO value per project for any set of orders."""
-    orders = issued_orders.select_related(None).select_related('enterprise_project').only(
-        'currency', 'total_amount', 'enterprise_project__code', 'enterprise_project__name')
-    return _by_project([{'order': order, 'value': _aed_value(order)} for order in orders])
+def _by_project(rows):
+    def identify(order):
+        project = order.enterprise_project
+        return (str(project.pk), project.code, project.name) if project else (None, UNLINKED, None)
+    return _grouped(rows, ('project_id', 'project', 'name'), identify)
+
+
+def _by_supplier(rows):
+    return _grouped(rows, ('supplier_id', 'supplier'), lambda order: (str(order.vendor_id), order.vendor.name))
+
+
+def _by_service(rows):
+    """By the Product/Service text of the linked requisition; capitals and spacing do not split a group."""
+    names = {}
+
+    def identify(order):
+        name = ' '.join((order.pr_reference.product_service or '').split()) if order.pr_reference else ''
+        return (name.casefold(), names.setdefault(name.casefold(), name)) if name else (None, NO_SERVICE)
+    return _grouped(rows, ('service_id', 'service'), identify)
+
+
+def _may_open(access, *kinds):
+    return access is None or any(access.get(kind) for kind in kinds)
+
+
+def _values(rows, access):
+    # Supplier names and requisition texts go only to people who may open those records.
+    return {
+        'projects': _by_project(rows),
+        'suppliers': _by_supplier(rows) if _may_open(access, 'suppliers') else [],
+        'services': _by_service(rows) if _may_open(access, 'requisitions', 'orders') else [],
+    }
+
+
+def issued_values(issued_orders, access=None):
+    """Issued PO value per project, supplier and service for any set of orders."""
+    orders = issued_orders.select_related(None).select_related('enterprise_project', 'vendor', 'pr_reference').only(
+        'currency', 'total_amount', 'enterprise_project__code', 'enterprise_project__name',
+        'vendor__name', 'pr_reference__product_service').order_by('-po_date', 'po_number')
+    return _values([{'order': order, 'value': _aed_value(order)} for order in orders], access)
 
 
 def _by_month(rows):
@@ -195,20 +229,6 @@ def _icv_summary(rows):
     return {'average': round(float(sum(scores) / len(scores)), 1) if scores else None, 'scored_orders': len(scores)}
 
 
-def _by_supplier(rows, today):
-    groups = defaultdict(list)
-    for row in rows:
-        groups[row['order'].vendor].append(row)
-    result = []
-    for vendor, group in groups.items():
-        result.append({
-            'supplier': vendor.name, 'order_count': len(group), 'amount': _total(group),
-            **_icv(vendor, today),
-        })
-    result.sort(key=lambda row: (row['amount'] is None, -(row['amount'] or 0), row['supplier'].lower()))
-    return [{**row, 'amount': _money(row['amount'])} for row in result]
-
-
 def _order_row(row, today):
     order = row['order']
     return {
@@ -232,11 +252,11 @@ def build_order_analysis(issued_orders, today, access=None):
         .order_by('-po_date', 'po_number')
     )
     rows = _rows(orders)
-    may_open = lambda kind: access is None or bool(access.get(kind))
+    values, vendors = _values(rows, access), {str(order.vendor_id): order.vendor for order in orders}
     return {
         'order_count': len(rows), 'amount': _money(_total(rows)),
         'savings': _savings(rows), 'compliance': _compliance(rows), 'icv': _icv_summary(rows),
-        'projects': _by_project(rows), 'months': _by_month(rows),
-        'orders': [_order_row(row, today) for row in rows] if may_open('orders') else [],
-        'suppliers': _by_supplier(rows, today) if may_open('suppliers') else [],
+        **values, 'months': _by_month(rows),
+        'orders': [_order_row(row, today) for row in rows] if _may_open(access, 'orders') else [],
+        'suppliers': [{**row, **_icv(vendors[row['supplier_id']], today)} for row in values['suppliers']],
     }
