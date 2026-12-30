@@ -74,6 +74,20 @@ def _post_entry(project, active_keys, *, entry_key, defaults):
     )
 
 
+# A purchase order counts as a project commitment only in these statuses.
+COMMITTED_PO_STATUSES = ('sent', 'acknowledged', 'in_progress', 'partially_received', 'completed')
+
+
+def ensure_order_commitment(order):
+    """Post a committed order that is not in the ledger yet, e.g. approved as draft and sent later."""
+    if CostLedgerEntry.objects.filter(
+        source_type='purchase_order', source_id=str(order.pk), entry_type='commitment',
+        status='posted', is_deleted=False,
+    ).exists():
+        return
+    rebuild_project_ledger(order.enterprise_project)
+
+
 @transaction.atomic
 def rebuild_project_ledger(project, *, user=None):
     """Idempotently rebuild posted budget, commitment, and actual entries."""
@@ -145,9 +159,8 @@ def rebuild_project_ledger(project, *, user=None):
             'created_by': user,
         })
 
-    po_statuses = ['sent', 'acknowledged', 'in_progress', 'partially_received', 'completed']
     for order in PurchaseOrder.objects.filter(
-        enterprise_project=project, status__in=po_statuses,
+        enterprise_project=project, status__in=COMMITTED_PO_STATUSES,
     ):
         if ('purchase_order', str(order.pk)) in allocated_source_keys or CostAllocation.objects.filter(
             source_type='purchase_order', source_id=str(order.pk),
