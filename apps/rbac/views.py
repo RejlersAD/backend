@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Q, Count, Prefetch
+from django_filters import rest_framework as django_filters
 from django_filters.rest_framework import DjangoFilterBackend
 from django.http import FileResponse
 
@@ -3160,6 +3161,28 @@ class AuditLogPagination(FlexiblePageNumberPagination):
     max_page_size = 100
 
 
+class AuditLogFilter(django_filters.FilterSet):
+    """Password resets and changes are logged against the login account ('User', its number stored as a UUID), every
+    other account change against its profile ('UserProfile'). Asking for a person's profile returns both."""
+    resource_type = django_filters.CharFilter(method='by_resource_type')
+    resource_id = django_filters.UUIDFilter(method='by_resource_id')
+
+    class Meta:
+        model = AuditLog
+        fields = ['action', 'success']
+
+    def by_resource_type(self, queryset, name, value):
+        return queryset.filter(resource_type__in=['UserProfile', 'User'] if value == 'UserProfile' else [value])
+
+    def by_resource_id(self, queryset, name, value):
+        import uuid
+        wanted = Q(resource_id=value)
+        user_id = UserProfile.objects.filter(pk=value).values_list('user_id', flat=True).first()
+        if user_id is not None:
+            wanted |= Q(resource_type='User', resource_id=uuid.UUID(int=user_id))
+        return queryset.filter(wanted)
+
+
 class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
     """
     ViewSet for viewing audit logs
@@ -3172,7 +3195,7 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
     filter_backends = [filters.SearchFilter, filters.OrderingFilter, DjangoFilterBackend]
     search_fields = ['user_email', 'action', 'resource_type']
     ordering_fields = ['-timestamp']
-    filterset_fields = ['action', 'resource_type', 'resource_id', 'success']
+    filterset_class = AuditLogFilter
 
     def list(self, request, *args, **kwargs):
         scope = request.query_params.get('scope', 'all')
