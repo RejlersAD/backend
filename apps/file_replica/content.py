@@ -56,7 +56,10 @@ def extract_sections(name, data):
         for sheet in book.worksheets:
             rows = []
             for row in sheet.iter_rows(max_row=MAX_SHEET_ROWS, values_only=True):
-                cells = [str(cell).strip() for cell in row if cell not in (None, '')]
+                # Blanks between values stay, so a value never moves under another column's heading.
+                cells = ['' if cell is None else str(cell).strip() for cell in row]
+                while cells and not cells[-1]:
+                    cells.pop()
                 if cells:
                     rows.append(' | '.join(cells))
             if rows:

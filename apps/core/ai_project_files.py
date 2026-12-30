@@ -33,6 +33,8 @@ SCOPE_NAMES = re.compile(r'(?<![a-z])(?:sow|kom|rfq|rfp|itt|itb|boq|scope of (?:
                          r'basis of design|design basis)(?![a-z])')
 # Not a source for a new estimate unless the question names it: earlier estimates and replaced documents.
 NOT_SCOPE = re.compile(r'(?<![a-z])man[ -]?h(?:ou)?rs?(?![a-z])|(?<![a-z])mhrs?(?![a-z])|archive|superseded|template')
+# The company's approved unit hours: read with every estimate, whatever other files it is made from.
+STANDARD_HOURS = re.compile(r'(?<![a-z])(?:standard|norm|unit)[ -](?:man[ -]?)?h(?:ou)?rs?(?![a-z])')
 READABLE = ('.pdf', '.xlsx', '.xlsm', '.docx', '.txt', '.csv', '.md')
 STOPWORDS = {'the', 'and', 'for', 'from', 'with', 'this', 'that', 'into', 'file', 'files', 'folder', 'project',
              'please', 'what', 'which', 'where', 'show', 'give', 'list', 'all', 'are', 'there', 'about', 'store',
@@ -307,7 +309,7 @@ def pinned_knowledge(scope, ref_of):
 def estimate_files(scope, refs, question, previous=(), attached=False, find_scope=True, folders=True):
     """[(ref, entry)] of the project files an estimate is made from: the files the question names; else those in the folder
     it names; else, with `find_scope`, the scope documents (SOW, kick-off, tender...), unless files are attached to the
-    chat. `previous`: entry ids read for the answer this question follows up."""
+    chat. `previous`: entry ids read for the answer this question follows up. An estimate always reads the standard hours."""
     text = re.sub(r'\s+', ' ', question.casefold())
     cited = set(re.findall(r'\bf\d+\b', text))
     readable = [(ref, entry) for ref, entry in refs.items() if entry.name.lower().endswith(READABLE)]
@@ -328,8 +330,10 @@ def estimate_files(scope, refs, question, previous=(), attached=False, find_scop
     if not picked and not attached and find_scope:
         picked = [row for row in fresh if SCOPE_NAMES.search(plain(row[1]))]
     earlier = [row for row in readable if str(row[1].pk) in set(previous)]
+    standard = [row for row in readable if find_scope and STANDARD_HOURS.search(plain(row[1]))
+                and not re.search(r'archive|superseded|template|draft', _rel(scope, row[1].relative_path).casefold())]
     unique = {}  # the same document filed twice is read once
-    for ref, entry in sorted(earlier + picked, key=lambda row: not SCOPE_NAMES.search(plain(row[1]))):
+    for ref, entry in standard + sorted(earlier + picked, key=lambda row: not SCOPE_NAMES.search(plain(row[1]))):
         unique.setdefault(entry.checksum or str(entry.pk), (ref, entry))
     return sorted(list(unique.values())[:ESTIMATE_MAX_FILES], key=lambda row: row[1].relative_path)
 

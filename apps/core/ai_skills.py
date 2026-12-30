@@ -132,6 +132,11 @@ SKILLS = [
             'Hours are different: estimating them with engineering judgement is the job, not inventing data. Say once, clearly, '
             'that unit hours are judgement-based estimates for the discipline lead to confirm, unless the documents or the user '
             'give norms; then use those.',
+            'When a standard hours list is supplied, it decides the unit hours: use its approved hours for each position exactly '
+            'as given and write "Standard hours" with the row reference in Basis. Only rows with approved hours count: never use '
+            'its suggested or past hours as if they were approved. For work it does not cover, estimate and write "Judgement" in '
+            'Basis. Do not scale a standard silently: if this scope needs more or fewer hours, keep the standard and say why it may '
+            'not fit in Notes. After the summary, say how many of the total hours come from the list and how many from judgement.',
             'Read all supplied text before listing. Cover every discipline the user names, each with its own rows, even when the '
             'documents give it little or no scope. For a discipline the documents do not mention or exclude, Base holds only '
             'the interface input and review that the scope really needs; its own studies, assessments, specifications and '

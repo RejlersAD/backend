@@ -123,6 +123,26 @@ class EstimateFromProjectFolderTests(ManagedFilesBase):
         self.assertEqual(self.names(self.ASK, attached=True), [])  # the attached files are the scope
         self.assertEqual(self.names('Now add cost', attached=True, previous=[str(self.note.pk)]), ['Area note.txt'])
 
+    def test_the_standard_hours_list_is_always_read_for_an_estimate(self):
+        self.put('5. Engineering/Rejlers Standard Man-hours - DRAFT.txt', b'not approved yet')
+        self.assertNotIn('Rejlers Standard Man-hours - DRAFT.txt', self.names(self.ASK))
+        hours = self.put('5. Engineering/Rejlers Standard Man-hours.txt', b'Cause and effect chart 70 h').name
+        self.assertEqual(set(self.names(self.ASK)), {'P1_SOW Fire Design.pdf', 'Q-1 KOM.pdf', hours})
+        self.assertEqual(set(self.names(self.ASK + ' Use Area note.txt')), {'Area note.txt', hours})
+        self.assertEqual(self.names(self.ASK, attached=True), [hours])
+        self.assertEqual(self.names('Extract the tags', find_scope=False), [])  # other questions do not need it
+
+    def test_blank_cells_keep_values_under_their_heading(self):
+        import io
+        from openpyxl import Workbook
+        from apps.file_replica.content import extract_sections
+        book = Workbook()
+        for row in (['Ref', 'Sr', 'Eng', 'Des'], [None], ['SH-1', None, 33, None]):
+            book.active.append(row)
+        out = io.BytesIO()
+        book.save(out)
+        self.assertEqual(extract_sections('hours.xlsx', out.getvalue())[0][1], 'Ref | Sr | Eng | Des\nSH-1 |  | 33')
+
     def test_large_files_keep_the_opening_and_say_partial(self):
         from apps.core.ai_project_files import cached_folder_index, estimate_files, estimate_parts, estimate_text
         files = estimate_parts(estimate_files(self.scope, cached_folder_index(self.scope)[1], self.ASK))
