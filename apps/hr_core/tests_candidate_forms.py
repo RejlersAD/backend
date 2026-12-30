@@ -146,6 +146,7 @@ class CandidateFormsTests(TestCase):
                 'contact': {'phone': '+91 1234567890', 'email': 'candidate@example.test'},
                 'emergency': {'name': 'Emergency', 'phone': '+91 2222222222', 'relationship': 'Sibling'},
                 'dependants': [{'name': 'Child', 'relationship': 'Child', 'birthday': '2020-01-01'}],
+                'documents': {f'{kind}_status': 'later' for kind in ('eid', 'passport', 'degree', 'rejlers_cv', 'coc', 'resign', 'marksheet')},
                 'beneficiary': {'candidate_name': 'Test Candidate', 'beneficiary_name': 'Family Member', 'beneficiary_relationship': 'Sibling', 'typed_name': 'Test Candidate', 'date': '2026-10-22', 'accepted': True}}
         saved = self.public.post(self.session_url, {'action': 'submit', 'revision': 0, 'data': data}, format='json')
         self.assertEqual(saved.status_code, 200, saved.data)
@@ -193,6 +194,7 @@ class CandidateFormsTests(TestCase):
         return {'identity': {'first_name': 'Test', 'family_name': 'Candidate', 'birth_date': '1990-01-01', 'nationality': 'Indian'},
                 'contact': {'phone': '+91 1234567890', 'email': email},
                 'emergency': {'name': 'Emergency', 'phone': '+91 2222222222', 'relationship': 'Sibling'},
+                'documents': {f'{kind}_status': 'later' for kind in ('eid', 'passport', 'degree', 'rejlers_cv', 'coc', 'resign', 'marksheet')},
                 'beneficiary': {'candidate_name': 'Test Candidate', 'beneficiary_name': 'Family Member', 'beneficiary_relationship': 'Sibling', 'typed_name': 'Test Candidate', 'date': '2026-10-22', 'accepted': True}}
 
     def test_pre_onboarding_email_is_recorded_like_any_other_field(self):

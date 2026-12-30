@@ -99,6 +99,8 @@ class RecruitmentFormInvitation(TimeStampedModel):
     draft_revision = models.PositiveIntegerField(default=0)
     state = models.CharField(max_length=24, default='draft', choices=[('draft', 'Draft'), ('submitted', 'Submitted'), ('correction_requested', 'Correction requested'), ('verified', 'Verified')])
     correction_note = models.TextField(blank=True, max_length=4000)
+    # HR emailed a link for outstanding documents; it reopens a submitted CV form for documents only.
+    documents_requested = models.BooleanField(default=False)
 
 
 class RecruitmentFormSubmission(TimeStampedModel):
@@ -115,7 +117,11 @@ class RecruitmentFormSubmission(TimeStampedModel):
 
 class RecruitmentFormAttachment(TimeStampedModel):
     invitation = models.ForeignKey(RecruitmentFormInvitation, on_delete=models.PROTECT, related_name='attachments')
-    kind = models.CharField(max_length=10, choices=[('photo', 'Professional photo'), ('cv', 'CV')])
+    kind = models.CharField(max_length=10, choices=[
+        ('photo', 'Professional photo'), ('cv', 'CV'), ('eid', 'Emirates ID'), ('passport', 'Passport'),
+        ('degree', 'Attested degree certificate'), ('rejlers_cv', 'CV in Rejlers AD format'),
+        ('labour', 'Labour card and visa cancellation'), ('coc', 'COC letter from previous insurer'),
+        ('resign', 'Resignation acceptance'), ('marksheet', 'Semester mark sheets')])
     name = models.CharField(max_length=200)
     content_type = models.CharField(max_length=100)
     content = models.BinaryField()

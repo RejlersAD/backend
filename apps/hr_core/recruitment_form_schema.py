@@ -4,8 +4,9 @@ from datetime import date
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
+from .recruitment_documents import DOCUMENTS, MAX_FILES, SECTION, UAE_QUESTION
 
-VERSION = 'rad-2026-10-v3'
+VERSION = 'rad-2026-12-v4'
 DECLARATION = ('Subject to Article 15 of the Federal Law No. 33/2021, the employee should specify in writing the concerned family member/person who would receive the rights in case of death. '
                'I, {candidate_name}, hereby authorize {beneficiary_name}, relationship: {beneficiary_relationship}, to receive my rights in case of my death during my employment at Rejlers International Engineering Solutions - Abu Dhabi.')
 
@@ -16,6 +17,15 @@ def field(key, label, kind='text', required=False):
 
 def section(key, title, fields, repeatable=False):
     return dict(key=key, title=title, fields=fields, repeatable=repeatable)
+
+
+def document_fields(kind):
+    fields = [field(UAE_QUESTION, 'My current or previous employer is based in the UAE', 'checkbox')]
+    for item in DOCUMENTS:
+        choices = ['', 'later', *(['provided'] if kind == 'pre_onboarding' else []), *(['not_applicable'] if item['optional'] else [])]
+        fields += [{**field(f"{item['kind']}_status", item['label'], 'choice'), 'options': choices},
+                   field(f"{item['kind']}_note", f"{item['label']} - note")]
+    return fields
 
 
 CONTACT = [field('name', 'Full name', required=True), field('address', 'Address', 'textarea'), field('phone', 'Contact number', required=True), field('relationship', 'Relationship', required=True)]
@@ -29,6 +39,7 @@ SCHEMAS = {
         section('projects', 'Relevant project experience', [field('period', 'Period'), field('title', 'Title'), field('company', 'Company'), field('projects', 'Projects', 'textarea'), field('responsibilities', 'Key responsibilities', 'textarea')], True),
         section('employment', 'Employment history', [field('period', 'Period'), field('title', 'Title'), field('company', 'Company')], True),
         section('achievements', 'Key achievements and certifications', [field('achievements', 'Key achievements', 'textarea'), field('certifications', 'Certifications (if any)', 'textarea')]),
+        section(SECTION, 'Documents', document_fields('cv')),
         section('acknowledgement', 'Accuracy acknowledgement', [field('name', 'Typed full name', required=True), field('accurate', 'I confirm that the information provided is accurate to the best of my knowledge.', 'checkbox', True)]),
     ],
     'pre_onboarding': [
@@ -40,6 +51,7 @@ SCHEMAS = {
         section('relatives', 'Relatives in UAE - details', CONTACT, True),
         section('emergency', 'Contact person in case of emergency', CONTACT),
         section('dependants', "Employee's dependant(s) details", [field('name', 'Name', required=True), field('relationship', 'Relationship', required=True), field('birthday', 'Birthday', 'date')], True),
+        section(SECTION, 'Documents', document_fields('pre_onboarding')),
         section('beneficiary', 'Beneficiary declaration', [field('candidate_name', 'Candidate full name', required=True), field('beneficiary_name', 'Nominated person', required=True), field('beneficiary_relationship', 'Relationship', required=True), field('typed_name', 'Typed name acknowledgement', required=True), field('date', 'Date', 'date', True), field('accepted', 'I have read and acknowledge the company-template beneficiary declaration.', 'checkbox', True)]),
     ],
 }
@@ -55,14 +67,15 @@ def schema_for(kind):
         for spec in candidate['fields']:
             if spec['key'] in ('email', 'phone'):
                 spec['supplemental'] = True
-    return dict(kind=kind, version=VERSION, sections=sections, declaration=DECLARATION if kind == 'pre_onboarding' else '', signature_note='Typed names record acknowledgement; they are not verified digital signatures.')
+    return dict(kind=kind, version=VERSION, sections=sections, declaration=DECLARATION if kind == 'pre_onboarding' else '', signature_note='Typed names record acknowledgement; they are not verified digital signatures.',
+                documents=[dict(item) for item in DOCUMENTS], max_files=MAX_FILES, documents_required=kind == 'pre_onboarding')
 
 
 def display_sections(kind):
     sections = schema_for(kind)['sections']
     if kind != 'cv':
         return sections
-    output, contact, acknowledgement = [], [], None
+    output, contact, documents, acknowledgement = [], [], None, None
     for item in sections:
         if item['key'] == 'candidate':
             contact = [field for field in item['fields'] if field['key'] in ('email', 'phone')]
@@ -72,9 +85,13 @@ def display_sections(kind):
                 output.append({**item, 'title': title, 'fields': [field for field in item['fields'] if field['key'] == name]})
         elif item['key'] == 'acknowledgement':
             acknowledgement = item
+        elif item['key'] == SECTION:
+            documents = item
         else:
             output.append(item)
     output.append({'key': 'candidate', 'title': 'Application contact details', 'repeatable': False, 'fields': contact})
+    if documents:
+        output.append(documents)
     if acknowledgement:
         output.append(acknowledgement)
     return output
@@ -114,6 +131,7 @@ def validate_form(kind, data, final=False):
                 else:
                     content = content.strip()
                     try:
+                        if category == 'choice' and content not in spec['options']: raise ValueError()
                         if content and category == 'email': validate_email(content)
                         if content and category == 'date':
                             parsed = date.fromisoformat(content)

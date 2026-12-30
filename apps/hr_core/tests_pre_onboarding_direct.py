@@ -27,6 +27,7 @@ class DirectPreOnboardingTests(TestCase):
         return {'identity': {'first_name': 'New', 'family_name': 'Applicant', 'birth_date': '1990-01-01', 'nationality': 'Indian'},
                 'contact': {'email': 'new@example.test', 'phone': '+971 50 123 4567'},
                 'emergency': {'name': 'Emergency', 'phone': '+971 50 123 4568', 'relationship': 'Sibling'},
+                'documents': {f'{kind}_status': 'later' for kind in ('eid', 'passport', 'degree', 'rejlers_cv', 'coc', 'resign', 'marksheet')},
                 'beneficiary': {'candidate_name': 'New Applicant', 'beneficiary_name': 'Family Member', 'beneficiary_relationship': 'Sibling', 'typed_name': 'New Applicant', 'date': '2026-10-22', 'accepted': True}}
 
     def test_blank_direct_form_has_no_position_or_registration_and_drafts_are_isolated(self):

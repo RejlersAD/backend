@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.core.mail import EmailMessage, get_connection
 from django.db import transaction
+from django.db.models import Prefetch
 from django.db.models.functions import Lower
 from django.http import HttpResponse
 from django.utils import timezone
@@ -19,8 +20,9 @@ from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
 from .governance import audit
-from .models import RecruitmentApplicationLink, RecruitmentCandidate, RecruitmentFormInvitation, RecruitmentFormSubmission, RecruitmentOpening
+from .models import RecruitmentApplicationLink, RecruitmentCandidate, RecruitmentFormAttachment, RecruitmentFormInvitation, RecruitmentFormSubmission, RecruitmentOpening
 from .recruitment import RecruitmentHRPermission
+from .recruitment_documents import SECTION as DOCUMENTS_SECTION, document_rows, outstanding, require_answers
 from .recruitment_form_schema import DECLARATION, VERSION, schema_for, validate_form, display_sections
 
 logger = logging.getLogger(__name__)
@@ -54,12 +56,19 @@ def require_active(invitation):
         raise PermissionDenied('This position is closed. Please contact HR.')
     if invitation.application_link_id:
         parent = RecruitmentApplicationLink.objects.select_for_update().get(pk=invitation.application_link_id)
-        if parent.revoked_at or parent.expires_at <= timezone.now():
+        # HR can renew one submitted candidate's private link for documents after the shared link has run out.
+        renewed = invitation.state != 'draft' and invitation.expires_at > parent.expires_at
+        if parent.revoked_at or (parent.expires_at <= timezone.now() and not renewed):
             raise PermissionDenied('This application link has expired or was revoked. Please contact HR.')
         if invitation.kind == 'cv' and invitation.state not in ('submitted', 'verified') and RecruitmentFormSubmission.objects.filter(invitation__application_link=parent).exists():
             raise ClosedCVLink()
     if invitation.kind == 'pre_onboarding' and not invitation.application_link_id and (not invitation.candidate_id or invitation.candidate.interview_outcome != 'suitable'):
         raise PermissionDenied('Pre-onboarding is not currently available. Please contact HR.')
+
+
+def documents_only(invitation):
+    """A submitted CV form stays closed, except for documents HR has asked for by email."""
+    return invitation.kind == 'cv' and invitation.documents_requested and invitation.state in ('submitted', 'verified')
 
 
 def summary(invitation):
@@ -71,6 +80,11 @@ def summary(invitation):
                 correction_note=invitation.correction_note, draft_revision=invitation.draft_revision,
                 application_link=invitation.application_link_id,
                 versions=list(invitation.submissions.order_by('-version').values('id', 'version', 'created_at')))
+
+
+def light_attachments():
+    """File details without loading the files themselves."""
+    return Prefetch('attachments', queryset=RecruitmentFormAttachment.objects.defer('content').order_by('created_at', 'pk'))
 
 
 def event(request, invitation, label):
@@ -153,7 +167,8 @@ class PreOnboardingQueueView(HRFormsView):
             state__in=('submitted', 'correction_requested', 'verified'), candidate__isnull=False,
             candidate__employee__isnull=True,
         ).exclude(candidate__status__in=(*HIRED, *ENDED, 'Offer Declined', 'Rejected')).select_related('candidate').prefetch_related(
-            'submissions', 'candidate__form_invitations').order_by('-updated_at', '-pk')
+            Prefetch('submissions', queryset=RecruitmentFormSubmission.objects.prefetch_related(light_attachments())),
+            'candidate__form_invitations').order_by('-updated_at', '-pk')
         for invitation in submitted:
             candidate = invitation.candidate
             if candidate.pk in seen:
@@ -164,7 +179,9 @@ class PreOnboardingQueueView(HRFormsView):
                          'submitted_at': latest.created_at if latest else invitation.updated_at,
                          'candidate': candidate.pk, 'reference': f'CAN-{candidate.pk:04d}', 'name': candidate.name,
                          'email': candidate.email, 'position': candidate.position, 'department': candidate.department,
-                         'can_convert': not conversion_block(candidate)})
+                         'can_convert': not conversion_block(candidate),
+                         'documents_pending': [row['label'] for row in outstanding(
+                             document_rows(latest.data, latest.attachments.all()))] if latest else []})
         # A shared link never merges into an existing record, so tell HR when the person may already be registered.
         wanted, others = {row['email'].casefold() for row in rows if row['email']}, {}
         if wanted:
@@ -222,12 +239,13 @@ class RecruitmentInvitationCommandView(HRFormsView):
         return Response(summary(invitation))
 
 
-def send_correction_link(request, invitation):
+def send_correction_link(request, invitation, documents=None):
     """Give the candidate a way back to their own form.
 
     Only a hash of the private link is stored, and a candidate who applied through a shared link
     may no longer have theirs. A new private link replaces the old one and is emailed to the
     address on the form; HR also receives it, to share another way if the email fails.
+    With ``documents`` the form stays submitted and the email lists what is still to come.
     """
     token = secrets.token_urlsafe(32)
     link = invitation_link(token)
@@ -236,15 +254,20 @@ def send_correction_link(request, invitation):
     if not invitation.recipient:
         return {'correction_link': link, 'correction_email': 'no_email'}
     name = invitation.candidate.name if invitation.candidate_id else 'candidate'
+    if documents:
+        subject = 'Rejlers - documents still needed'
+        intro = 'HR still needs these documents from you:\n\n' + '\n'.join(f'- {label}' for label in documents)
+    else:
+        subject = f'Rejlers - please update your {invitation.get_kind_display()}'
+        intro = f'HR asked you to correct your {invitation.get_kind_display()}:\n\n{invitation.correction_note}'
     try:
-        send_email(invitation.recipient, f'Rejlers - please update your {invitation.get_kind_display()}',
-                   f'Hello {name},\n\nHR asked you to correct your {invitation.get_kind_display()}:\n\n'
-                   f'{invitation.correction_note}\n\nOpen your form here:\n{link}\n\n'
+        send_email(invitation.recipient, subject,
+                   f'Hello {name},\n\n{intro}\n\nOpen your form here:\n{link}\n\n'
                    f'The link expires on {invitation.expires_at:%d %B %Y}. Please keep it private.\n\nRejlers HR')
     except Exception:
         logger.warning('Correction link email failed for form invitation %s', invitation.pk)
         return {'correction_link': link, 'correction_email': 'failed'}
-    event(request, invitation, 'Correction link emailed to candidate')
+    event(request, invitation, 'Document request emailed to candidate' if documents else 'Correction link emailed to candidate')
     return {'correction_link': link, 'correction_email': 'sent'}
 
 
@@ -265,9 +288,10 @@ class RecruitmentFormReviewView(HRFormsView):
             raise NotFound()
         from .recruitment_cv import attachment_summary
         submissions = []
-        for item in invitation.submissions.order_by('-version').prefetch_related('attachments'):
+        for item in invitation.submissions.order_by('-version').prefetch_related(light_attachments()):
             submissions.append({key: getattr(item, key) for key in ('id', 'version', 'data', 'declaration_text', 'schema_version', 'created_at')})
             submissions[-1]['attachments'] = [attachment_summary(file) for file in item.attachments.all()]
+            submissions[-1]['documents'] = document_rows(item.data, item.attachments.all())
         return Response({**summary(invitation), 'schema': schema_for(invitation.kind), 'submissions': submissions,
                          'interview_outcome': invitation.candidate.interview_outcome if invitation.candidate_id else ''})
 
@@ -281,6 +305,8 @@ class RecruitmentFormReviewView(HRFormsView):
         if not latest or request.data.get('version') != latest.version or invitation.state not in ('submitted', 'verified'):
             return Response({'detail': 'The submission changed. Reload before reviewing.'}, status=409)
         action = request.data.get('action')
+        if action == 'documents':
+            return Response(self.request_documents(request, invitation, latest))
         if action == 'verify':
             if invitation.opening_id and not invitation.opening.is_open:
                 raise ValidationError({'detail': 'This position is closed, so the form cannot be verified. Reopen the position first.'})
@@ -295,13 +321,26 @@ class RecruitmentFormReviewView(HRFormsView):
             invitation.state = 'correction_requested'
             invitation.correction_note = note.strip()
         else:
-            raise ValidationError({'action': 'Choose verify or correction.'})
+            raise ValidationError({'action': 'Choose verify, correction or documents.'})
         invitation.save(update_fields=['state', 'correction_note', 'updated_at'])
         event(request, invitation, 'Form verified by HR' if action == 'verify' else 'Form correction requested by HR')
         # A submitted CV link stays closed (HR sends a new CV link); a pre-onboarding form reopens.
         if action == 'correction' and invitation.kind == 'pre_onboarding':
             return Response({**summary(invitation), **send_correction_link(request, invitation)})
         return Response(summary(invitation))
+
+    def request_documents(self, request, invitation, latest):
+        """Email a fresh three-day link for the documents that are still outstanding."""
+        attachments = latest.attachments.defer('content')
+        pending = [row['label'] for row in outstanding(document_rows(latest.data, attachments))]
+        if not pending:
+            raise ValidationError({'detail': 'No documents are outstanding on this form.'})
+        invitation.expires_at = timezone.now() + timedelta(days=3)
+        invitation.documents_requested = True
+        # Never email a link that the access rules would refuse.
+        require_active(invitation)
+        invitation.save(update_fields=['expires_at', 'documents_requested', 'updated_at'])
+        return {**summary(invitation), **send_correction_link(request, invitation, pending)}
 
 
 class RecruitmentFormExportView(HRFormsView):
@@ -324,6 +363,12 @@ class RecruitmentFormExportView(HRFormsView):
         document.add_paragraph(f'Candidate: {invitation.candidate.name}\nPosition: {invitation.opening.title if invitation.opening_id else "General application"}\nVersion: {version}\nSubmitted: {submission.created_at.isoformat()}')
         for section in display_sections(invitation.kind):
             document.add_heading(section['title'], 2)
+            if section['key'] == DOCUMENTS_SECTION:
+                labels = {'received': 'Received', 'later': 'To be sent later', 'provided': 'Sent with the CV, according to the candidate', 'not_applicable': 'Not applicable', 'missing': 'Not received'}
+                for row in document_rows(submission.data, submission.attachments.defer('content')):
+                    detail = ', '.join(file['name'] for file in row['files']) or row['note']
+                    document.add_paragraph(f"{row['label']}: {labels[row['status']]}{f' ({detail})' if detail else ''}")
+                continue
             value = submission.data.get(section['key'], [] if section['repeatable'] else {})
             for index, row in enumerate(value if section['repeatable'] else [value]):
                 if section['repeatable']: document.add_paragraph(f'Entry {index + 1}', style='Heading 3')
@@ -381,7 +426,7 @@ class CandidateFormAccessView(PublicFormView):
         except RecruitmentFormInvitation.DoesNotExist:
             raise PermissionDenied('Invalid invitation. Please contact HR.')
         require_active(invitation)
-        if invitation.kind == 'cv' and invitation.submissions.exists():
+        if invitation.kind == 'cv' and invitation.submissions.exists() and not documents_only(invitation):
             return Response({'closed': True, 'kind': 'cv', 'state': 'submitted'})
         # The private link is the only key: no emailed code (HR decision, December 2026).
         session = secrets.token_urlsafe(32)
@@ -401,7 +446,7 @@ def session_invitation(request):
     except RecruitmentFormInvitation.DoesNotExist:
         raise PermissionDenied('Your form session has expired. Reopen your invitation link.')
     require_active(invitation)
-    if request.method != 'GET' and invitation.kind == 'cv' and invitation.submissions.exists():
+    if request.method != 'GET' and invitation.kind == 'cv' and invitation.submissions.exists() and not documents_only(invitation):
         raise ClosedCVLink()
     return invitation
 
@@ -416,9 +461,16 @@ class CandidateFormSessionView(PublicFormView):
     @transaction.atomic
     def get(self, request):
         invitation = session_invitation(request)
+        from .recruitment_cv import DOCUMENT_KINDS, latest_attachments, attachment_summary
+        if documents_only(invitation):
+            # Only the documents: the submitted CV details are never sent back to the browser.
+            answers = invitation.submissions.order_by('-version').first().data.get(DOCUMENTS_SECTION)
+            return Response({'title': 'Documents for HR', 'kind': 'cv', 'documents_only': True, 'state': invitation.state,
+                'expires_at': invitation.expires_at, 'schema': schema_for('cv'), 'data': {DOCUMENTS_SECTION: answers} if answers else {},
+                'attachments': [{**attachment_summary(item), 'with_hr': True} for item in latest_attachments(invitation) if item.kind in DOCUMENT_KINDS]})
         if invitation.kind == 'cv' and invitation.submissions.exists():
             return Response({'closed': True, 'kind': 'cv', 'state': 'submitted'})
-        from .recruitment_cv import latest_attachments, attachment_summary
+        with_hr = set(invitation.attachments.filter(recruitmentformsubmission__isnull=False).values_list('pk', flat=True))
         draft = dict(invitation.draft)
         if not draft and invitation.candidate_id:
             draft = {'candidate': {'name': invitation.candidate.name, 'email': invitation.recipient, 'phone': invitation.candidate.mobile}} if invitation.kind == 'cv' else {'contact': {'email': invitation.recipient, 'phone': invitation.candidate.mobile}, 'identity': {'nationality': invitation.candidate.nationality}, 'beneficiary': {'candidate_name': invitation.candidate.name, 'date': timezone.localdate().isoformat()}}
@@ -430,7 +482,8 @@ class CandidateFormSessionView(PublicFormView):
             'expires_at': invitation.expires_at, 'location': invitation.opening.location if invitation.opening_id else '', 'public_application': bool(invitation.application_link_id),
             'department': invitation.opening.department if invitation.opening_id else '', 'schema': schema_for(invitation.kind), 'data': draft,
             'revision': invitation.draft_revision, 'state': invitation.state, 'correction_note': invitation.correction_note,
-            'version': invitation.submissions.count(), 'attachments': [attachment_summary(item) for item in latest_attachments(invitation)]})
+            'version': invitation.submissions.count(),
+            'attachments': [{**attachment_summary(item), 'with_hr': item.pk in with_hr} for item in latest_attachments(invitation)]})
 
     @transaction.atomic
     def post(self, request):
@@ -447,6 +500,8 @@ class CandidateFormSessionView(PublicFormView):
         attachments = latest_attachments(invitation)
         if action == 'submit' and invitation.kind == 'cv' and not any(item.kind == 'photo' for item in attachments):
             raise ValidationError({'detail': 'Upload your professional photo before submitting your CV.'})
+        if action == 'submit' and invitation.kind == 'pre_onboarding':
+            require_answers(data, attachments)
         if action == 'submit' and invitation.application_link_id and not invitation.candidate_id:
             if invitation.kind == 'cv':
                 identity = data['candidate']
