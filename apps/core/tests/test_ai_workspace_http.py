@@ -430,7 +430,7 @@ class AIWorkspaceHTTPTests(TestCase):
         self.assertEqual(model.call_args.kwargs['context']['max_output_tokens'], 160)
         self.assertIn('Source Evidence and Interpretation', model.call_args.kwargs['context']['notes'])
 
-    def test_pdf_without_extractable_text_reports_upload_error(self):
+    def test_scanned_pdf_is_accepted_and_a_broken_one_is_not(self):
         document = pymupdf.open()
         document.new_page()
         payload = document.tobytes()
@@ -438,8 +438,12 @@ class AIWorkspaceHTTPTests(TestCase):
         owner = self.client_for(self.owner)
         base = '/api/v1/ai-workspaces/general/conversations/'
         conversation_id = owner.post(base, {}, format='json').data['id']
-        response = owner.post(f'{base}{conversation_id}/attachments/', {
-            'file': SimpleUploadedFile('scanned.pdf', payload, content_type='application/pdf')}, format='multipart')
+        def upload():
+            return owner.post(f'{base}{conversation_id}/attachments/', {
+                'file': SimpleUploadedFile('scanned.pdf', payload, content_type='application/pdf')}, format='multipart')
+        self.assertEqual(upload().status_code, 201)  # Claude reads the page itself
+        with self.settings(RADAI_CLAUDE_VISUAL_FILES=False):
+            response = upload()
         self.assertEqual(response.status_code, 400)
         self.assertIn('No extractable text', str(response.data))
         broken = owner.post(f'{base}{conversation_id}/attachments/', {
@@ -447,7 +451,7 @@ class AIWorkspaceHTTPTests(TestCase):
             format='multipart')
         self.assertEqual(broken.status_code, 400)
         self.assertIn('could not be parsed', str(broken.data))
-        self.assertFalse(AIWorkspaceAttachment.objects.exists())
+        self.assertEqual(AIWorkspaceAttachment.objects.count(), 1)  # only the accepted scan
 
     def test_docker_host_is_allowed_only_for_local_development(self):
         provider = AIProvider.objects.get(pk='ollama')

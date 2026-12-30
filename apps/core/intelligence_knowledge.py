@@ -10,11 +10,11 @@ from pathlib import Path
 from rest_framework.exceptions import ValidationError
 
 
-MAX_BYTES = 12 * 1024 * 1024
-MAX_PAGES = 100          # PDF pages, Excel sheets or slides read from one file
+MAX_BYTES = 32 * 1024 * 1024  # the size Claude itself accepts for one file
+MAX_PAGES = 1000         # PDF pages, Excel sheets or slides read from one file
 MAX_PAGE_CHARS = 4000    # one extracted part; longer text is split into several parts, not cut off
-MAX_PARTS = 200          # parts kept per file (about 800,000 characters)
-MAX_SHEET_ROWS = 5000
+MAX_PARTS = 2000         # parts kept per file (about 8 million characters)
+MAX_SHEET_ROWS = 50000
 OFFICE = ('.docx', '.xlsx', '.xlsm', '.pptx')  # zip-based Office files
 ALLOWED = {'.pdf', '.csv', '.txt', *OFFICE}
 # Formats people still try, with what to do instead.
@@ -150,7 +150,7 @@ def extract_pages(file_field, filename):
     with file_field.open('rb') as stream:
         raw = stream.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
-        raise ValidationError({'file': 'Knowledge file exceeds the 12 MB processing limit.'})
+        raise ValidationError({'file': 'Knowledge file exceeds the 32 MB processing limit.'})
     digest = hashlib.sha256(raw).hexdigest()
     pages = []
     truncated = False

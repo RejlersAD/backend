@@ -54,7 +54,7 @@ class AIWorkspaceProjectDocumentImportView(APIView):
         filename, content, content_type, _provenance = ai_connectors.fetch(request.user, 'project_documents', source.pk)
         name = Path(filename).name
         if Path(name).suffix.lower() not in ALLOWED or not content or len(content) > MAX_BYTES:
-            raise ValidationError({'document_id': 'Only PDF, DOCX, XLSX, CSV or TXT files up to 12 MB can be added.'})
+            raise ValidationError({'document_id': 'Only PDF, DOCX, XLSX, CSV or TXT files up to 32 MB can be added.'})
         doc = None
         try:
             with transaction.atomic():

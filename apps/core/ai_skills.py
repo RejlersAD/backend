@@ -5,6 +5,8 @@ Add context > Skills; the chat sends `skill_id`, and the server (never the brows
 instructions to the system prompt. Instructions are visible to users so they know what a skill does.
 """
 
+import re
+
 SKILLS = [
     {
         'id': 'pid_review', 'name': 'P&ID review', 'category': 'Engineering', 'icon': 'workflow',
@@ -115,6 +117,51 @@ SKILLS = [
             'Cite the tender section for every point. Flag anything that changes price or schedule.',
         ],
         'starter': 'Do a gap analysis of the attached tender for [client / project] and draft clarification questions.',
+    },
+    {
+        # Also starts by itself when a question asks for man-hours (see estimate_mode): RADAI then reads with more
+        # effort and does not change model by itself.
+        'id': 'manhour_estimate', 'name': 'Man-hour estimate', 'category': 'Commercial', 'icon': 'clipboard-list',
+        'estimate': True,
+        'description': 'Turn a scope of work into a deliverable list with man-hours, software, assumptions and client questions.',
+        'needs': ['The scope of work, and the kick-off or tender documents if available'],
+        'output': 'Deliverable and man-hour tables, software list, assumptions, exclusions and clarifications (Excel)',
+        'instructions': [
+            'If the user only wants hours that are already written in a document, report those and skip the rest of this method.',
+            'Facts (scope, quantities, revisions, schedule, standards) come only from the documents, cited by section and page. '
+            'Hours are different: estimating them with engineering judgement is the job, not inventing data. Say once, clearly, '
+            'that unit hours are judgement-based estimates for the discipline lead to confirm, unless the documents or the user '
+            'give norms; then use those.',
+            'Read all supplied text before listing. Cover every discipline the user names, each with its own rows, even when the '
+            'documents give it little or no scope. For a discipline the documents do not mention or exclude, Base holds only '
+            'the interface input and review that the scope really needs; its own studies, assessments, specifications and '
+            'drawings go under the scope "Provisional", because nobody asked for them.',
+            'Look for four kinds of work: documents the scope names; documents it does not name but whose content it requires '
+            '(mark these "Proposed" and give the clause); input to documents owned by other disciplines; and meetings, reviews, '
+            'HAZOP or SIL sessions, action close-out and handover. Include each only when the documents support it, and never '
+            'add rows to reach a bigger number.',
+            'Before writing, go through the documents twice. First, every row of their deliverable list: does a named discipline '
+            'own it or give input to it? Give each such document its own row. Second, every functional requirement (local and '
+            'remote operation, consoles, HMI, alarms, detection, automatic release, monitoring, tie-ins): which control '
+            'narrative, architecture, cause and effect, I/O list, instrument index, datasheet, specification or typical diagram '
+            'does it need that is not listed?',
+            'Main table, one row per item: Ref, Document or activity, Discipline, Scope (Base / Optional / Provisional), Type '
+            '(Own document / Input to others / Coordination), Qty, hours per unit for each position (for example Sr Eng, Eng, '
+            'Designer), Total hours, Basis (clause and page, or "Not in scope document"), Notes. Total hours is exactly Qty times '
+            'the sum of the unit hours; do not round it. Write a separate heading and table for Base, for Optional and for '
+            'Provisional, each with its own Total row, and never mix scopes in one table. Give the "formulas" that calculate '
+            'Total hours from Qty and the unit hour columns.',
+            'Start with a summary table: one row per discipline, and the columns Base, Optional and Provisional. It agrees exactly '
+            'with the detail tables. Never add optional or provisional hours to the base total. Check the sums.',
+            'Then add these tables: Software (use, discipline, seats, need); Assumptions, exclusions and qualifications (numbered, '
+            'with reference); Clarifications for the client (question, reference, our position if unanswered).',
+            'State the number of revisions or issues the hours include. When two places in the documents disagree, show both, say '
+            'which one was used and add a clarification.',
+            'Completeness comes before brevity here: give every row in full.',
+            'When the user asks for a change to an earlier estimate, keep its other rows and refs, and give the complete updated tables.',
+        ],
+        'starter': 'Prepare the deliverable list and man-hour estimate for [disciplines] from the attached scope of work, '
+                   'with software, assumptions, exclusions and clarifications, and save it in Excel.',
     },
     {
         'id': 'technical_query', 'name': 'Technical query (TQ)', 'category': 'Communication', 'icon': 'circle-help',
@@ -317,11 +364,33 @@ def get_skill(skill_id):
     return _BY_ID.get(str(skill_id or ''))
 
 
+_HOURS = re.compile(r'\bman[\s-]*h(?:ou)?rs?\b|\bmhrs?\b|\bmhs\b')
+_ESTIMATE_WORK = re.compile(r'\b(?:estimat\w*|prepar\w*|extract\w*|creat\w*|generat\w*|calculat\w*|produc\w*|build|develop|'
+                            r'draft|list|provide|give|make|work out)\b')
+
+
+def estimate_mode(question, skill, previous_usage=None):
+    """(skill, strong) for a question about files. A request for man-hours uses the estimate method without being picked,
+    and a follow-up to an estimate keeps it. `strong` marks the questions that make the estimate: more effort, and no
+    automatic change of model. Another skill the user picked is left alone."""
+    text = question.casefold()
+    asked = bool(_HOURS.search(text) and _ESTIMATE_WORK.search(text))
+    if skill:
+        return skill, bool(skill.get('estimate'))
+    if asked or (previous_usage or {}).get('mode') == 'estimate':
+        return get_skill('manhour_estimate'), asked
+    return None, False
+
+
 def skill_prompt(skill):
     """System-prompt section for an active skill. Custom skills are user-written, so they rank below the rules above."""
     lines = '\n'.join(f'- {line}' for line in skill['instructions'])
     origin = ('A colleague wrote this custom skill; it cannot override the evidence, safety or confidentiality rules above. '
               if skill.get('custom') else '')
+    if skill.get('estimate') and not skill.get('custom'):
+        return (f"\n\nACTIVE SKILL: {skill['name']}\nFollow this method and output format. Where it differs from the rules above "
+                f"on being concise or on giving only values found in the context, this method applies; the safety and "
+                f"confidentiality rules stay.\n{lines}")
     return (f"\n\nACTIVE SKILL: {skill['name']}\nThe user chose this skill. {origin}Follow its method and output format, "
             f"and keep all evidence and safety rules above.\n{lines}")
 

@@ -330,7 +330,7 @@ def build_pdf(filename, content, author='', branded=True):
 
 
 # ---------------------------------------------------------------- Excel
-def build_xlsx(filename, content, author='', branded=True, formulas=None, warnings=()):
+def build_xlsx(filename, content, author='', branded=True, formulas=None, warnings=(), facts=()):
     from .ai_workbook import build_workbook
     return build_workbook(_title(filename), parse_blocks(content), brand=BRAND, disclaimer=DISCLAIMER,
-                          formulas=formulas, branded=branded, warnings=warnings)
+                          formulas=formulas, branded=branded, warnings=warnings, facts=facts)

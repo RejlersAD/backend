@@ -56,7 +56,7 @@ def _project_document_file(user, item_id):
     if Path(name).suffix.lower() not in ALLOWED:
         raise ValidationError({'item_id': 'RADAI can read PDF, Word, Excel, CSV and text documents only.'})
     if (doc.size_bytes or 0) > MAX_BYTES:
-        raise ValidationError({'item_id': 'This document is larger than 12 MB.'})
+        raise ValidationError({'item_id': 'This document is larger than 32 MB.'})
     with doc.file.open('rb') as handle:
         content = handle.read(MAX_BYTES + 1)
     return name, content, doc.content_type or '', {'project_document_id': str(doc.pk), 'project_id': str(doc.project_id)}

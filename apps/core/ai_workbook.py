@@ -103,7 +103,7 @@ def _sheet_name(title, used):
     return name
 
 
-def build_workbook(title, blocks, *, brand, disclaimer, formulas=None, branded=True, warnings=()):
+def build_workbook(title, blocks, *, brand, disclaimer, formulas=None, branded=True, warnings=(), facts=()):
     """xlsx bytes from the blocks of ai_design.parse_blocks."""
     import xlsxwriter
     from xlsxwriter.utility import xl_col_to_name, xl_rowcol_to_cell
@@ -242,7 +242,9 @@ def build_workbook(title, blocks, *, brand, disclaimer, formulas=None, branded=T
     if highlighted:
         notes.insert(0, ('warning', f'{highlighted} highlighted value{"s do" if highlighted > 1 else " does"} not match the '
                                     'calculation. Open the comment on each yellow cell.'))
-    if not sheets or text_only or highlighted or warnings:
+    if facts:
+        notes += [('heading', 'How this file was made'), *(('bullet', fact) for fact in facts)]
+    if not sheets or text_only or highlighted or warnings or facts:
         sheet = begin('Notes' if sheets else 'Content')
         sheet.set_column(0, 0, 110)
         looks = {'heading': dict(bold=True, font_size=11), 'muted': dict(italic=True, font_color='#' + brand['muted']),

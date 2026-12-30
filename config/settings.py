@@ -1836,6 +1836,18 @@ FILE_REPLICA_MEMBER_ACCESS = config('FILE_REPLICA_MEMBER_ACCESS', default='contr
 FILE_REPLICA_AUTO_SETUP = config('FILE_REPLICA_AUTO_SETUP', default=True, cast=bool)
 # RADAI Intelligence chat: skip a provider for a while after it reports no credit or a rate limit.
 RADAI_PROVIDER_COOLDOWN = config('RADAI_PROVIDER_COOLDOWN', default=True, cast=bool)
+# Characters of Word, Excel and text files given whole to Claude with one question. Larger sets are reduced to the best
+# matching parts. Older 200K-token Claude models get at most 300,000.
+RADAI_CLAUDE_ATTACHED_CHARS = config('RADAI_CLAUDE_ATTACHED_CHARS', default=1600000, cast=int)
+# Claude sees the original PDFs and images (text, symbols, drawings, scans). Room for them in one question: tokens (USD 4 per
+# million on Opus 5.5) and bytes. Claude reads about 1 million tokens, 600 PDF pages and 128 MB in one request.
+RADAI_CLAUDE_VISUAL_FILES = config('RADAI_CLAUDE_VISUAL_FILES', default=True, cast=bool)
+RADAI_CLAUDE_FILE_TOKENS = config('RADAI_CLAUDE_FILE_TOKENS', default=880000, cast=int)
+RADAI_CLAUDE_FILE_BYTES = config('RADAI_CLAUDE_FILE_BYTES', default=80 * 1024 * 1024, cast=int)
+# General chat uses this model, instead of its low-cost default model, for man-hour estimates and (RADAI_FILES_USE_CLAUDE)
+# for every question about attached files.
+RADAI_ESTIMATE_MODEL = config('RADAI_ESTIMATE_MODEL', default='claude-opus-5-5')
+RADAI_FILES_USE_CLAUDE = config('RADAI_FILES_USE_CLAUDE', default=True, cast=bool)
 # Gemini models tried last when the configured Gemini chat model cannot answer (comma-separated).
 RADAI_GEMINI_BACKUP_CHAT_MODELS = [m.strip() for m in config('RADAI_GEMINI_BACKUP_CHAT_MODELS', default='gemini-3-flash-preview').split(',') if m.strip()]
 # AI budgets per enterprise project (apps.ai_budget).

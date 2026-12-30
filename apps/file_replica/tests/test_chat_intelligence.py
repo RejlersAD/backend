@@ -85,6 +85,118 @@ class ProjectRetrievalTests(ManagedFilesBase):
         self.assertEqual(first['cache_prefix'], second['cache_prefix'])  # identical across questions: cacheable
 
 
+@override_settings(FILE_REPLICA_JOBS_INLINE=True)
+class EstimateFromProjectFolderTests(ManagedFilesBase):
+    """A man-hour estimate in a project chat is given the scope documents whole, not a few passages."""
+    ASK = 'Estimate the Deliverable list with manhrs for Instrumentation and Telecom. Prepare Excel sheet.'
+    PROPOSAL = '5. Engineering/5.5 Instrumentation & Control/Proposal'
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.project = self.make_project(code='5900760', name='Estimate')
+        self.scope = managed.project_scope(self.project)
+        from apps.core.ai_workspace_models import AIWorkspace, AIWorkspaceConversation
+        self.workspace = AIWorkspace.objects.create(name='AI', owner=self.owner, enterprise_project=self.project)
+        self.row = AIWorkspaceConversation.objects.create(workspace=self.workspace, owner=self.owner, title='Chat')
+        long_page = [f'Clause 8.{n} the contractor shall issue document {n}' for n in range(40)]
+        self.sow = self.put(f'{self.PROPOSAL}/P1_SOW Fire Design.pdf', pdf(*[[f'Page {n} marker-{n}'] + long_page for n in range(1, 9)]))
+        kom = pdf(['Kick-off minutes', 'Telecom engineering is not applicable'])
+        self.kom = self.put(f'{self.PROPOSAL}/Q-1 KOM.pdf', kom)
+        self.put('1. Contract & Commercial/Q-1 KOM.pdf', kom)
+        self.old = self.put(f'{self.PROPOSAL}/Manhour Estimate SOW Rev A.txt', b'old estimate 999 hours')
+        self.note = self.put('4. Client Input Data/Area note.txt', b'Telecom deliverable list for area 5')
+
+    def put(self, path, data):
+        return managed.put_file(self.scope, f'{self.scope.relative_path}/{path}', data)[0]
+
+    def names(self, question, **options):
+        from apps.core.ai_project_files import cached_folder_index, estimate_files
+        return [entry.name for _ref, entry in estimate_files(self.scope, cached_folder_index(self.scope)[1], question, **options)]
+
+    def test_files_are_chosen_by_name_folder_or_scope(self):
+        both = {'P1_SOW Fire Design.pdf', 'Q-1 KOM.pdf'}
+        self.assertEqual((set(self.names(self.ASK)), len(self.names(self.ASK))), (both, 2))  # the copy is read once
+        self.assertEqual(set(self.names(self.ASK + ' Check the proposal folder as source files.')), both)
+        self.assertEqual(self.names(self.ASK + ' Use Area note.txt'), ['Area note.txt'])
+        self.assertEqual(self.names(self.ASK + ' Start from Manhour Estimate SOW Rev A.txt'), [self.old.name])
+        self.assertEqual(self.names(self.ASK, attached=True), [])  # the attached files are the scope
+        self.assertEqual(self.names('Now add cost', attached=True, previous=[str(self.note.pk)]), ['Area note.txt'])
+
+    def test_large_files_keep_the_opening_and_say_partial(self):
+        from apps.core.ai_project_files import cached_folder_index, estimate_files, estimate_parts, estimate_text
+        files = estimate_parts(estimate_files(self.scope, cached_folder_index(self.scope)[1], self.ASK))
+        text, sources, read, total = estimate_text(self.scope, files, self.ASK, 9000)
+        self.assertLessEqual(len(text), 9000)
+        self.assertTrue(0 < read < total == 9)
+        self.assertIn('marker-1', text)
+        self.assertIn('not applicable', text)
+        self.assertTrue(sources[0]['coverage']['partial'])
+        whole = estimate_text(self.scope, files, self.ASK, 400000)[0]
+        self.assertEqual(whole.count('issue document 17\n'), 8)  # overlapping passages are joined without repeats
+
+    def ask(self, question, provider='anthropic', model='claude-opus-5-5'):
+        from uuid import uuid4
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        from rest_framework.decorators import api_view
+        from apps.core import ai_workspace_views as views
+        reply = {'answer': 'ok', 'provider': provider, 'model': model, 'token_usage': {}, 'stopped': ''}
+        rows = [{'provider': provider, 'model_id': model, 'label': 'Model'}]
+        request = APIRequestFactory().post('/', {'question': question, 'request_id': str(uuid4()), 'provider': provider,
+                                                 'model': model}, format='json')
+        force_authenticate(request, user=self.owner)
+        view = api_view(['POST'])(lambda inner: views.send_conversation(inner, self.row, self.workspace))
+        with patch.object(views, 'conversation_models', return_value=(rows, rows, False)), \
+                patch.object(views, 'resolve_provider_credential', return_value=('synthetic', {})), \
+                patch.object(views, 'get_provider_configuration', return_value={'ready': True}), \
+                patch('apps.pid_checker_v2.services.radai_chat.answer_question', return_value=reply) as call:
+            response = view(request)
+        self.assertEqual(response.status_code, 200, response.data)
+        return call.call_args.kwargs, response.data['conversation']['messages'][-1]
+
+    def test_chat_gets_whole_scope_documents(self):
+        seen, message = self.ask(self.ASK)  # the original PDFs, each once
+        self.assertEqual(sorted(block['title'].split(' [')[0] for block in seen['document_blocks']), ['P1_SOW Fire Design.pdf', 'Q-1 KOM.pdf'])
+        self.assertEqual((seen['documents'], seen['cache_documents']), ('', True))
+        read = [row for row in message['sources'] if row.get('estimate')]
+        self.assertEqual({(row['location'], row['viewed']) for row in read}, {('whole file', 8), ('whole file', 1)})
+        self.assertEqual(self.ask('Now remove telecom')[0]['document_blocks'], seen['document_blocks'])
+        self.row.messages.all().delete()
+        with self.settings(RADAI_CLAUDE_VISUAL_FILES=False):
+            self.check_text_only()
+
+    def check_text_only(self):
+        sent, message = self.ask(self.ASK)
+        for page in range(1, 9):
+            self.assertIn(f'marker-{page}', sent['documents'])
+        self.assertIn('Telecom engineering is not applicable', sent['documents'])
+        self.assertNotIn('999 hours', sent['documents'])
+        self.assertTrue(sent['cache_documents'])
+        self.assertIn('supplied in full', sent['context']['notes'])
+        self.assertNotIn('marker-', sent['context']['summary'])  # not repeated as passages
+        read = [row for row in message['sources'] if row.get('estimate')]
+        self.assertEqual({row['location'] for row in read}, {'whole file'})
+        self.assertEqual(read[0]['coverage'], {'selected_pages': 9, 'total_pages': 9, 'partial': False})
+        again, _ = self.ask('Now remove telecom')  # a follow-up has the same files, so the provider can reuse them
+        self.assertEqual(again['documents'], sent['documents'])
+
+    def test_other_models_get_the_same_files_in_the_context(self):
+        sent, _ = self.ask(self.ASK, 'gemini', 'gemini-3.8-flash')
+        self.assertEqual(sent['documents'], '')
+        self.assertIn('marker-8', sent['context']['document_excerpt'])
+        self.assertGreater(sent['document_chars'], len(sent['context']['document_excerpt']))
+
+    def test_ordinary_questions_and_missing_scope(self):
+        sent, message = self.ask('Who attended the kick-off?')
+        self.assertEqual(sent['documents'], '')
+        self.assertFalse([row for row in message['sources'] if row.get('estimate')])
+        for entry in managed.ReplicaEntry.objects.filter(scope=self.scope, name__regex='SOW|KOM'):
+            managed.trash(entry)
+        cache.clear()
+        sent, _ = self.ask(self.ASK)
+        self.assertIn('No scope of work or tender document was identified', sent['context']['notes'])
+
+
 class PromptCacheTests(ManagedFilesBase):
 
     def test_stable_prefix_is_in_system_prompt_and_marked_for_claude_cache(self):

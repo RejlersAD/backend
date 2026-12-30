@@ -53,8 +53,8 @@ def split_answer(content):
     return _BLOCK.sub('', content or '').strip(), spec
 
 
-def answer_content(message):
-    """(text, formulas, warnings, name) for an assistant message, following "content": "previous" to the answer before it."""
+def _resolve(message):
+    """(text, file block, answer the text comes from), following "content": "previous" to the answer before it."""
     text, spec = split_answer(message.content)
     source = message
     if spec and spec.get('content') == 'previous':
@@ -65,7 +65,29 @@ def answer_content(message):
                 text, source = earlier_text, row
                 spec = {**(earlier_spec or {}), **spec}
                 break
-    spec = spec or {}
+    return text, spec or {}, source
+
+
+def answer_facts(message):
+    """Lines for the file that say which model wrote the content and how much of the source files it was given."""
+    source = _resolve(message)[2]
+    usage = source.token_usage or {}
+    model = usage.get('provider_model') or source.model
+    facts = [f'Written by AI model: {model}'] if model else []
+    skipped = usage.get('fallback_from') or []
+    if skipped:
+        facts.append(f"RADAI changed model: {skipped[0].get('model') or skipped[0].get('provider')} could not answer.")
+    coverage = next((row['coverage'] for row in source.sources or [] if isinstance(row, dict) and row.get('coverage')), None)
+    if coverage:
+        read, total = coverage.get('selected_pages'), coverage.get('total_pages')
+        facts.append(f'Source files: read in part only ({read} of {total} pages or parts). Check the scope that was not read.'
+                     if coverage.get('partial') else f'Source files listed with the answer: all extracted text was read ({total} pages or parts).')
+    return facts
+
+
+def answer_content(message):
+    """(text, formulas, warnings, name) for an assistant message."""
+    text, spec, source = _resolve(message)
     cut_off = (source.token_usage or {}).get('stopped') == 'answer_limit'
     return text, spec.get('formulas'), [CUT_OFF_WARNING] if cut_off else [], str(spec.get('name') or '')
 
@@ -86,12 +108,12 @@ def _csv_cell(text):
     return "'" + text if text[:1] in '=+-@\t' and text and not number(text) else text
 
 
-def build_file(fmt, name, text, *, author='', design='rejlers', formulas=None, warnings=()):
-    """Bytes of the file."""
+def build_file(fmt, name, text, *, author='', design='rejlers', formulas=None, warnings=(), facts=()):
+    """Bytes of the file. `facts` (how the answer was made) go on the Notes sheet in Excel."""
     from . import ai_design
     branded = design != 'plain'
     if fmt == 'xlsx':
-        return ai_design.build_xlsx(name, text, author, branded, formulas=formulas, warnings=warnings)
+        return ai_design.build_xlsx(name, text, author, branded, formulas=formulas, warnings=warnings, facts=facts)
     if fmt == 'csv':
         blocks = ai_design.parse_blocks(text)
         tables = [value for kind, value in blocks if kind in ('table', 'grid')]
