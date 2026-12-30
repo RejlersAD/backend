@@ -234,5 +234,29 @@ def can_decide_exit_project(record, user):
     return previous is None or previous.status == 'pending'
 
 
+def exit_approval_stage(record):
+    """The approval an exit is waiting for: project managers, HR coordinator, HR approver, then approved."""
+    if record.project_manager_approval_status not in {'approved', 'not_required'}:
+        return 'rejected' if record.project_manager_approval_status == 'rejected' else 'project_managers_pending'
+    steps = dict(record.exit_approvals.exclude(approval_step='project_manager').values_list('approval_step', 'status'))
+    for step in ('hr_coordinator', 'hr_approver'):
+        if step in steps and steps[step] != 'approved':
+            return 'rejected' if steps[step] == 'rejected' else f'{step}_pending'
+    return 'approved'
+
+
+def pending_exit_hr_approval(record, user):
+    """The HR coordinator / HR approver step this person was chosen for, once it is that step's turn."""
+    if record.status in {'completed', 'cancelled', 'rejected'} or record.user_id == user.pk:
+        return None
+    if not assigned_approval_access(user, 'hr_onboarding'):
+        return None
+    stage = exit_approval_stage(record)
+    if stage not in {'hr_coordinator_pending', 'hr_approver_pending'}:
+        return None
+    return record.exit_approvals.filter(
+        approver=user, approval_step=stage.removesuffix('_pending'), status='pending').first()
+
+
 def offboarding_stage_permissions(user, record=None):
     return _stage_permissions(user, record, OFFBOARDING_STAGE_RBAC)

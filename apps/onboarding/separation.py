@@ -91,7 +91,7 @@ def _hr_recipients(exclude=None):
     return list(recipients)
 
 
-def _notify(record_id, *, title, message, event, actor_id=None):
+def _notify(record_id, *, title, message, event, actor_id=None, requires_action=True):
     record = OffboardingRecord.objects.filter(pk=record_id).first()
     if record is None:
         return
@@ -103,7 +103,7 @@ def _notify(record_id, *, title, message, event, actor_id=None):
                 category='APPROVAL', priority='HIGH',
                 action_url=f'/hr/onboarding?tab=offboarding&record_id={record.id}',
                 action_label='Open offboarding',
-                metadata={'offboarding_id': record.id, 'event': event, 'requires_action': True},
+                metadata={'offboarding_id': record.id, 'event': event, 'requires_action': requires_action},
             )
         except Exception:  # a notification failure must never undo the separation
             logger.exception('Separation notification failed for offboarding %s', record.id)
@@ -189,6 +189,18 @@ def separate_employee(*, actor, user, separation_type, last_working_day, reason=
         message=f'{record.employee_name} ({record.department}) · last working day {last_working_day:%d %b %Y}. {when}',
     ), robust=True)
     return record, created, deactivated
+
+
+def notify_hr_of_own_exit(record):
+    """Tell the HR team, after commit, that an employee submitted their own exit."""
+    record_id, actor_id = record.pk, record.user_id
+    title = f'Exit request: {record.employee_name}'
+    message = (f'{record.employee_name} ({record.department}) submitted an exit request. '
+               f'Last working day {record.last_working_day:%d %b %Y}.')
+    # Information for the team, not an approval: any HR member may pick the case up.
+    transaction.on_commit(lambda: _notify(
+        record_id, actor_id=actor_id, event='employee_exit_submitted', title=title, message=message,
+        requires_action=False), robust=True)
 
 
 def close_separated_account(record, *, actor, request=None):

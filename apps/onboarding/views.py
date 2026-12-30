@@ -52,6 +52,7 @@ from .rbac import (
     can_manage_offboarding, can_manage_onboarding_stage,
     can_start_onboarding_stage, can_manage_offboarding_stage,
     can_start_offboarding_stage, can_manage_probation_report, can_decide_exit_project,
+    exit_approval_stage, pending_exit_hr_approval,
     onboarding_action_allowed, lifecycle_case_delete_allowed,
     ONBOARDING_MANAGEMENT_MODULES,
 )
@@ -216,6 +217,54 @@ def _deliver_exit_requests(record_id):
                       'action_type': 'offboarding_project_manager_decision',
                       'decision_status': 'pending', 'requires_action': True},
         )
+
+
+def _notify_exit_hr_step(record):
+    """Ask the chosen HR coordinator / HR approver for a decision once it is their turn."""
+    record_id = record.pk
+    transaction.on_commit(lambda: _deliver_exit_hr_step(record_id), robust=True)
+
+
+def _deliver_exit_hr_step(record_id):
+    record = OffboardingRecord.objects.select_related('created_by').filter(pk=record_id).first()
+    if not record:
+        return
+    stage = exit_approval_stage(record)
+    for approval in record.exit_approvals.filter(status='pending').exclude(
+            approval_step='project_manager').select_related('approver'):
+        if f'{approval.approval_step}_pending' != stage or not approval.approver:
+            continue
+        if not pending_exit_hr_approval(record, approval.approver):
+            continue
+        NotificationService.create_notification(
+            recipient=approval.approver, sender=record.created_by,
+            title='Exit approval required',
+            message=f'{record.employee_name} is leaving. Your {approval.get_approval_step_display()} decision is needed.',
+            category='APPROVAL', priority='HIGH',
+            action_url=f'/approvals?item=exit:{record.pk}', action_label='Review Offboarding',
+            metadata={'offboarding_id': record.pk, 'event': 'exit_hr_approval_requested',
+                      'action_type': 'offboarding_hr_decision', 'approval_step': approval.approval_step,
+                      'decision_status': 'pending', 'requires_action': True},
+        )
+
+
+def own_exit_details(user):
+    """(EmployeeMaster, identity fields) an employee's own exit request is saved with."""
+    employee = EmployeeMaster.objects.filter(user=user).select_related('manager').first()
+    if not employee:
+        raise PermissionDenied('Your Employee Master profile is required before initiating an exit process.')
+    rbac_profile = RBACUserProfile.objects.filter(user=user, is_deleted=False).first()
+    employee_name = ' '.join(filter(None, [employee.first_name, employee.last_name])).strip()
+    return employee, {
+        'employee_name': employee_name or user.get_full_name() or user.username,
+        'employee_email': employee.email or user.email,
+        'employee_id': employee.employee_number or employee.employment_id or getattr(rbac_profile, 'employee_id', '') or str(user.id),
+        'position': employee.job_title_uae or employee.job_title_finland or employee.designation or getattr(rbac_profile, 'job_title', '') or '',
+        'department': employee.department or employee.division or employee.business_unit or getattr(rbac_profile, 'department', '') or '',
+        'reporting_manager': _resolve_exit_reporting_manager(user, employee),
+        'branch': employee.branch or 'RAD',
+    }
+
 
 ONBOARDING_CHECKLIST_TEMPLATES = {
     CHECKLIST_STAGE_PRE_HIRE: (
@@ -1135,7 +1184,7 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
 
 
 class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet):
-    business_approval_actions = {'project_manager_decision', 'reject', 'mark_completed'}
+    business_approval_actions = {'project_manager_decision', 'hr_approval_decision', 'reject', 'mark_completed'}
     """
     API endpoint for offboarding records
     Supports CRUD + custom actions: statistics, mark_completed
@@ -1145,6 +1194,15 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
     # Per-action override read by rbac.action_policy.operation_action; None keeps
     # the normal mapping. The 'separate' action sets it to 'create'.
     permission_action = None
+
+    def module_grant_waived(self, request):
+        """Every employee may submit and look up their own exit (Career Profile > Leave Rejlers).
+
+        Nothing else is waived: the register and other people's exits keep the module grant.
+        """
+        if self.action == 'my_exit':
+            return True
+        return self.action == 'create' and str(request.data.get('user') or '') == str(request.user.pk)
 
     def get_serializer_class(self):
         """Use lightweight serializer for list, full serializer for detail"""
@@ -1226,6 +1284,9 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
             if reporting_manager:
                 save_values['reporting_manager'] = reporting_manager
             
+            if selected_user and str(selected_user.pk) in {str(hr_coordinator_id), str(hr_approver_id)}:
+                raise ValidationError({'detail': 'The person who is leaving cannot approve their own exit.'})
+
             # ✨ Set HR coordinator and approver if provided
             if hr_coordinator_id:
                 save_values['hr_coordinator_id'] = hr_coordinator_id
@@ -1276,34 +1337,29 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                     pass
             
             _notify_project_managers_of_exit(record)
+            _notify_exit_hr_step(record)
+            if record.user_id == self.request.user.pk:
+                from .separation import notify_hr_of_own_exit
+                notify_hr_of_own_exit(record)
             return
 
         selected_user = serializer.validated_data.get('user')
         if not selected_user or selected_user.id != self.request.user.id:
             raise PermissionDenied('Employees may initiate an exit process only for their own profile.')
 
-        employee = EmployeeMaster.objects.filter(user=self.request.user).select_related('manager').first()
-        if not employee:
-            raise PermissionDenied('Your Employee Master profile is required before initiating an exit process.')
-        rbac_profile = RBACUserProfile.objects.filter(
-            user=self.request.user,
-            is_deleted=False,
-        ).first()
-
-        employee_name = ' '.join(filter(None, [employee.first_name, employee.last_name])).strip()
+        _employee, details = own_exit_details(self.request.user)
         record = serializer.save(
             created_by=self.request.user,
             project_manager_approval_status='not_required',
             user=self.request.user,
-            employee_name=employee_name or self.request.user.get_full_name() or self.request.user.username,
-            employee_email=employee.email or self.request.user.email,
-            employee_id=employee.employee_number or employee.employment_id or getattr(rbac_profile, 'employee_id', '') or str(self.request.user.id),
-            position=employee.job_title_uae or employee.job_title_finland or employee.designation or getattr(rbac_profile, 'job_title', '') or '',
-            department=employee.department or employee.division or employee.business_unit or getattr(rbac_profile, 'department', '') or '',
-            reporting_manager=_resolve_exit_reporting_manager(self.request.user, employee),
-            branch=employee.branch or 'RAD',
+            # Choosing who handles the case, and their notes, stays with HR.
+            assigned_to=None, hr_coordinator=None, hr_approver=None,
+            hr_coordinator_note=None, hr_approver_note=None,
+            **details,
         )
         _notify_project_managers_of_exit(record)
+        from .separation import notify_hr_of_own_exit
+        notify_hr_of_own_exit(record)
 
     def update(self, request, *args, **kwargs):
         if not can_manage_offboarding(request.user):
@@ -1365,7 +1421,28 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
         return Response(self.get_serializer(record).data)
 
     def record_scoped_approval_allowed(self, request, module):
+        if self.action == 'hr_approval_decision':
+            return pending_exit_hr_approval(self.get_object(), request.user) is not None
         return can_decide_exit_project(self.get_object(), request.user)
+
+    @action(detail=False, methods=['get'], url_path='my-exit')
+    def my_exit(self, request):
+        """The signed-in employee's own details for the exit form, and their open exit if there is one."""
+        employee, details = own_exit_details(request.user)
+        current = OffboardingRecord.objects.filter(
+            user=request.user, status__in=OFFBOARDING_ACTIVE_STATUSES).first()
+        return Response({
+            'employee': {
+                **details, 'user_id': request.user.pk, 'email': details['employee_email'],
+                'first_name': employee.first_name or request.user.first_name,
+                'last_name': employee.last_name or request.user.last_name,
+                'employee_number': details['employee_id'],
+            },
+            'active': current and {
+                'id': current.pk, 'user_id': request.user.pk, 'employee_email': current.employee_email,
+                'status': current.status, 'last_working_day': current.last_working_day,
+            },
+        })
 
     @action(detail=True, methods=['get'], url_path='exit-review')
     def exit_review(self, request, pk=None):
@@ -1413,8 +1490,15 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                 record.rejection_reason = note or 'Project Manager rejected the exit process.'
                 record.rejected_by = request.user
                 record.rejected_at = now
-                update_fields.extend(['status', 'rejection_reason', 'rejected_by', 'rejected_at'])
+                record.approval_workflow_status = 'rejected'
+                update_fields.extend(['status', 'rejection_reason', 'rejected_by', 'rejected_at',
+                                      'approval_workflow_status'])
+            else:
+                record.approval_workflow_status = exit_approval_stage(record)
+                update_fields.append('approval_workflow_status')
             record.save(update_fields=update_fields)
+            if record.project_manager_approval_status == 'approved':
+                _notify_exit_hr_step(record)
 
             related_notifications = Notification.objects.filter(
                 recipient=request.user, metadata__event='employee_exit_initiated'
@@ -1463,6 +1547,39 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                             if module_action_allowed(request.user, 'hr_onboarding', 'read')
                             else exit_review_summary(record, request.user)),
         })
+
+    @action(detail=True, methods=['post'], url_path='hr-approval-decision')
+    def hr_approval_decision(self, request, pk=None):
+        """The chosen HR coordinator, then the chosen HR approver, approves or rejects an exit."""
+        decision = (request.data.get('decision') or '').strip().lower()
+        if decision not in {'approved', 'rejected'}:
+            raise ValidationError({'decision': 'Decision must be approved or rejected.'})
+        with transaction.atomic():
+            record = OffboardingRecord.objects.select_for_update().get(pk=pk)
+            approval = pending_exit_hr_approval(record, request.user)
+            if approval is None:
+                raise PermissionDenied('This exit is not waiting for your approval.')
+            step, label = approval.approval_step, approval.get_approval_step_display()
+            note = (request.data.get('note') or '').strip()
+            now = timezone.now()
+            approval.status, approval.decision_note, approval.decided_at = decision, note, now
+            approval.save(update_fields=['status', 'decision_note', 'decided_at', 'updated_at'])
+            setattr(record, f'{step}_approval_status', decision)
+            setattr(record, f'{step}_approved_at', now if decision == 'approved' else None)
+            setattr(record, f'{step}_note', note)
+            record.approval_workflow_status = exit_approval_stage(record)
+            fields = [f'{step}_approval_status', f'{step}_approved_at', f'{step}_note',
+                      'approval_workflow_status', 'updated_at']
+            if decision == 'rejected':
+                record.status = 'rejected'
+                record.rejection_reason = note or f'{label} rejected the exit process.'
+                record.rejected_by, record.rejected_at = request.user, now
+                fields += ['status', 'rejection_reason', 'rejected_by', 'rejected_at']
+            record.save(update_fields=fields)
+            if decision == 'approved':
+                _notify_exit_hr_step(record)
+        return Response({'detail': f'Exit process {decision} successfully.', 'decision': decision,
+                         'approval_step': step, 'workflow_status': record.approval_workflow_status})
 
     @action(detail=False, methods=['get'], url_path='active-employees')
     def active_employees(self, request):

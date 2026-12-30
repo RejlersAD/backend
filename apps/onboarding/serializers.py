@@ -431,6 +431,11 @@ class OffboardingRecordSerializer(LifecycleCaseSerializer):
         employee_email = attrs.get(
             'employee_email', getattr(self.instance, 'employee_email', '')
         )
+        from .rbac import can_manage_offboarding
+        actor = getattr(self.context.get('request'), 'user', None)
+        if self.instance is None and actor is not None and not can_manage_offboarding(actor):
+            # Employees submit only their own exit: never look up an address they typed.
+            employee_email = actor.email
 
         identity_filter = Q()
         if user is not None:

@@ -157,14 +157,33 @@ def _exit_rows(user):
             approve=_command(url, decision='approved'), reject=_command(url, decision='rejected'))
 
 
+def _exit_hr_rows(user):
+    from apps.onboarding.models import OffboardingRecord
+    from apps.onboarding.rbac import pending_exit_hr_approval
+    records = OffboardingRecord.objects.filter(
+        exit_approvals__approver=user, exit_approvals__status='pending',
+        exit_approvals__approval_step__in=('hr_coordinator', 'hr_approver')).distinct()
+    for item in records:
+        approval = pending_exit_hr_approval(item, user)
+        if approval is None:
+            continue
+        url = f'/onboarding/offboarding/{item.pk}/hr-approval-decision/'
+        yield _row('exit', 'Staff exit', item.pk, title=f'Exit approval for {item.employee_name}',
+            requester=item.employee_name, department=item.department, stage=approval.get_approval_step_display(),
+            submitted_at=item.created_at,
+            details=_details(('Position', item.position), ('Last working day', _period(item.last_working_day, None))),
+            approve=_command(url, decision='approved'), reject=_command(url, decision='rejected'))
+
+
 def _manpower_rows(user):
-    from apps.core.enquiry_workflow import can_approve_enquiry, requisition_stage_state
+    from apps.core.enquiry_workflow import (
+        can_approve_enquiry, requisition_current_approver_id, requisition_stage_state,
+    )
     from apps.core.models import Enquiry
-    # Any HR Help Desk member may also decide the HR step there; this list holds only what is
-    # assigned to the person, who is also the one notified.
-    requests = Enquiry.objects.filter(inquiry_type='talent_requisition', approval_status='pending', assigned_to=user)
-    for item in requests:
-        if not can_approve_enquiry(user, item):
+    # Any HR Help Desk member may also decide the HR step there; this list holds only what waits for
+    # this person. The help desk can hand the enquiry to a colleague while the step stays with its approver.
+    for item in Enquiry.objects.filter(inquiry_type='talent_requisition', approval_status='pending'):
+        if user.pk not in (item.assigned_to_id, requisition_current_approver_id(item)) or not can_approve_enquiry(user, item):
             continue
         stages, index = requisition_stage_state(item)
         facts = item.requisition_details or {}
@@ -183,7 +202,7 @@ def _manpower_rows(user):
             approve=_command(url, decision='approved'), reject=_command(url, decision='rejected'))
 
 
-SOURCES = (_workflow_rows, _goal_rows, _work_log_rows, _site_visit_rows, _exit_rows, _manpower_rows)
+SOURCES = (_workflow_rows, _goal_rows, _work_log_rows, _site_visit_rows, _exit_rows, _exit_hr_rows, _manpower_rows)
 
 
 class AssignedApprovalsView(viewsets.ViewSet):

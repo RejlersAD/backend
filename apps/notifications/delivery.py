@@ -170,6 +170,15 @@ def _offboarding_assignment_issue(notification, metadata):
     return '' if record and can_decide_exit_project(record, notification.recipient) else 'approval_no_longer_assigned'
 
 
+def _offboarding_hr_assignment_issue(notification, metadata):
+    from apps.onboarding.models import OffboardingRecord
+    from apps.onboarding.rbac import pending_exit_hr_approval
+
+    record = OffboardingRecord.objects.filter(pk=metadata['offboarding_id']).first()
+    approval = pending_exit_hr_approval(record, notification.recipient) if record else None
+    return '' if approval and approval.approval_step == metadata['approval_step'] else 'approval_no_longer_assigned'
+
+
 def _payroll_assignment_issue(notification, metadata):
     from apps.finance.payroll_workflow import PayrollWorkflow, PayrollWorkflowService
 
@@ -179,10 +188,16 @@ def _payroll_assignment_issue(notification, metadata):
 
 def _enquiry_assignment_issue(notification, metadata):
     from apps.core.models import Enquiry
-    from apps.core.enquiry_workflow import can_approve_enquiry
+    from apps.core.enquiry_workflow import (
+        can_approve_enquiry, requisition_current_approver_id, requisition_stage_state,
+    )
     enquiry = Enquiry.objects.select_related('assigned_to').filter(pk=metadata['enquiry_id']).first()
     if enquiry is None or not can_approve_enquiry(notification.recipient, enquiry):
         return 'approval_no_longer_assigned'
+    if metadata.get('requisition_stage') and requisition_current_approver_id(enquiry) == notification.recipient_id:
+        # The step belongs to its approver, even after the help desk hands the enquiry to a colleague.
+        stages, index = requisition_stage_state(enquiry)
+        return '' if stages[index].get('key') == metadata['requisition_stage'] else 'approval_no_longer_current'
     if not enquiry.assigned_at or not metadata.get('assigned_at'):
         return 'approval_context_invalid'
     if metadata['assigned_at'] != enquiry.assigned_at.isoformat():
@@ -215,6 +230,11 @@ def approval_assignment_issue(notification):
     if metadata.get('offboarding_id') and metadata.get('action_type') == 'offboarding_project_manager_decision':
         try:
             return _offboarding_assignment_issue(notification, metadata)
+        except (KeyError, TypeError, ValueError, DjangoValidationError, ValidationError):
+            return 'approval_context_invalid'
+    if metadata.get('offboarding_id') and metadata.get('action_type') == 'offboarding_hr_decision':
+        try:
+            return _offboarding_hr_assignment_issue(notification, metadata)
         except (KeyError, TypeError, ValueError, DjangoValidationError, ValidationError):
             return 'approval_context_invalid'
     if metadata.get('type') == 'ai_project_invitation':

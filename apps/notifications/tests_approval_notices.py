@@ -216,6 +216,23 @@ class ManpowerRequestTests(InboxMixin, TestCase):
         self.assertEqual(self.queue(self.manager), [])
         self.assertEqual(self.waiting(self.manager), [])
 
+    def test_handing_the_enquiry_to_a_colleague_keeps_the_step_with_its_approver(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            self.enquiry.assigned_to, self.enquiry.assigned_at = self.other, timezone.now()
+            self.enquiry.save()
+        call_command('close_finished_approval_notices', '--apply', stdout=StringIO())
+        self.assertEqual(len(self.queue(self.manager)), 1)
+        self.assertEqual(len(self.waiting(self.manager)), 1)
+        self.assertEqual(self.queue(self.other), [])
+        # Once the step itself moves on, it leaves the first approver on both pages.
+        with self.captureOnCommitCallbacks(execute=True):
+            stages = [{**self.enquiry.requisition_details['approval_stages'][0], 'status': 'approved'},
+                      {'key': 'hr', 'label': 'HR Approval', 'approver_id': self.other.pk, 'status': 'pending'}]
+            self.enquiry.requisition_details = {**self.enquiry.requisition_details, 'approval_stages': stages, 'current_stage': 1}
+            self.enquiry.save()
+        self.assertEqual((self.queue(self.manager), self.waiting(self.manager)), ([], []))
+        self.assertEqual(len(self.queue(self.other)), 1)
+
     def test_a_deleted_request_leaves_neither_page_waiting(self):
         with self.captureOnCommitCallbacks(execute=True):
             self.enquiry.delete()

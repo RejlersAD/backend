@@ -179,7 +179,7 @@ RECORD_SCOPED_ACTIONS = {
     ('apps.hr_core.views', 'PromotionCaseViewSet'): {'approve', 'reject'},
     ('apps.hr_core.views', 'PerformanceGoalViewSet'): {'approve'},
     ('apps.site_visits.views', 'SiteVisitRequestViewSet'): {'approve', 'reject'},
-    ('apps.onboarding.views', 'OffboardingRecordViewSet'): {'project_manager_decision', 'exit_review'},
+    ('apps.onboarding.views', 'OffboardingRecordViewSet'): {'project_manager_decision', 'hr_approval_decision', 'exit_review'},
 }
 
 READ_OPERATIONS = {'list', 'retrieve', 'preview', 'stats', 'statistics', 'summary',
