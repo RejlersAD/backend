@@ -48,6 +48,7 @@ def _round_gap(days: Decimal) -> Decimal:
 def build_proposal(vf_import, codes=None):
     """One line per flagged employee: payroll gap days, daily rate and proposed deduction."""
     from apps.timesheet.valueframe import compare_import
+    from .work_from_home import with_month_pay
 
     comparison = compare_import(vf_import)
     flagged = [r for r in comparison['rows'] if r['status'] == 'flagged' and (codes is None or r['employee_code'] in codes)]
@@ -76,6 +77,7 @@ def build_proposal(vf_import, codes=None):
         booked_days = Decimal(str(entries[code].normal_hours)) / hours_per_day if hours_per_day else ZERO
         gap = _round_gap(max(ZERO, booked_days - Decimal(row['present_days'])))
         gap = min(gap, VALUEFRAME_GAP_MAX_DAYS)
+        with_month_pay([employee], vf_import.period_start.year, vf_import.period_start.month)
         gross = (employee.basic or ZERO) + (employee.housing or ZERO) + (employee.transport or ZERO) + (employee.home_leave or ZERO)
         amount = calculate_unpaid_leave_deduction(gap, gross).quantize(CENT, rounding=ROUND_HALF_UP)
         daily = calculate_unpaid_leave_deduction(Decimal('1'), gross).quantize(CENT, rounding=ROUND_HALF_UP)

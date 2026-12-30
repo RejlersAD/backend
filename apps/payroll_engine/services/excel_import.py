@@ -137,6 +137,10 @@ def _upsert_employee(row: dict, summary: ImportSummary) -> PayrollEmployee:
         'is_active':         True,
     }
     was_enabled = canonical_employee.payroll_enabled
+    from . import compensation
+    before = compensation.snapshot(canonical_employee)
+    from .work_from_home import allowances_to_keep
+    defaults.update(allowances_to_keep(canonical_employee.pk, before, defaults))
     field_map = {
         'full_name': 'payroll_full_name', 'mol_no': 'payroll_mol_no',
         'routing_code': 'payroll_routing_code', 'discipline': 'payroll_discipline',
@@ -153,6 +157,8 @@ def _upsert_employee(row: dict, summary: ImportSummary) -> PayrollEmployee:
     canonical_employee.save()
     employee = PayrollEmployee.objects.get(pk=canonical_employee.pk)
     created = not was_enabled
+    if was_enabled:
+        compensation.note_direct_change(employee, before, reason='Changed by a payroll file import')
     if created:
         summary.employees_created += 1
     else:

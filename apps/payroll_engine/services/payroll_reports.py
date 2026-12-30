@@ -35,7 +35,8 @@ COST_COLUMNS = (('salary', 'Monthly salary'), ('end_of_service', 'End of service
 def _employed(period):
     people = payroll_eligible(
         PayrollEmployee.objects.filter(is_active=True, employee__isnull=False)).select_related('employee')
-    return [p for p in people.order_by('full_name')
+    from .work_from_home import with_month_pay
+    return [p for p in with_month_pay(people.order_by('full_name'), period.year, period.month)
             if (not p.joining_date or p.joining_date <= period.last) and (not p.leaving_date or p.leaving_date >= period.first)]
 
 

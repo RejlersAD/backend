@@ -220,3 +220,18 @@ COMPARISON_MATCH_THRESHOLD = float(os.environ.get(
 
 # Max comparison rows kept per upload (safety cap — typical run has ~300).
 COMPARISON_MAX_ROWS = _env_int('PAYROLL_COMPARISON_MAX_ROWS', 5000)
+
+# ── Compensation changes (services.compensation) ───────────────────
+# HR records increments, promotions and bonuses on the employee's Compensation tab.
+COMPENSATION_WRITE_ROLE_CODES = [
+    code.strip().lower()
+    for code in os.environ.get(
+        'PAYROLL_COMPENSATION_WRITE_ROLES',
+        'superadmin,super_admin,admin,hr_admin,hr_manager,senior_hr,hr',
+    ).split(',')
+    if code.strip()
+]
+# Largest increase in one step, the same 30% as HR_SALARY_CONFIG on the Compensation tab.
+COMPENSATION_MAX_INCREASE_PCT = _env_decimal('PAYROLL_COMPENSATION_MAX_INCREASE_PCT', '30')
+COMPENSATION_MAX_BACKDATE_MONTHS = _env_int('PAYROLL_COMPENSATION_MAX_BACKDATE_MONTHS', 24)
+COMPENSATION_MAX_AHEAD_MONTHS = _env_int('PAYROLL_COMPENSATION_MAX_AHEAD_MONTHS', 12)

@@ -44,4 +44,11 @@ BEAT_SCHEDULE = {
             'expires': 3600 * 6,  # Task expires after 6 hours if not executed
         },
     },
+    # Scheduled increments and promotions start on their effective date (00:10 in Abu Dhabi).
+    # Opening the Compensation tab or generating payroll also starts any that are due.
+    'payroll-start-due-compensation': {
+        'task': 'payroll_engine.start_due_compensation',
+        'schedule': crontab(hour=20, minute=10),
+        'options': {'expires': 3600 * 6},
+    },
 }

@@ -9,6 +9,7 @@ import re
 from decimal import ROUND_DOWN, Decimal
 
 from django.db import transaction
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.hr_core.organization import payroll_eligible
@@ -17,6 +18,7 @@ from apps.timesheet.identity import norm_code
 from .. import catalog
 from ..models import PayrollAdjustment, PayrollEmployee, PayrollRun
 from .pay_options import CENT, Period, _blocked_reason, _on_unpaid_leave, _positive
+from .work_from_home import with_month_pay
 
 PREFIX = '[Salary advance '
 MAX_MONTHS = 24
@@ -36,7 +38,8 @@ def _tag(year, month):
 
 def list_advances() -> dict:
     """Every advance, rebuilt from its adjustments, and the people who can receive one."""
-    people = {person.employee_id: person for person in _people()}
+    today = timezone.localdate()
+    people = {person.employee_id: person for person in with_month_pay(_people(), today.year, today.month)}
     groups = {}
     for row in PayrollAdjustment.objects.filter(description__startswith=PREFIX).select_related(
             'employee').order_by('target_year', 'target_month', 'pk'):
@@ -111,7 +114,9 @@ def create_advance(data, *, user) -> dict:
 
     parts = instalments(amount, count)
     recovery = [(year + (month - 1 + i) // 12, (month - 1 + i) % 12 + 1) for i in range(count)]
-    if max(parts) > person.default_gross * MAX_SHARE:
+    # Someone on Work From Home in any recovery month has only basic salary then
+    salaries = [with_month_pay([PayrollEmployee.objects.get(pk=person.pk)], *target)[0].default_gross for target in recovery]
+    if any(part > salary * MAX_SHARE for part, salary in zip(parts, salaries)):
         raise ValidationError({'detail': 'One recovery would be more than half of the monthly salary. Use more months.'})
     left = person.leaving_date
     if left and recovery[-1] > (left.year, left.month):

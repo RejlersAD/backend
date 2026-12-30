@@ -447,7 +447,8 @@ class PayrollEmployeeViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         """Save once and propagate the validated (canonical) values once."""
-        employee = serializer.save()
+        from .services import compensation
+        employee = compensation.save_direct_edit(serializer, user=self.request.user)
         self._sync_to_draft_payslips(employee, serializer.validated_data)
 
     def get_queryset(self):

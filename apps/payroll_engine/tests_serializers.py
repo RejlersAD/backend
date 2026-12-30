@@ -60,8 +60,11 @@ class PayrollEmployeeViewSetTests(SimpleTestCase):
         serializer.validated_data = {'housing': Decimal('2500.00')}
         view = PayrollEmployeeViewSet()
         view._sync_to_draft_payslips = MagicMock()
+        view.request = MagicMock()
 
-        view.perform_update(serializer)
+        with patch('apps.payroll_engine.services.compensation.save_direct_edit',
+                   side_effect=lambda given, user: given.save()):
+            view.perform_update(serializer)
 
         serializer.save.assert_called_once_with()
         view._sync_to_draft_payslips.assert_called_once_with(

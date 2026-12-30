@@ -218,11 +218,19 @@ def generate_monthly_run(
     run.public_holidays_in_month = ph_count
     run.save(update_fields=['working_days_in_month', 'public_holidays_in_month'])
 
+    # Increments that are due start now; people whose salary changed later keep this month's salary.
+    from .compensation import salary_for_month, start_due
+    start_due()
+    month_salary = salary_for_month(year, month)
+
     # Active employees only
     from apps.hr_core.organization import payroll_eligible
     employees = payroll_eligible(
         PayrollEmployee.objects.filter(is_active=True, employee_id__isnull=False)
     ).order_by('full_name')
+    # Work From Home: basic salary only, without changing the saved salary
+    from .work_from_home import month_salaries
+    month_salary = month_salaries(month_salary, employees, year, month)
 
     # Rebuilding updates payslips in place, so their lines and change history survive.
     current_slips = {}
@@ -291,20 +299,23 @@ def generate_monthly_run(
         _ot = Decimal(str(_snap.get('ot_hours') or '0.00'))
         _att_status = _snap.get('attendance_status') or 'missing'
 
+        # Salary and position that belong to this month (services.compensation)
+        pay = month_salary.get(emp.pk) or {}
+
         slip = current_slips.get(emp.pk)
         is_new = slip is None
         if is_new:
             slip = Payslip(run=run, employee_id=emp.pk)
         for field, value in dict(
             hours=resolved_hours,
-            basic=emp.basic,
-            housing=emp.housing,
-            transport=emp.transport,
-            home_leave=emp.home_leave,
+            basic=_D(pay['basic']) if pay else emp.basic,
+            housing=_D(pay['housing']) if pay else emp.housing,
+            transport=_D(pay['transport']) if pay else emp.transport,
+            home_leave=_D(pay['home_leave']) if pay else emp.home_leave,
             payment_mode=emp.default_payment_mode,
             snapshot_full_name=emp.full_name,
             snapshot_department=emp.department,
-            snapshot_designation=emp.designation,
+            snapshot_designation=pay.get('designation') or emp.designation,
             snapshot_iban=emp.iban,
             snapshot_joining_date=emp.joining_date,
             present_days=_present,

@@ -209,6 +209,14 @@ class PayslipSerializer(serializers.ModelSerializer):
     
     def get_employee_category(self, obj) -> str:
         """Return 'Emirates' if employee has only basic salary, else 'Expatriate'."""
+        # Basic only because of Work From Home does not make someone an Emirati
+        from .services.work_from_home import month_shares
+        cache = self.context.setdefault('_work_from_home', {})
+        month = (obj.run.year, obj.run.month)
+        if month not in cache:
+            cache[month] = month_shares(*month)
+        if obj.employee_id in cache[month]:
+            return 'Work From Home'
         from .calculation_config import EMIRATES_DETECTION_THRESHOLD
         from decimal import Decimal
         

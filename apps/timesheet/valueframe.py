@@ -270,6 +270,18 @@ def _presence(codes, start, end):
     except Exception:
         pass
 
+    try:  # people HR put on Work From Home in payroll (no badge records expected)
+        from apps.payroll_engine.models import WorkFromHomePeriod
+        for code, first, last in (WorkFromHomePeriod.objects
+                                  .filter(employee__employee_number__in=codes, cancelled_at__isnull=True,
+                                          start_date__lte=end)
+                                  .values_list('employee__employee_number', 'start_date', 'end_date')):
+            for day in _days(max(first, start), min(last or end, end)):
+                if day.weekday() < 5:
+                    found[norm_code(code)]['wfh'].add(day)
+    except Exception:
+        pass
+
     try:  # site visit GPS check-ins
         from apps.site_visits.models import SiteVisitCheckIn
         for code, moment in (SiteVisitCheckIn.objects

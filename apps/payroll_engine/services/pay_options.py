@@ -397,7 +397,8 @@ OPTIONS = {
 
 
 # Screens beside the options, with the same switch. They have their own services.
-EXTRA_SCREENS = {'salary-advance': 'Salary advances', 'company-costs': 'Company costs', 'emiratisation': 'Emiratisation'}
+EXTRA_SCREENS = {'salary-advance': 'Salary advances', 'company-costs': 'Company costs', 'emiratisation': 'Emiratisation',
+                 'work-from-home': 'Work From Home'}
 TITLES = {**{key: option.title for key, option in OPTIONS.items()}, **EXTRA_SCREENS}
 
 
@@ -465,7 +466,8 @@ def build_proposal(key, year, month, inputs=None, codes=None) -> dict:
         PayrollEmployee.objects.filter(is_active=True, employee__isnull=False)
     ).select_related('employee').order_by('full_name')
     people = [p for p in people if codes is None or p.employee_no in codes]
-    items = option.calculate(people, period)
+    from .work_from_home import with_month_pay
+    items = option.calculate(with_month_pay(people, year, month), period)
 
     # Items are found in any month by their marker, so a one-off payment is never made twice.
     cancelled = catalog.AdjustmentStatus.CANCELLED

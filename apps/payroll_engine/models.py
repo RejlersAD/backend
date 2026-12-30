@@ -779,3 +779,67 @@ class PayrollCompanyCost(models.Model):
         db_table = 'payroll_engine_company_cost'
         ordering = ['-start_date', '-pk']
         indexes = [models.Index(fields=['start_date', 'end_date'], name='ix_payroll_cost_period')]
+
+
+class CompensationRecord(models.Model):
+    """One entry in a person's pay history: an increment, a promotion, a bonus or a direct edit.
+
+    Entries are never edited or deleted. A mistake is cancelled, and the cancelled entry stays.
+    services.compensation holds the rules.
+    """
+    KIND_CHOICES = [('increment', 'Salary increment'), ('promotion', 'Promotion with increment'),
+                    ('bonus', 'Bonus'), ('correction', 'Direct change')]
+    STATUS_CHOICES = [('scheduled', 'Scheduled'), ('applied', 'Applied'), ('cancelled', 'Cancelled')]
+
+    reference = models.UUIDField(unique=True, help_text='Sent by the form, so a repeated save is recorded once.')
+    employee = models.ForeignKey('hr_core.EmployeeMaster', on_delete=models.PROTECT, related_name='compensation_records')
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, db_index=True)
+    effective_date = models.DateField(help_text='Date the new salary counts from, or the date of the bonus.')
+    payroll_from = models.DateField(null=True, blank=True, help_text='First payroll month that uses the new salary.')
+    previous = models.JSONField(default=dict, blank=True, help_text='Salary, position and grade before the change.')
+    new = models.JSONField(default=dict, blank=True, help_text='Salary, position and grade after the change.')
+
+    bonus_type = models.CharField(max_length=32, blank=True, default='')
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=ZERO,
+                                 help_text='Bonus, or the salary difference for the time before payroll_from.')
+    calculation = models.JSONField(default=list, blank=True, help_text='How the amount was worked out.')
+    paid_outside = models.BooleanField(default=False, help_text='The amount is not paid through RADAI payroll.')
+    adjustment = models.OneToOneField(PayrollAdjustment, null=True, blank=True, on_delete=models.SET_NULL,
+                                      related_name='compensation_record')
+
+    reason = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    applied_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    cancel_reason = models.TextField(blank=True, default='')
+
+    class Meta:
+        db_table = 'payroll_engine_compensation_record'
+        ordering = ['-effective_date', '-pk']
+        indexes = [models.Index(fields=['employee', 'status'], name='ix_compensation_person')]
+
+
+class WorkFromHomePeriod(models.Model):
+    """Dates on which a person works from home and is paid basic salary only.
+
+    The saved salary is not changed. services.work_from_home holds the rules.
+    """
+    reference = models.UUIDField(unique=True, help_text='Sent by the form, so a repeated save is recorded once.')
+    employee = models.ForeignKey('hr_core.EmployeeMaster', on_delete=models.PROTECT, related_name='work_from_home_periods')
+    start_date = models.DateField()
+    end_date = models.DateField(null=True, blank=True, help_text='Last day at home. Empty while it continues.')
+    note = models.CharField(max_length=500, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    ended_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        db_table = 'payroll_engine_work_from_home'
+        ordering = ['-start_date', '-pk']
+        indexes = [models.Index(fields=['start_date', 'end_date'], name='ix_payroll_wfh_period')]
