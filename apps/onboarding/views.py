@@ -455,6 +455,35 @@ def ensure_onboarding_record(employee, created_by=None):
     )
 
 
+def _starting_salary(request):
+    """(cleaned salary or None, error response or None) from the Add employee form.
+
+    Payroll owns the rules: who may enter a salary, who is paid through RADAI and what is valid.
+    """
+    raw = request.data.get('starting_salary')
+    if not raw:
+        return None, None
+    import json
+    from apps.payroll_engine.services import starting_salary
+    if not starting_salary.can_edit(request.user):
+        message = 'Only HR with access to Payroll can enter a salary.'
+        return None, Response({'error': message, 'errors': {'starting_salary': message}}, status=403)
+    try:
+        values = json.loads(raw) if isinstance(raw, str) else raw
+        reason = starting_salary.excluded_reason(
+            branch=request.data.get('branch', 'RAD'), office=request.data.get('office', ''),
+            business_unit=request.data.get('business_unit', ''), department=request.data.get('division', ''))
+        if reason:
+            raise ValidationError({'starting_salary': reason})
+        return starting_salary.clean(values), None
+    except ValueError:
+        errors = {'starting_salary': 'Enter a valid salary.'}
+    except ValidationError as exc:
+        errors = {f'salary_{key}' if key != 'starting_salary' else key: str(value[0] if isinstance(value, list) else value)
+                  for key, value in exc.detail.items()}
+    return None, Response({'error': next(iter(errors.values())), 'errors': errors}, status=400)
+
+
 class LifecycleCaseDeletionMixin:
     """Delete only workflow-owned data and retain an automatic-sync tombstone."""
 
@@ -899,6 +928,9 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
                     joining_date = datetime.strptime(joining_date, '%Y-%m-%d').date()
                 if data.get('branch', 'RAD') not in {'RAD', 'RIN'}:
                     return Response({'error': 'Select a valid branch.'}, status=400)
+                salary, salary_error = _starting_salary(request)
+                if salary_error is not None:
+                    return salary_error
                 from apps.hr_core.services import probation_dates
                 probation_start, probation_end = probation_dates(joining_date, data.get('probation_start_date'), data.get('probation_end_date'))
                 manager_id = data.get('manager_id')
@@ -1015,6 +1047,12 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
                     notes=data.get('notes', '')
                 )
 
+                if salary:
+                    from apps.payroll_engine.pay_option_views import _audit
+                    from apps.payroll_engine.services import starting_salary
+                    starting_salary.save(user.pk, salary, user=request.user)
+                    _audit(request, f'Starting salary {employee.employee_number}', {'employee_id': str(employee.pk)})
+
                 # ── Sync Reporting Manager → UserProfile.manager ──────────────
                 # When a new employee is created via Onboarding with a manager,
                 # also set UserProfile.manager so the Profile page stays aligned.
@@ -1084,6 +1122,7 @@ class OnboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet)
                     'photo_uploaded': bool(onboarding_record.photo_file_path),
                     'warnings': [photo_warning] if photo_warning else [],
                     'candidate_id': int(candidate_id) if candidate_id else None,
+                    'salary_saved': bool(salary),
                 }, status=status.HTTP_201_CREATED)
                 
             except Exception as e:

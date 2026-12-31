@@ -88,6 +88,7 @@ class Option:
     inputs: tuple = ()          # typed once for the whole list
     daily_salary: bool = False  # may be typed per person
     one_off: bool = False       # once per person, even if the leaving date is corrected later
+    screen: bool = True         # has its own UAE pay screen, behind the switch
 
 
 def _day(value) -> str:
@@ -178,6 +179,11 @@ def part_month(people, period) -> dict:
                     if left and left < first else 'Not employed this month. Sending this sets their salary to zero.')
         items[person.employee_id] = item
     return items
+
+
+def late_joiner(people, period) -> dict:
+    from .missed_pay import calculate
+    return calculate(people, period)
 
 
 # ── End of service and final leave ───────────────────────────────────────────
@@ -376,6 +382,10 @@ OPTIONS = {
         'Joiners & leavers', 'Monthly salary × working days not employed ÷ working days in the month (Monday to Friday). '
         'Public holidays and the last working day are paid.',
         '[Part month', DEDUCTION, 'absent', 'Days outside employment', part_month),
+    'missed-pay': Option(
+        'Missed pay', 'Days worked in a month whose payroll was approved before this person was on it.',
+        '[Missed pay', EARNING, 'other_earning', 'Pay for days before the first payroll', late_joiner,
+        one_off=True, screen=False),
     'end-of-service': Option(
         'End of service', '21 days of basic salary for each of the first 5 years and 30 days for each later year, up to 2 '
         "years' pay. One day is basic salary ÷ 30. Nothing is due before 1 year. Only unpaid leave recorded in RADAI is taken off.",
@@ -399,7 +409,7 @@ OPTIONS = {
 # Screens beside the options, with the same switch. They have their own services.
 EXTRA_SCREENS = {'salary-advance': 'Salary advances', 'company-costs': 'Company costs', 'emiratisation': 'Emiratisation',
                  'work-from-home': 'Work From Home'}
-TITLES = {**{key: option.title for key, option in OPTIONS.items()}, **EXTRA_SCREENS}
+TITLES = {**{key: option.title for key, option in OPTIONS.items() if option.screen}, **EXTRA_SCREENS}
 
 
 # ── Shared by every option ───────────────────────────────────────────────────

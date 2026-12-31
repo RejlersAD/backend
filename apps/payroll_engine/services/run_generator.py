@@ -78,6 +78,26 @@ def _validate_unique_active_identities() -> None:
         )
 
 
+def _without_later_joiners(employees, year: int, month: int):
+    """Leave out people who join after this month: their salary may be saved weeks before.
+
+    Someone already paid, or with a pay item in this month, stays in, so a wrong date
+    never removes anyone without being seen in "Joiners and leavers".
+    """
+    from calendar import monthrange
+    from datetime import date
+    last = date(year, month, monthrange(year, month)[1])
+    later = set(employees.filter(joining_date__gt=last).values_list('pk', flat=True))
+    if not later:
+        return employees
+    later -= set(Payslip.objects.filter(employee_id__in=later).exclude(
+        run__year=year, run__month=month).values_list('employee_id', flat=True))
+    later -= set(PayrollAdjustment.objects.filter(
+        employee_id__in=later, target_year=year, target_month=month,
+    ).exclude(status=AdjustmentStatus.CANCELLED).values_list('employee_id', flat=True))
+    return employees.exclude(pk__in=later)
+
+
 def _cycle_code(year: int, month: int) -> str:
     return f'{year:04d}-{month:02d}'
 
@@ -228,6 +248,7 @@ def generate_monthly_run(
     employees = payroll_eligible(
         PayrollEmployee.objects.filter(is_active=True, employee_id__isnull=False)
     ).order_by('full_name')
+    employees = _without_later_joiners(employees, year, month)
     # Work From Home: basic salary only, without changing the saved salary
     from .work_from_home import month_salaries
     month_salary = month_salaries(month_salary, employees, year, month)

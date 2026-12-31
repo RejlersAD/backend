@@ -21,6 +21,7 @@ from .compensation_views import cancel_compensation, employee_compensation
 from .work_from_home_views import change_work_from_home, work_from_home
 from .roster_check_views import roster_check, roster_check_decide
 from .joiners_leavers_views import joiners_leavers
+from .starting_salary_views import starting_salary, starting_salary_form
 
 router = DefaultRouter()
 router.register(r'employees',    PayrollEmployeeViewSet,    basename='payroll-employee')
@@ -41,6 +42,8 @@ urlpatterns = [
     path('roster-check/',           roster_check,        name='payroll-engine-roster-check'),
     path('roster-check/<uuid:pk>/', roster_check_decide, name='payroll-engine-roster-check-decide'),
     path('runs/<int:pk>/joiners-leavers/', joiners_leavers, name='payroll-engine-joiners-leavers'),
+    path('starting-salary/',               starting_salary_form, name='payroll-engine-starting-salary-form'),
+    path('starting-salary/<int:user_id>/', starting_salary,      name='payroll-engine-starting-salary'),
     path('compensation/<uuid:employee_id>/', employee_compensation, name='payroll-engine-compensation'),
     path('compensation/records/<int:pk>/cancel/', cancel_compensation, name='payroll-engine-compensation-cancel'),
     # These must stay above the general pay option address

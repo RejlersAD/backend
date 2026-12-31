@@ -10,12 +10,15 @@ from datetime import date
 
 from django.db import transaction
 
-from ..models import PayrollRun, PayslipLineItem
+from apps.hr_core.organization import payroll_eligible
+
+from ..models import PayrollEmployee, PayrollRun, PayslipLineItem
 from . import pay_options
 
-KEY = 'part-month'
+KEY, MISSED = 'part-month', 'missed-pay'
 # state: does it still need someone before approval?
-OPEN_STATES = ('unsent', 'waiting', 'check', 'not_on_payroll')
+OPEN_STATES = ('unsent', 'waiting', 'check', 'not_on_payroll', 'not_on_draft')
+NEW_JOINER_MONTHS = 1   # joined this long before the run's month and still without a salary or a payslip
 
 
 def _state(line, by_hand):
@@ -31,32 +34,60 @@ def _state(line, by_hand):
     return 'by_hand' if by_hand and status == 'problem' else 'check'
 
 
+def _row(number, name, **values):
+    return {'kind': KEY, 'employee_no': number, 'employee_name': name, 'reason': '', 'calculation': '', 'notes': [],
+            'problem': '', 'amount': '0', 'sent_amount': None, 'preselect': False, **values}
+
+
 def review(run) -> dict:
     """Everyone on this run who joins or leaves in, before or after its month."""
-    proposal = pay_options.build_proposal(KEY, run.year, run.month)
-    slips = dict(run.payslips.values_list('employee__employee_number', 'pk'))
+    slips = set(run.payslips.values_list('employee__employee_number', flat=True))
     deducted = set(PayslipLineItem.objects.filter(
         payslip__run=run, kind=pay_options.DEDUCTION, component_code=pay_options.OPTIONS[KEY].component_code,
     ).values_list('payslip__employee__employee_number', flat=True))
-    rows = []
-    for line in pay_options.public(proposal)['lines']:
-        number = line['employee_no']
-        if number not in slips:
-            continue  # added to payroll after this draft was built: rebuilding brings them in
-        rows.append({**{key: line[key] for key in ('employee_no', 'employee_name', 'reason', 'calculation', 'notes',
-                                                   'problem', 'amount', 'sent_amount', 'preselect')},
-                     'state': _state(line, number in deducted)})
+    # Joined, on payroll, but added after this draft was built
+    missing = {p.employee_no: p for p in _not_on_draft(run, slips)}
+    rows, listed = [], set()
+    for key in (KEY, MISSED):
+        proposal = pay_options.build_proposal(key, run.year, run.month)
+        for line in pay_options.public(proposal)['lines']:
+            number = line['employee_no']
+            if number not in slips and number not in missing:
+                continue
+            listed.add(number)
+            notes = line['notes'] + (['Not on this draft yet. Adding this also puts them on it.'] if number in missing else [])
+            rows.append(_row(number, line['employee_name'], kind=key, notes=notes,
+                             state=_state(line, key == KEY and number in deducted),
+                             **{name: line[name] for name in ('reason', 'calculation', 'problem', 'amount',
+                                                              'sent_amount', 'preselect')}))
+    rows += [_row(number, person.full_name, reason=f'Joined on {pay_options._day(person.joining_date)}',
+                  preselect=True, state='not_on_draft')
+             for number, person in missing.items() if number not in listed]
     rows += _joined_without_pay(run)
     return {'rows': rows, 'open': sum(row['state'] in OPEN_STATES for row in rows),
             'blocked_reason': proposal['blocked_reason'], 'currency': proposal['currency']}
 
 
+def _new_since(run):
+    index = run.year * 12 + run.month - 1 - NEW_JOINER_MONTHS
+    return date(index // 12, index % 12 + 1, 1), pay_options.Period(run.year, run.month, {}).last
+
+
+def _not_on_draft(run, slips) -> list:
+    if not run.is_editable:
+        return []
+    first, last = _new_since(run)
+    month_start = date(run.year, run.month, 1)
+    people = payroll_eligible(PayrollEmployee.objects.filter(
+        is_active=True, employee__isnull=False, joining_date__range=(first, last))).order_by('full_name')
+    return [p for p in people if p.employee_no not in slips and not (p.leaving_date and p.leaving_date < month_start)]
+
+
 def _joined_without_pay(run):
     from .roster_check import build
-    first, last = date(run.year, run.month, 1), pay_options.Period(run.year, run.month, {}).last
-    return [{'employee_no': row['employee_no'], 'employee_name': row['full_name'],
-             'reason': f"Joined on {pay_options._day(row['joining_date'])}", 'calculation': '', 'notes': [],
-             'problem': '', 'amount': '0', 'sent_amount': None, 'preselect': False, 'state': 'not_on_payroll'}
+    first, last = _new_since(run)
+    return [_row(row['employee_no'], row['full_name'], reason=f"Joined on {pay_options._day(row['joining_date'])}",
+                 state='not_on_payroll')
             for row in build()['groups']['joining'] if row['joining_date'] and first <= row['joining_date'] <= last]
 
 
@@ -73,11 +104,15 @@ def warning(rows) -> str:
 
 
 @transaction.atomic
-def add_to_payslips(run, codes, *, user) -> dict:
-    """Send the chosen amounts and rebuild the draft, together or not at all."""
+def add_to_payslips(run, chosen, *, user) -> dict:
+    """Send the chosen amounts and rebuild the draft, together or not at all.
+
+    ``chosen`` is {kind: [employee numbers]}. Rebuilding also brings in people added to payroll since.
+    """
     from .run_generator import generate_monthly_run
-    result = pay_options.send_to_payroll(KEY, run.year, run.month, codes,
-                                         inputs=pay_options.clean_inputs({}), user=user)
+    results = {key: pay_options.send_to_payroll(key, run.year, run.month, chosen[key],
+                                                inputs=pay_options.clean_inputs({}), user=user)
+               for key in (KEY, MISSED) if chosen.get(key)}
     source = PayrollRun.objects.values_list('source_type', flat=True).get(pk=run.pk)
     generate_monthly_run(run.year, run.month, user=user, overwrite=True, note=run.notes, source_type=source)
-    return result
+    return results
