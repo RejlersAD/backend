@@ -437,8 +437,9 @@ class OffboardingManagementActionTests(TestCase):
     @patch('apps.onboarding.views.get_active_project_assignments')
     @patch('apps.onboarding.views.OffboardingRecord.objects.select_for_update')
     @patch('apps.onboarding.views.require_approval')
+    @patch('apps.onboarding.separation.sync_exit_date')
     def test_rejects_active_request_when_employee_has_active_project(
-        self, mock_approval, mock_locked, mock_projects, _mock_notification,
+        self, mock_sync, mock_approval, mock_locked, mock_projects, _mock_notification,
     ):
         project = {'code': 'P-100', 'name': 'Active Project', 'id': 100, 'managers': []}
         mock_projects.return_value = [project]
@@ -467,6 +468,7 @@ class OffboardingManagementActionTests(TestCase):
         self.assertIn('P-100 - Active Project', record.rejection_reason)
         self.assertIsNotNone(record.rejected_at)
         record.save.assert_called_once()
+        mock_sync.assert_called_once_with(record, withdrawn=True)
 
     @patch('apps.onboarding.views.get_active_project_assignments', return_value=[])
     @patch('apps.onboarding.views.OffboardingRecord.objects.select_for_update')

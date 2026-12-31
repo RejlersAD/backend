@@ -145,3 +145,11 @@ class RosterCheckTests(PayOptionTestCase):
         self.assertEqual(saved.status_code, 200, saved.content)
         self.assertEqual(self.codes('joining'), [])
         self.assertEqual(str(self.build().payslips.get().net_payable), '5000.00')
+
+    def test_a_recorded_exit_is_listed_before_its_case_is_completed(self):
+        person = self.staff('GOING', left=date(2099, 12, 10))
+        rows = self.view()['groups']['leaving']
+        self.assertEqual([(r['employee_no'], r['situation'], r['last_working_day']) for r in rows],
+                         [('GOING', 'notice', date(2099, 12, 10))])
+        EmployeeMaster.objects.filter(pk=person.pk).update(exit_date=None)
+        self.assertEqual(self.codes('leaving'), [])

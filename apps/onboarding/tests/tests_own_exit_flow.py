@@ -177,3 +177,54 @@ class OwnExitFlowTests(TestCase):
         self.assertEqual(approval_assignment_issue(notice), '')
         self.call(self.other, 'post', f'offboarding/{record_id}/hr-approval-decision/', {'decision': 'approved'})
         self.assertEqual(approval_assignment_issue(notice), 'approval_no_longer_assigned')
+
+    # ── The last working day on the HR record, which Payroll reads ──
+    def master(self):
+        return EmployeeMaster.objects.get(user=self.employee)
+
+    def test_payroll_sees_the_last_day_when_an_exit_is_recorded_or_changed(self):
+        for actor in (self.employee, self.hr):
+            record = OffboardingRecord.objects.get(pk=self.submit(actor, self.employee).data['id'])
+            self.assertEqual(self.master().exit_date, record.last_working_day)
+            new_day = record.last_working_day + timedelta(days=7)
+            changed = self.call(self.hr, 'patch', f'offboarding/{record.pk}/', {'last_working_day': str(new_day)})
+            self.assertEqual(changed.status_code, 200, changed.data)
+            self.assertEqual((self.master().exit_date, self.master().employment_status), (new_day, 'active'))
+            record.delete()
+
+    def test_a_withdrawn_exit_takes_its_date_back(self):
+        from apps.onboarding.separation import sync_exit_date
+        record = OffboardingRecord.objects.get(pk=self.submit(self.employee).data['id'])
+        EmployeeMaster.objects.filter(user=self.employee).update(employment_status='notice_period')
+        sync_exit_date(record, withdrawn=True)
+        self.assertEqual((self.master().exit_date, self.master().employment_status), (None, 'active'))
+
+    def test_rejected_by_the_hr_approver_clears_the_date(self):
+        response = self.submit(self.hr, self.employee, hr_approver=self.other.pk)
+        with patch('apps.onboarding.views.pending_exit_hr_approval',
+                   side_effect=lambda record, user: record.exit_approvals.filter(status='pending').first()):
+            decided = self.call(self.hr, 'post', f"offboarding/{response.data['id']}/hr-approval-decision/",
+                                {'decision': 'rejected', 'note': 'Staying'})
+        self.assertEqual(decided.status_code, 200, decided.data)
+        self.assertIsNone(self.master().exit_date)
+
+    def test_deleting_an_open_exit_clears_the_date(self):
+        response = self.submit(self.employee)
+        role = Role.objects.get(code='hr_admin')
+        for permission in self.module.permissions.filter(action='delete'):
+            RolePermission.objects.get_or_create(role=role, permission=permission)
+        with patch('apps.onboarding.views.lifecycle_case_delete_allowed', return_value=True):
+            deleted = self.call(self.hr, 'delete', f"offboarding/{response.data['id']}/")
+        self.assertEqual(deleted.status_code, 204, getattr(deleted, 'data', ''))
+        self.assertIsNone(self.master().exit_date)
+
+    def test_someone_who_left_or_whose_date_hr_changed_is_not_touched(self):
+        from apps.onboarding.separation import sync_exit_date
+        record = OffboardingRecord.objects.get(pk=self.submit(self.employee).data['id'])
+        EmployeeMaster.objects.filter(user=self.employee).update(employment_status='exited')
+        sync_exit_date(record, withdrawn=True)
+        self.assertEqual(self.master().exit_date, record.last_working_day)
+        other_day = date.today() + timedelta(days=90)
+        EmployeeMaster.objects.filter(user=self.employee).update(employment_status='active', exit_date=other_day)
+        sync_exit_date(record, withdrawn=True)
+        self.assertEqual(self.master().exit_date, other_day)

@@ -475,6 +475,9 @@ class LifecycleCaseDeletionMixin:
             employee_email=(record.employee_email or '').strip().lower(),
             employee_number=record.employee_id or '', deleted_by=request.user,
         )
+        if workflow == 'offboarding' and record.status in OFFBOARDING_ACTIVE_STATUSES:
+            from .separation import sync_exit_date
+            sync_exit_date(record, withdrawn=True)
         record.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -1305,6 +1308,8 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                 save_values['approval_workflow_status'] = 'not_started'
             
             record = serializer.save(**save_values)
+            from .separation import sync_exit_date
+            sync_exit_date(record)
             
             # ✨ Create ExitApproval records for project-based assignments
             from .models import ExitApproval
@@ -1358,8 +1363,18 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
             **details,
         )
         _notify_project_managers_of_exit(record)
-        from .separation import notify_hr_of_own_exit
+        from .separation import notify_hr_of_own_exit, sync_exit_date
+        sync_exit_date(record)
         notify_hr_of_own_exit(record)
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        """A corrected last working day reaches the HR record, and so Payroll, at once."""
+        previous = serializer.instance.last_working_day
+        record = serializer.save()
+        if record.last_working_day != previous and record.status not in ('rejected', 'cancelled'):
+            from .separation import sync_exit_date
+            sync_exit_date(record)
 
     def update(self, request, *args, **kwargs):
         if not can_manage_offboarding(request.user):
@@ -1401,6 +1416,8 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
         record.save(update_fields=[
             'status', 'rejection_reason', 'rejected_by', 'rejected_at', 'updated_at'
         ])
+        from .separation import sync_exit_date
+        sync_exit_date(record, withdrawn=True)
 
         if record.user_id:
             notification = NotificationService.create_notification(
@@ -1497,6 +1514,9 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                 record.approval_workflow_status = exit_approval_stage(record)
                 update_fields.append('approval_workflow_status')
             record.save(update_fields=update_fields)
+            if decision == 'rejected':
+                from .separation import sync_exit_date
+                sync_exit_date(record, withdrawn=True)
             if record.project_manager_approval_status == 'approved':
                 _notify_exit_hr_step(record)
 
@@ -1576,6 +1596,9 @@ class OffboardingRecordViewSet(LifecycleCaseDeletionMixin, viewsets.ModelViewSet
                 record.rejected_by, record.rejected_at = request.user, now
                 fields += ['status', 'rejection_reason', 'rejected_by', 'rejected_at']
             record.save(update_fields=fields)
+            if decision == 'rejected':
+                from .separation import sync_exit_date
+                sync_exit_date(record, withdrawn=True)
             if decision == 'approved':
                 _notify_exit_hr_step(record)
         return Response({'detail': f'Exit process {decision} successfully.', 'decision': decision,

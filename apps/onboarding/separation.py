@@ -78,6 +78,35 @@ def _mark_employee(employee, *, status, exit_date):
                                                          updated_at=timezone.now())
 
 
+def sync_exit_date(record, *, withdrawn=False):
+    """Keep the last working day on the HR record, which Payroll reads, equal to the exit case.
+
+    Recording or changing an exit sets the date; it never changes the employment status.
+    A withdrawn exit (rejected or deleted) takes back only its own date, and only while the
+    person has not left. Someone whose account was already closed is left for HR to reopen.
+    """
+    employee = None
+    if record.user_id:
+        employee = EmployeeMaster.objects.select_for_update().filter(user_id=record.user_id).first()
+    if employee is None and record.canonical_employee_id:
+        employee = EmployeeMaster.objects.select_for_update().filter(pk=record.canonical_employee_id).first()
+    if employee is None:
+        return
+    if not withdrawn:
+        if employee.exit_date != record.last_working_day:
+            EmployeeMaster.objects.filter(pk=employee.pk).update(
+                exit_date=record.last_working_day, updated_at=timezone.now())
+        return
+    if employee.employment_status in ('exited', 'suspended') or employee.exit_date != record.last_working_day:
+        return
+    values = {'exit_date': None}
+    if employee.employment_status == 'notice_period':
+        on_probation = (employee.probation_end_date and employee.probation_end_date >= timezone.localdate()
+                        and not employee.confirmation_date)
+        values['employment_status'] = 'probation' if on_probation else 'active'
+    EmployeeMaster.objects.filter(pk=employee.pk).update(updated_at=timezone.now(), **values)
+
+
 def _hr_recipients(exclude=None):
     """Active HR / admin users who manage the employee lifecycle."""
     User = get_user_model()

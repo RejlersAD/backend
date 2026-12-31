@@ -933,6 +933,14 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='hr-approve')
     def hr_approve(self, request, pk=None):
+        run = self.get_object()
+        if request.data.get('joiners_leavers_checked') is not True and workflow.can_transition(
+                run, request.user, catalog.Status.HR_APPROVED):
+            from .services import joiners_leavers
+            open_rows = joiners_leavers.outstanding(run)
+            if open_rows:
+                return Response({'code': 'joiners_leavers', 'error': joiners_leavers.warning(open_rows)},
+                                status=http_status.HTTP_409_CONFLICT)
         return self._transition_action(request, pk, workflow.hr_approve)
 
     @action(detail=True, methods=['post'], url_path='finance-approve')

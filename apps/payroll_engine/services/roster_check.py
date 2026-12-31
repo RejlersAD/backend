@@ -59,6 +59,8 @@ def _situation(employee, account):
             return {'notice_period': 'notice'}.get(employee.employment_status, employee.employment_status)
         if account == 'none':
             return 'no_account'
+        if account == 'active' and employee.exit_date:
+            return 'notice'  # an exit is recorded, even while its case still waits for approval
         return '' if account == 'active' else account
     excluded = (employee.is_test_person or (employee.business_unit or '').strip().lower() == 'edc'
                 or employee.employment_status in ('exited', 'suspended')

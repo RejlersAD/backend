@@ -409,11 +409,6 @@ def require_switched_on(key) -> None:
         raise LookupError(key)
 
 
-def get_option(key) -> Option:
-    require_switched_on(key)
-    return OPTIONS[key]
-
-
 def _positive(value, name, most):
     if value in (None, ''):
         return None
@@ -459,7 +454,7 @@ def _on_unpaid_leave(period, run) -> set:
 
 
 def build_proposal(key, year, month, inputs=None, codes=None) -> dict:
-    option = get_option(key)
+    option = OPTIONS[key]  # the UAE pay screens check their switch before they come here
     period = Period(year, month, inputs or clean_inputs({}))
     run = PayrollRun.objects.filter(year=year, month=month).first()
     people = payroll_eligible(
@@ -542,7 +537,7 @@ def public(proposal) -> dict:
 @transaction.atomic
 def send_to_payroll(key, year, month, codes, *, inputs, user) -> dict:
     """Create or refresh the PENDING adjustments for the selected people."""
-    option = get_option(key)
+    option = OPTIONS[key]
     codes = {str(code).strip() for code in codes}
     if not codes:
         raise ValidationError({'detail': 'Select at least one person.'})
