@@ -433,7 +433,9 @@ class EmployeeLeaveRecordViewSet(viewsets.ModelViewSet):
         # EmployeeMaster is the workforce source of truth. Reconcile missing
         # leave ledgers before listing so newly onboarded employees do not
         # disappear merely because they were absent from the last HR workbook.
-        from apps.payroll.services.leave_workforce_sync import ensure_canonical_leave_records, own_leave_code
+        from apps.payroll.services.leave_workforce_sync import (
+            ensure_canonical_leave_records, former_employee_codes, own_leave_code,
+        )
 
         requested_year = self.request.query_params.get('year')
         try:
@@ -481,6 +483,10 @@ class EmployeeLeaveRecordViewSet(viewsets.ModelViewSet):
             code = self.request.query_params.get('employee_code')
             if code:
                 qs = qs.filter(employee_code=code)
+            elif self.action == 'list' and self.request.query_params.get('include_former') != 'true':
+                # Same people as the Attendance page: current employees only. A leaver's
+                # balance stays available by employee code, by id or with include_former.
+                qs = qs.exclude(employee_code__in=former_employee_codes())
         else:
             # Ledgers carry the employee master's code, which is not always the
             # number stored on the RBAC profile.

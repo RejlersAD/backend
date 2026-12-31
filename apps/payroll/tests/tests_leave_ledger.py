@@ -302,6 +302,26 @@ class LeaveLedgerApiTests(LeaveLedgerBase):
         self.assert_balanced(record, 2)
         self.assertEqual(record.carryforward, 5)
 
+    def test_leave_list_shows_current_employees_only(self):
+        from apps.hr_core.models import EmployeeMaster
+        for code, status in (('NOW', 'active'), ('GONE', 'exited'), ('HELD', 'suspended')):
+            EmployeeMaster.objects.create(
+                employee_number=code, employee_code=code, emp_code=code, email=f'{code}@example.test',
+                first_name=code, last_name='Person', join_date=date(2026, 1, 1), employment_status=status)
+            self.ledger(code=code)
+        self.ledger(code='UNKNOWN')
+        self.client.force_authenticate(self.admin)
+
+        def codes(**params):
+            data = self.client.get('/api/v1/payroll/leave-records/', {'year': 2026, 'page_size': 100, **params}).data
+            return {row['employee_code'] for row in data.get('results', data)}
+
+        shown = codes()
+        self.assertTrue({'NOW', 'UNKNOWN'} <= shown)
+        self.assertFalse({'GONE', 'HELD'} & shown)
+        self.assertTrue({'GONE', 'HELD'} <= codes(include_former='true'))
+        self.assertEqual(codes(employee_code='GONE'), {'GONE'})
+
     def test_carry_forward_into_2027_is_limited_to_ten_days(self):
         new, old = self.ledger(year=2027), self.ledger(code='OLD')
         self.client.force_authenticate(self.admin)

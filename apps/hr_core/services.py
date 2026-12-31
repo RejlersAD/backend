@@ -95,13 +95,37 @@ class EmployeeService:
         return stub
 
     @staticmethod
+    def _point_profile_at(profile, employee):
+        """Link a profile to its employee record, releasing an old account's claim on it.
+
+        One employee can be linked to one profile only. When a login was moved to the
+        record, the previous (often deleted) account still held the link, and every
+        save for the new account failed on the unique constraint.
+        """
+        if profile.canonical_employee_id == employee.pk:
+            return
+        profiles = type(profile).objects
+        if employee.user_id == profile.user_id:
+            released = profiles.filter(canonical_employee=employee).exclude(pk=profile.pk).update(
+                canonical_employee=None)
+            if released:
+                logger.warning(
+                    '[EmployeeSync] employee %s released from a previous account and linked to profile %s',
+                    employee.pk, profile.pk,
+                )
+        profiles.filter(pk=profile.pk).update(canonical_employee=employee)
+        profile.canonical_employee = employee
+
+    @staticmethod
     @transaction.atomic
     def sync_from_rbac_profile(profile, changed_fields=None) -> EmployeeMaster:
         """Mirror shared User/RBAC fields into the employee master record."""
         changed = set(changed_fields or ())
         sync_all = changed_fields is None
         user = profile.user
-        employee = profile.canonical_employee or EmployeeMaster.objects.filter(user=user).first()
+        # The login on the employee record decides who it belongs to. A profile can still
+        # point at an old duplicate after a login is moved to the person's real record.
+        employee = EmployeeMaster.objects.filter(user=user).first() or profile.canonical_employee
         if employee is None:
             employee = EmployeeService._adopt_unlinked_stub(profile)
         if employee is None:
@@ -113,9 +137,7 @@ class EmployeeService:
                 department=profile.department or '',
                 designation=profile.job_title or '',
             )
-        if profile.canonical_employee_id != employee.pk:
-            type(profile).objects.filter(pk=profile.pk).update(canonical_employee=employee)
-            profile.canonical_employee = employee
+        EmployeeService._point_profile_at(profile, employee)
 
         updates = {}
 
@@ -207,9 +229,8 @@ class EmployeeService:
         if profile is None:
             return None
 
+        EmployeeService._point_profile_at(profile, employee)
         profile_updates = {}
-        if profile.canonical_employee_id != employee.pk:
-            profile_updates['canonical_employee'] = employee
         if requested('department'):
             profile_updates['department'] = employee.department or ''
         if requested('designation', 'job_title_uae', 'job_title_finland'):

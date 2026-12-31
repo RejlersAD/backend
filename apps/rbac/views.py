@@ -1061,6 +1061,7 @@ class UserProfileViewSet(viewsets.ModelViewSet):
         })
 
     @action(detail=True, methods=['post'])
+    @transaction.atomic
     def deactivate(self, request, pk=None):
         """Deactivate user"""
         profile = self.get_object()
@@ -1085,6 +1086,7 @@ class UserProfileViewSet(viewsets.ModelViewSet):
         return Response({'status': 'user deactivated'})
     
     @action(detail=True, methods=['post'])
+    @transaction.atomic
     def activate(self, request, pk=None):
         """Activate user"""
         profile = self.get_object()
@@ -1109,6 +1111,7 @@ class UserProfileViewSet(viewsets.ModelViewSet):
         return Response({'status': 'user activated'})
     
     @action(detail=True, methods=['delete'])
+    @transaction.atomic
     def soft_delete(self, request, pk=None):
         """Soft delete user"""
         profile = self.get_object()

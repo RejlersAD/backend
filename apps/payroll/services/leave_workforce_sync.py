@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from django.db import transaction
 
-from apps.hr_core.models import EmployeeMaster
+from apps.hr_core.models import EmployeeIdentityAlias, EmployeeMaster
 from apps.payroll.models import EmployeeLeaveRecord, LeaveRequest
 from apps.payroll.services.leave_accrual import compute_accrual_for_record
 from apps.payroll.services.leave_sync import leave_days_by_month
@@ -33,6 +33,26 @@ def _employee_name(employee: EmployeeMaster) -> str:
         for part in (employee.first_name or '', employee.last_name or '')
         if part and part.strip()
     ) or _employee_code(employee)
+
+
+def former_employee_codes() -> set[str]:
+    """Codes that belong only to people who no longer work here (suspended or exited).
+
+    A code also held by a current employee, such as a duplicate record's number,
+    is not returned. Codes that match nobody are left for HR to see.
+    """
+    current, former = set(), set()
+    rows = EmployeeMaster.objects.values_list(
+        'employment_status', 'employee_code', 'emp_code', 'employee_number')
+    for status, *codes in rows.iterator():
+        group = current if status in ELIGIBLE_EMPLOYMENT_STATUSES else former
+        group.update(norm_code(code) for code in codes if code)
+    aliases = EmployeeIdentityAlias.objects.filter(
+        identifier_type__in=('employee_number', 'employee_code'),
+    ).values_list('employee__employment_status', 'value')
+    for status, code in aliases.iterator():
+        (current if status in ELIGIBLE_EMPLOYMENT_STATUSES else former).add(norm_code(code))
+    return former - current
 
 
 def own_leave_code(user) -> str | None:
